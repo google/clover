@@ -1,0 +1,14 @@
+{
+  "ops": {
+    "test.TypedGettersOp": {
+      "upstream_diagnostics": {
+        "opt_ranked must be 1D": "must be 1D tensor",
+        "opt_ranked must be ranked": "must be 1D tensor",
+        "output must be 1D": "must be 1D tensor",
+        "output must be ranked": "must be 1D tensor",
+        "ranked must be 1D": "must be 1D tensor",
+        "ranked must be ranked": "must be 1D tensor"
+      }
+    }
+  }
+}

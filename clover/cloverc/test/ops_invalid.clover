@@ -1,0 +1,421 @@
+# Copyright 2026 The Clover authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://llvm.org/LICENSE.txt
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+# RUN: cloverc --input=%s --split_input_file --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
+# Validates handling of expected failures.
+
+class AssertStringFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    assert "Yolo", "Hooray"
+
+# CHECK: Assertion test must be a boolean, got str
+
+# -----
+
+class AssertIntFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    assert 1, "Sad"
+
+# CHECK: Assertion test must be a boolean, got si64
+
+# -----
+
+class AssertNoMessage(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    assert False
+
+# CHECK: Assertion message must be provided
+
+# -----
+
+class BinOpsMismatchingTypes(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = 1
+    b = "sandwich"
+    a + b
+
+# CHECK: Binary operator ADD requires matching operand types, but got si64 and str
+
+# -----
+
+class LShiftFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = 1
+    a << 2
+
+# CHECK: Bitwise operator << is not supported
+
+# -----
+
+class RShiftFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = 1
+    a >> 2
+
+# CHECK: Bitwise operator >> is not supported
+
+# -----
+
+class PowNegativeExponentFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = 2
+    a ** -1
+
+# CHECK: Exponentiation with a negative exponent (-1) is not supported
+
+# -----
+
+class PowRuntimeExponentFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = 2
+    a ** len(self.lhs.shape)
+
+# CHECK: Exponentiation requires a compile-time constant exponent
+
+# -----
+
+# A runtime-length sequence cannot be unrolled. The diagnostic has to name
+# `all()`, even though the underlying resolver is shared with `in`.
+class AllOverRuntimeSequenceFails(clover.Verifier, clover.CompareOp):
+  def verify(self):
+    assert isinstance(self.lhs, tensor), "lhs is tensor"
+    all(self.lhs.shape)
+
+# CHECK: Unsupported operand for all()
+
+# -----
+
+class AnyOverNonBooleanListFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    any([1, 2])
+
+# CHECK: any() requires a list of bool, but got a list of si64
+
+# -----
+
+class CallOpsMismatchingTypes(clover.Verifier, clover.CallOp):
+  def verify(self):
+    isinstance("taco", "sandwich")
+
+# CHECK: Function isinstance requires matching operand types, but got str instead of type_meta for arg #1
+
+
+# -----
+
+class CompareOpsMismatchingTypes(clover.Verifier, clover.CompareOp):
+  def verify(self):
+    a = 1
+    b = "sandwich"
+    a == b
+
+# CHECK: Comparison operator eq requires matching operand types, but got si64 and str
+
+# -----
+
+class CallOpsTooFewArgs(clover.Verifier, clover.CallOp):
+  def verify(self):
+    isinstance(1)
+
+# CHECK: Function isinstance requires 2 arguments, but got 1
+
+# -----
+
+class CallOpsTooManyArgs(clover.Verifier, clover.CallOp):
+  def verify(self):
+    isinstance(1, int, 3)
+
+# CHECK: Function isinstance requires 2 arguments, but got 3
+
+# -----
+
+class LeakOneSidedInvalid(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    cond = True
+    if cond:
+      x = 1
+    assert x == 1, "x is 1"
+
+# CHECK: Symbol x not found in scope
+
+# -----
+
+class ForLoopFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    for i in 42:
+      pass
+
+# CHECK: For loop iterator is not iterable: int
+
+# -----
+
+class WhileLoopFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    while True:
+      pass
+
+# CHECK: Unsupported AST node: While
+
+# -----
+
+class InvalidArgsFails(clover.Verifier, clover.AssertOp):
+  def verify(self, extra_arg):
+    pass
+
+# CHECK: verify() must only accept "self" parameter
+
+# -----
+
+class UnspecializedMemberAccess(clover.Verifier, clover.CompareOp):
+  def verify(self):
+    a = self.lhs.element_type
+
+# CHECK: Cannot access member element_type on unspecialized runtime type
+
+# -----
+
+class MismatchedStructYield(clover.Verifier, clover.CompareOp):
+  def verify(self):
+    assert isinstance(self.lhs, tensor), "lhs is tensor"
+    x = self if True else self.lhs
+
+# CHECK: Type mismatch: struct<clover.CompareOp{{.*}}> vs struct<tensor{{.*}}>
+
+# -----
+
+class AnnAssignMismatch(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    x: list[int] = "not_a_list"
+
+# CHECK: Type mismatch in assignment: expected list<si64>, but got str
+
+# -----
+
+class UnresolvedEmptyList(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    x = []
+
+# CHECK: Cannot infer element type of empty list literal; add a type annotation (e.g. 'x: list[T] = []')
+
+# -----
+
+class ConstantOutOfRange(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    x: ui8 = 300
+
+# CHECK: Constant value 300 out of range for type ui8
+
+# -----
+
+class AnnAssignAnyEmptyListFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    x: Any = []
+
+# CHECK: Cannot infer element type of empty list literal; add a concrete list type annotation
+
+# -----
+
+class AssertEmptyListFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    assert [], "empty"
+
+# CHECK: Cannot infer element type of empty list literal; add a type annotation or expected type context
+
+# -----
+
+class CompareTwoEmptyListsFails(clover.Verifier, clover.CompareOp):
+  def verify(self):
+    a = [] == []
+
+# CHECK: Cannot infer element type of empty list literal in comparison; add a type annotation
+
+# -----
+
+def invalid_unannotated_return():
+  return []
+
+# CHECK: Function invalid_unannotated_return has return type None, but returned a value
+
+# -----
+
+class BinOpEmptyListFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = 1 + []
+
+# CHECK: Cannot infer element type of empty list literal; add a type annotation or expected type context
+
+# -----
+
+class InTwoEmptyListsFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    a = [] in []
+
+# CHECK: Cannot infer element type of empty list literal in comparison; add a type annotation
+
+# -----
+
+class SubscriptOutOfRangeFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    dims = [2, 4]
+    assert dims[2] == 2, "past the end"
+
+# CHECK: List index 2 is out of range for a list of length 2
+
+# -----
+
+class SubscriptNegativeOutOfRangeFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    dims = [2, 4]
+    assert dims[-3] == 2, "before the start"
+
+# CHECK: List index -3 is out of range for a list of length 2
+
+# -----
+
+def non_integer_index(t: tensor) -> int:
+  assert t.shape is not None, "ranked"
+  return t.shape[True]
+
+# CHECK: List index must be an integer, got bool
+
+# -----
+
+def sliced_shape_step(t: tensor) -> list[int]:
+  assert t.shape is not None, "ranked"
+  return t.shape[::2]
+
+# CHECK: Slice step must be omitted or the compile-time constant 1
+
+# -----
+
+def list_ordering_comparison(a: tensor, b: tensor) -> bool:
+  assert a.shape is not None and b.shape is not None, "ranked"
+  return a.shape < b.shape
+
+# CHECK: Ordering comparisons (<, <=, >, >=) are not supported on lists
+
+# -----
+
+def mixed_width_list_equality(t: tensor, xs: list[i32]) -> bool:
+  assert t.shape is not None, "ranked"
+  return t.shape[:2] == xs
+
+# CHECK: Comparison operator eq requires matching operand types, but got list<si64> and list<i32>
+
+# -----
+
+def unnarrowed_shape_index(t: tensor) -> int:
+  return t.shape[0]
+
+# CHECK: Cannot index a value of type optional<list<int<64>>>: only lists support indexing
+
+# -----
+
+def unnarrowed_shape_len(t: tensor) -> int:
+  return len(t.shape)
+
+# CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
+
+# -----
+
+def unnarrowed_shape_in(t: tensor) -> bool:
+  return -1 in t.shape
+
+# CHECK: Unsupported RHS for In operator: expected list, got optional<list<int<64>>>
+
+# -----
+
+def optional_dot_value_rejected(t: tensor) -> list[int]:
+  return t.shape.value
+
+# CHECK: Cannot access member value on non-struct type optional<list<int<64>>>
+
+# -----
+
+def if_narrowing_does_not_leak(t: tensor) -> int:
+  if t.shape is not None:
+    x = len(t.shape)
+  return len(t.shape)
+
+# CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
+
+# -----
+
+def or_does_not_narrow_then(t: tensor, cond: bool) -> int:
+  if t.shape is not None or cond:
+    x = len(t.shape)
+  return 0
+
+# CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
+
+# -----
+
+def and_does_not_narrow_else(t: tensor, cond: bool) -> int:
+  if t.shape is None and cond:
+    x = 0
+  else:
+    x = len(t.shape)
+  return x
+
+# CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
+
+# -----
+
+def maybe_unranked(t: tensor) -> bool:
+  return t.shape is None or len(t.shape) == 3
+
+def non_narrowing_helper_caller(t: tensor) -> int:
+  assert maybe_unranked(t), "ok"
+  return len(t.shape)
+
+# CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
+
+# -----
+
+def local_bool_does_not_narrow(t: tensor) -> int:
+  ok = t.shape is not None
+  assert ok, "ranked"
+  return t.shape[0]
+
+# CHECK: Cannot index a value of type optional<list<int<64>>>: only lists support indexing
+
+# -----
+
+def early_return_rejected(cond: bool) -> bool:
+  if cond:
+    return False
+  return True
+
+# CHECK: Early "return" is not supported; "return" must be the final statement of a function
+
+# -----
+
+def fstring_conversion(x: int):
+  assert x > 0, f"val is {x!r}"
+
+# CHECK: f-string conversion (!r) is not supported
+
+# -----
+
+def fstring_format_spec(x: int):
+  assert x > 0, f"val is {x:02d}"
+
+# CHECK: f-string format specifier is not supported
+
+# -----
+
+def fstring_unsupported_type(b: f32):
+  assert True, f"val is {b}"
+
+# CHECK: Unsupported type in f-string interpolation: f32; supported types are bool, int, str, list[int], and MLIR types (type_meta)

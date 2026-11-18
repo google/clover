@@ -1,0 +1,2299 @@
+{
+  "AnyTensor": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "BoolAttr": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr"
+    ],
+    "isOptional": 0,
+    "predicate": {
+      "def": "anon_3",
+      "kind": "def",
+      "printable": "anon_3"
+    },
+    "returnType": " bool ",
+    "storageType": " ::mlir::BoolAttr ",
+    "summary": "bool attribute",
+    "valueType": {
+      "def": "I1",
+      "kind": "def",
+      "printable": "I1"
+    }
+  },
+  "I1": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "BuildableType",
+      "I"
+    ],
+    "bitwidth": 1,
+    "cppType": "::mlir::IntegerType"
+  },
+  "I32": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "BuildableType",
+      "I"
+    ],
+    "bitwidth": 32,
+    "cppType": "::mlir::IntegerType"
+  },
+  "I32Attr": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr",
+      "TypedAttrBase",
+      "SignlessIntegerAttrBase",
+      "TypedSignlessIntegerAttrBase"
+    ],
+    "isOptional": 0,
+    "predicate": {
+      "def": "anon_8",
+      "kind": "def",
+      "printable": "anon_8"
+    },
+    "returnType": "uint32_t",
+    "storageType": "::mlir::IntegerAttr",
+    "summary": "32-bit signless integer attribute",
+    "valueType": {
+      "def": "I32",
+      "kind": "def",
+      "printable": "I32"
+    }
+  },
+  "IntPositive": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint"
+    ],
+    "predicate": {
+      "def": "anon_26",
+      "kind": "def",
+      "printable": "anon_26"
+    },
+    "summary": "whose value is positive"
+  },
+  "NoneType": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "BuildableType"
+    ],
+    "cppType": "::mlir::NoneType"
+  },
+  "TFL_AFAttr": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr",
+      "StringBasedAttr",
+      "TFL_AnyStrAttrOf"
+    ],
+    "isOptional": 0,
+    "predicate": {
+      "def": "anon_11",
+      "kind": "def",
+      "printable": "anon_11"
+    },
+    "returnType": " ::llvm::StringRef ",
+    "storageType": " ::mlir::StringAttr ",
+    "summary": "string attribute whose value is NONE, or RELU, or RELU_N1_TO_1, or RELU6, or TANH, or SIGN_BIT",
+    "valueType": {
+      "def": "NoneType",
+      "kind": "def",
+      "printable": "NoneType"
+    }
+  },
+  "TFL_BatchMatMulOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_0",
+            "kind": "def",
+            "printable": "anon_0"
+          },
+          "x"
+        ],
+        [
+          {
+            "def": "anon_1",
+            "kind": "def",
+            "printable": "anon_1"
+          },
+          "y"
+        ],
+        [
+          {
+            "def": "anon_2",
+            "kind": "def",
+            "printable": "anon_2"
+          },
+          "adj_x"
+        ],
+        [
+          {
+            "def": "anon_2",
+            "kind": "def",
+            "printable": "anon_2"
+          },
+          "adj_y"
+        ],
+        [
+          {
+            "def": "anon_4",
+            "kind": "def",
+            "printable": "anon_4"
+          },
+          "asymmetric_quantize_inputs"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_0:$x, anon_1:$y, anon_2:$adj_x, anon_2:$adj_y, anon_4:$asymmetric_quantize_inputs)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "batch_matmul",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_5",
+            "kind": "def",
+            "printable": "anon_5"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_5:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "DynamicRangeQuantizedOpInterface",
+        "kind": "def",
+        "printable": "DynamicRangeQuantizedOpInterface"
+      }
+    ]
+  },
+  "TFL_ConcatenationOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_6",
+            "kind": "def",
+            "printable": "anon_6"
+          },
+          "values"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "axis"
+        ],
+        [
+          {
+            "def": "TFL_AFAttr",
+            "kind": "def",
+            "printable": "TFL_AFAttr"
+          },
+          "fused_activation_function"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_6:$values, I32Attr:$axis, TFL_AFAttr:$fused_activation_function)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "concatenation",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_12",
+            "kind": "def",
+            "printable": "anon_12"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_12:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "TFL_SameFirstOperandAndFirstResultElementType",
+        "kind": "def",
+        "printable": "TFL_SameFirstOperandAndFirstResultElementType"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      }
+    ]
+  },
+  "TFL_Dialect": {
+    "!superclasses": [
+      "Dialect"
+    ],
+    "cppNamespace": "::mlir::TFL",
+    "name": "tfl"
+  },
+  "TFL_FullyConnectedOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_13",
+            "kind": "def",
+            "printable": "anon_13"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "anon_14",
+            "kind": "def",
+            "printable": "anon_14"
+          },
+          "filter"
+        ],
+        [
+          {
+            "def": "anon_15",
+            "kind": "def",
+            "printable": "anon_15"
+          },
+          "bias"
+        ],
+        [
+          {
+            "def": "TFL_AFAttr",
+            "kind": "def",
+            "printable": "TFL_AFAttr"
+          },
+          "fused_activation_function"
+        ],
+        [
+          {
+            "def": "TFL_FullyConnectedOptionsWeightFormatAttr",
+            "kind": "def",
+            "printable": "TFL_FullyConnectedOptionsWeightFormatAttr"
+          },
+          "weights_format"
+        ],
+        [
+          {
+            "def": "BoolAttr",
+            "kind": "def",
+            "printable": "BoolAttr"
+          },
+          "keep_num_dims"
+        ],
+        [
+          {
+            "def": "anon_4",
+            "kind": "def",
+            "printable": "anon_4"
+          },
+          "asymmetric_quantize_inputs"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_13:$input, anon_14:$filter, anon_15:$bias, TFL_AFAttr:$fused_activation_function, TFL_FullyConnectedOptionsWeightFormatAttr:$weights_format, BoolAttr:$keep_num_dims, anon_4:$asymmetric_quantize_inputs)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "fully_connected",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_17",
+            "kind": "def",
+            "printable": "anon_17"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_17:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "AffineQuantizedOpInterface",
+        "kind": "def",
+        "printable": "AffineQuantizedOpInterface"
+      },
+      {
+        "def": "TFL_SparseOp",
+        "kind": "def",
+        "printable": "TFL_SparseOp"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "DynamicRangeQuantizedOpInterface",
+        "kind": "def",
+        "printable": "DynamicRangeQuantizedOpInterface"
+      },
+      {
+        "def": "RequiresQuantizedBiasInterface",
+        "kind": "def",
+        "printable": "RequiresQuantizedBiasInterface"
+      }
+    ]
+  },
+  "TFL_FullyConnectedOptionsWeightFormatAttr": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr",
+      "StringBasedAttr",
+      "TFL_AnyStrAttrOf"
+    ],
+    "isOptional": 0,
+    "predicate": {
+      "def": "anon_16",
+      "kind": "def",
+      "printable": "anon_16"
+    },
+    "returnType": " ::llvm::StringRef ",
+    "storageType": " ::mlir::StringAttr ",
+    "summary": "string attribute whose value is DEFAULT, or SHUFFLED4x16INT8",
+    "valueType": {
+      "def": "NoneType",
+      "kind": "def",
+      "printable": "NoneType"
+    }
+  },
+  "TFL_GatherOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_18",
+            "kind": "def",
+            "printable": "anon_18"
+          },
+          "params"
+        ],
+        [
+          {
+            "def": "anon_19",
+            "kind": "def",
+            "printable": "anon_19"
+          },
+          "indices"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "axis"
+        ],
+        [
+          {
+            "def": "anon_20",
+            "kind": "def",
+            "printable": "anon_20"
+          },
+          "batch_dims"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_18:$params, anon_19:$indices, I32Attr:$axis, anon_20:$batch_dims)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "gather",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_18",
+            "kind": "def",
+            "printable": "anon_18"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_18:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      },
+      {
+        "def": "DynamicRangeQuantizedOpInterface",
+        "kind": "def",
+        "printable": "DynamicRangeQuantizedOpInterface"
+      }
+    ]
+  },
+  "TFL_I32OrI64Tensor": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "TFL_I32Tensor": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "TFL_OneHotOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_21",
+            "kind": "def",
+            "printable": "anon_21"
+          },
+          "indices"
+        ],
+        [
+          {
+            "def": "TFL_I32Tensor",
+            "kind": "def",
+            "printable": "TFL_I32Tensor"
+          },
+          "depth"
+        ],
+        [
+          {
+            "def": "anon_22",
+            "kind": "def",
+            "printable": "anon_22"
+          },
+          "on_value"
+        ],
+        [
+          {
+            "def": "anon_22",
+            "kind": "def",
+            "printable": "anon_22"
+          },
+          "off_value"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "axis"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_21:$indices, TFL_I32Tensor:$depth, anon_22:$on_value, anon_22:$off_value, I32Attr:$axis)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "one_hot",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_22",
+            "kind": "def",
+            "printable": "anon_22"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_22:$output)"
+    },
+    "traits": [
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      }
+    ]
+  },
+  "TFL_PReluOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_23",
+            "kind": "def",
+            "printable": "anon_23"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "anon_23",
+            "kind": "def",
+            "printable": "anon_23"
+          },
+          "alpha"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_23:$input, anon_23:$alpha)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "prelu",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_23",
+            "kind": "def",
+            "printable": "anon_23"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_23:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "ResultsBroadcastableShape",
+        "kind": "def",
+        "printable": "ResultsBroadcastableShape"
+      },
+      {
+        "def": "BinaryOpSameElementTypeConstraint",
+        "kind": "def",
+        "printable": "BinaryOpSameElementTypeConstraint"
+      },
+      {
+        "def": "AffineQuantizedOpInterface",
+        "kind": "def",
+        "printable": "AffineQuantizedOpInterface"
+      }
+    ]
+  },
+  "TFL_PackOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_24",
+            "kind": "def",
+            "printable": "anon_24"
+          },
+          "values"
+        ],
+        [
+          {
+            "def": "anon_25",
+            "kind": "def",
+            "printable": "anon_25"
+          },
+          "values_count"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "axis"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_24:$values, anon_25:$values_count, I32Attr:$axis)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "pack",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_28",
+            "kind": "def",
+            "printable": "anon_28"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_28:$output)"
+    },
+    "traits": [
+      {
+        "def": "TFL_SameFirstOperandAndFirstResultElementType",
+        "kind": "def",
+        "printable": "TFL_SameFirstOperandAndFirstResultElementType"
+      },
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_PadOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_29",
+            "kind": "def",
+            "printable": "anon_29"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "TFL_I32OrI64Tensor",
+            "kind": "def",
+            "printable": "TFL_I32OrI64Tensor"
+          },
+          "padding"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_29:$input, TFL_I32OrI64Tensor:$padding)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "pad",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_29",
+            "kind": "def",
+            "printable": "anon_29"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_29:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      }
+    ]
+  },
+  "TFL_PadV2Op": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_30",
+            "kind": "def",
+            "printable": "anon_30"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "TFL_I32OrI64Tensor",
+            "kind": "def",
+            "printable": "TFL_I32OrI64Tensor"
+          },
+          "padding"
+        ],
+        [
+          {
+            "def": "anon_30",
+            "kind": "def",
+            "printable": "anon_30"
+          },
+          "constant_values"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_30:$input, TFL_I32OrI64Tensor:$padding, anon_30:$constant_values)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "padv2",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_30",
+            "kind": "def",
+            "printable": "anon_30"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_30:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_ReshapeOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "AnyTensor",
+            "kind": "def",
+            "printable": "AnyTensor"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "TFL_I32Tensor",
+            "kind": "def",
+            "printable": "TFL_I32Tensor"
+          },
+          "shape"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins AnyTensor:$input, TFL_I32Tensor:$shape)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "reshape",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "AnyTensor",
+            "kind": "def",
+            "printable": "AnyTensor"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs AnyTensor:$output)"
+    },
+    "traits": [
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_ScatterNdOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_31",
+            "kind": "def",
+            "printable": "anon_31"
+          },
+          "indices"
+        ],
+        [
+          {
+            "def": "anon_32",
+            "kind": "def",
+            "printable": "anon_32"
+          },
+          "updates"
+        ],
+        [
+          {
+            "def": "anon_33",
+            "kind": "def",
+            "printable": "anon_33"
+          },
+          "shape"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_31:$indices, anon_32:$updates, anon_33:$shape)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "scatter_nd",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_32",
+            "kind": "def",
+            "printable": "anon_32"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_32:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_SliceOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_34",
+            "kind": "def",
+            "printable": "anon_34"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "TFL_I32OrI64Tensor",
+            "kind": "def",
+            "printable": "TFL_I32OrI64Tensor"
+          },
+          "begin"
+        ],
+        [
+          {
+            "def": "TFL_I32OrI64Tensor",
+            "kind": "def",
+            "printable": "TFL_I32OrI64Tensor"
+          },
+          "size"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_34:$input, TFL_I32OrI64Tensor:$begin, TFL_I32OrI64Tensor:$size)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "slice",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_34",
+            "kind": "def",
+            "printable": "anon_34"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_34:$output)"
+    },
+    "traits": [
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_SplitOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_31",
+            "kind": "def",
+            "printable": "anon_31"
+          },
+          "split_dim"
+        ],
+        [
+          {
+            "def": "anon_35",
+            "kind": "def",
+            "printable": "anon_35"
+          },
+          "value"
+        ],
+        [
+          {
+            "def": "anon_25",
+            "kind": "def",
+            "printable": "anon_25"
+          },
+          "num_splits"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_31:$split_dim, anon_35:$value, anon_25:$num_splits)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "split",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_36",
+            "kind": "def",
+            "printable": "anon_36"
+          },
+          "outputs"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_36:$outputs)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_SplitVOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_37",
+            "kind": "def",
+            "printable": "anon_37"
+          },
+          "value"
+        ],
+        [
+          {
+            "def": "anon_38",
+            "kind": "def",
+            "printable": "anon_38"
+          },
+          "size_splits"
+        ],
+        [
+          {
+            "def": "anon_39",
+            "kind": "def",
+            "printable": "anon_39"
+          },
+          "split_dim"
+        ],
+        [
+          {
+            "def": "anon_25",
+            "kind": "def",
+            "printable": "anon_25"
+          },
+          "num_splits"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_37:$value, anon_38:$size_splits, anon_39:$split_dim, anon_25:$num_splits)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "split_v",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_40",
+            "kind": "def",
+            "printable": "anon_40"
+          },
+          "outputs"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_40:$outputs)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_StridedSliceOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_41",
+            "kind": "def",
+            "printable": "anon_41"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "TFL_I32Tensor",
+            "kind": "def",
+            "printable": "TFL_I32Tensor"
+          },
+          "begin"
+        ],
+        [
+          {
+            "def": "TFL_I32Tensor",
+            "kind": "def",
+            "printable": "TFL_I32Tensor"
+          },
+          "end"
+        ],
+        [
+          {
+            "def": "TFL_I32Tensor",
+            "kind": "def",
+            "printable": "TFL_I32Tensor"
+          },
+          "strides"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "begin_mask"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "end_mask"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "ellipsis_mask"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "new_axis_mask"
+        ],
+        [
+          {
+            "def": "I32Attr",
+            "kind": "def",
+            "printable": "I32Attr"
+          },
+          "shrink_axis_mask"
+        ],
+        [
+          {
+            "def": "BoolAttr",
+            "kind": "def",
+            "printable": "BoolAttr"
+          },
+          "offset"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_41:$input, TFL_I32Tensor:$begin, TFL_I32Tensor:$end, TFL_I32Tensor:$strides, I32Attr:$begin_mask, I32Attr:$end_mask, I32Attr:$ellipsis_mask, I32Attr:$new_axis_mask, I32Attr:$shrink_axis_mask, BoolAttr:$offset)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "strided_slice",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_41",
+            "kind": "def",
+            "printable": "anon_41"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_41:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "TFL_TransposeOp": {
+    "!superclasses": [
+      "Op",
+      "TFL_Op"
+    ],
+    "arguments": {
+      "args": [
+        [
+          {
+            "def": "anon_42",
+            "kind": "def",
+            "printable": "anon_42"
+          },
+          "input"
+        ],
+        [
+          {
+            "def": "anon_31",
+            "kind": "def",
+            "printable": "anon_31"
+          },
+          "perm"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "ins",
+        "kind": "def",
+        "printable": "ins"
+      },
+      "printable": "(ins anon_42:$input, anon_31:$perm)"
+    },
+    "cppNamespace": "::mlir::TFL",
+    "opDialect": {
+      "def": "TFL_Dialect",
+      "kind": "def",
+      "printable": "TFL_Dialect"
+    },
+    "opName": "transpose",
+    "results": {
+      "args": [
+        [
+          {
+            "def": "anon_42",
+            "kind": "def",
+            "printable": "anon_42"
+          },
+          "output"
+        ]
+      ],
+      "kind": "dag",
+      "operator": {
+        "def": "outs",
+        "kind": "def",
+        "printable": "outs"
+      },
+      "printable": "(outs anon_42:$output)"
+    },
+    "traits": [
+      {
+        "def": "Pure",
+        "kind": "def",
+        "printable": "Pure"
+      },
+      {
+        "def": "QuantizableResult",
+        "kind": "def",
+        "printable": "QuantizableResult"
+      },
+      {
+        "def": "SameOperandsAndResultsScale",
+        "kind": "def",
+        "printable": "SameOperandsAndResultsScale"
+      }
+    ]
+  },
+  "anon_0": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_1": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_10": {
+    "!superclasses": [
+      "Pred",
+      "CPred"
+    ],
+    "predExpr": "(::llvm::cast<::mlir::IntegerAttr>($_self).getType().isSignlessInteger(32))"
+  },
+  "anon_11": {
+    "!superclasses": [
+      "Pred",
+      "CPred"
+    ],
+    "predExpr": "(llvm::cast<StringAttr>($_self).getValue() == \"NONE\" || llvm::cast<StringAttr>($_self).getValue() == \"RELU\" || llvm::cast<StringAttr>($_self).getValue() == \"RELU_N1_TO_1\" || llvm::cast<StringAttr>($_self).getValue() == \"RELU6\" || llvm::cast<StringAttr>($_self).getValue() == \"TANH\" || llvm::cast<StringAttr>($_self).getValue() == \"SIGN_BIT\")"
+  },
+  "anon_12": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_13": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_14": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_15": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "AnyTypeOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOfOrNone"
+    ],
+    "cppType": "::mlir::Type"
+  },
+  "anon_16": {
+    "!superclasses": [
+      "Pred",
+      "CPred"
+    ],
+    "predExpr": "(llvm::cast<StringAttr>($_self).getValue() == \"DEFAULT\" || llvm::cast<StringAttr>($_self).getValue() == \"SHUFFLED4x16INT8\")"
+  },
+  "anon_17": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Variadic",
+      "TFL_RuntimeType",
+      "TFL_VariadicTensorOf"
+    ],
+    "baseType": {
+      "def": "anon_7",
+      "kind": "def",
+      "printable": "anon_7"
+    },
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_18": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_19": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_2": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr",
+      "DefaultValuedOptionalAttr"
+    ],
+    "baseAttr": {
+      "def": "BoolAttr",
+      "kind": "def",
+      "printable": "BoolAttr"
+    },
+    "defaultValue": "false",
+    "isOptional": 1,
+    "predicate": {
+      "def": "anon_3",
+      "kind": "def",
+      "printable": "anon_3"
+    },
+    "returnType": " bool ",
+    "storageType": " ::mlir::BoolAttr ",
+    "summary": "bool attribute",
+    "valueType": {
+      "def": "I1",
+      "kind": "def",
+      "printable": "I1"
+    }
+  },
+  "anon_20": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr",
+      "DefaultValuedOptionalAttr"
+    ],
+    "baseAttr": {
+      "def": "I32Attr",
+      "kind": "def",
+      "printable": "I32Attr"
+    },
+    "defaultValue": "0",
+    "isOptional": 1,
+    "predicate": {
+      "def": "anon_8",
+      "kind": "def",
+      "printable": "anon_8"
+    },
+    "returnType": "uint32_t",
+    "storageType": "::mlir::IntegerAttr",
+    "summary": "32-bit signless integer attribute",
+    "valueType": {
+      "def": "I32",
+      "kind": "def",
+      "printable": "I32"
+    }
+  },
+  "anon_21": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_22": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_23": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_24": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Variadic",
+      "TFL_RuntimeType",
+      "TFL_VariadicTensorOf"
+    ],
+    "baseType": {
+      "def": "anon_7",
+      "kind": "def",
+      "printable": "anon_7"
+    },
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_25": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr",
+      "ConfinedAttr"
+    ],
+    "attrConstraints": [
+      {
+        "def": "IntPositive",
+        "kind": "def",
+        "printable": "IntPositive"
+      }
+    ],
+    "baseAttr": {
+      "def": "I32Attr",
+      "kind": "def",
+      "printable": "I32Attr"
+    },
+    "isOptional": 0,
+    "predicate": {
+      "def": "anon_27",
+      "kind": "def",
+      "printable": "anon_27"
+    },
+    "returnType": "uint32_t",
+    "storageType": "::mlir::IntegerAttr",
+    "summary": "32-bit signless integer attribute whose value is positive",
+    "valueType": {
+      "def": "I32",
+      "kind": "def",
+      "printable": "I32"
+    }
+  },
+  "anon_26": {
+    "!superclasses": [
+      "Pred",
+      "CPred"
+    ],
+    "predExpr": "(::llvm::cast<::mlir::IntegerAttr>($_self).getValue().isStrictlyPositive())"
+  },
+  "anon_27": {
+    "!superclasses": [
+      "Pred",
+      "CombinedPred",
+      "And"
+    ],
+    "children": [
+      {
+        "def": "anon_8",
+        "kind": "def",
+        "printable": "anon_8"
+      },
+      {
+        "def": "anon_26",
+        "kind": "def",
+        "printable": "anon_26"
+      }
+    ]
+  },
+  "anon_28": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_29": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_3": {
+    "!superclasses": [
+      "Pred",
+      "CPred"
+    ],
+    "predExpr": "(::llvm::isa<::mlir::BoolAttr>($_self))"
+  },
+  "anon_30": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_31": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_32": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_33": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "RankedTensorOf",
+      "TensorRankOf",
+      "1DTensorOf",
+      "TFL_RuntimeType",
+      "TFL_1DTensorOf"
+    ],
+    "cppType": "::mlir::RankedTensorType"
+  },
+  "anon_34": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_35": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_36": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Variadic",
+      "TFL_RuntimeType",
+      "TFL_VariadicTensorOf"
+    ],
+    "baseType": {
+      "def": "anon_7",
+      "kind": "def",
+      "printable": "anon_7"
+    },
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_37": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_38": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "RankedTensorOf",
+      "TensorRankOf",
+      "1DTensorOf",
+      "TFL_RuntimeType",
+      "TFL_1DTensorOf"
+    ],
+    "cppType": "::mlir::RankedTensorType"
+  },
+  "anon_39": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "RankedTensorOf",
+      "TensorRankOf",
+      "0DTensorOf",
+      "TFL_RuntimeType",
+      "TFL_0DTensorOf"
+    ],
+    "cppType": "::mlir::RankedTensorType"
+  },
+  "anon_4": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "AttrConstraint",
+      "Attr",
+      "OptionalAttr"
+    ],
+    "baseAttr": {
+      "def": "BoolAttr",
+      "kind": "def",
+      "printable": "BoolAttr"
+    },
+    "isOptional": 1,
+    "predicate": {
+      "def": "anon_3",
+      "kind": "def",
+      "printable": "anon_3"
+    },
+    "returnType": "::std::optional< bool >",
+    "storageType": " ::mlir::BoolAttr ",
+    "summary": "bool attribute",
+    "valueType": {
+      "def": "I1",
+      "kind": "def",
+      "printable": "I1"
+    }
+  },
+  "anon_40": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Variadic",
+      "TFL_RuntimeType",
+      "TFL_VariadicTensorOf"
+    ],
+    "baseType": {
+      "def": "anon_7",
+      "kind": "def",
+      "printable": "anon_7"
+    },
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_41": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_42": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_5": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf",
+      "TFL_RuntimeType",
+      "TFL_TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_6": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Variadic",
+      "TFL_RuntimeType",
+      "TFL_VariadicTensorOf"
+    ],
+    "baseType": {
+      "def": "anon_7",
+      "kind": "def",
+      "printable": "anon_7"
+    },
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_7": {
+    "!superclasses": [
+      "Constraint",
+      "AttrTypeConstraint",
+      "TypeConstraint",
+      "Type",
+      "ShapedContainerType",
+      "TensorOf"
+    ],
+    "cppType": "::mlir::TensorType"
+  },
+  "anon_8": {
+    "!superclasses": [
+      "Pred",
+      "CombinedPred",
+      "And"
+    ],
+    "children": [
+      {
+        "def": "anon_9",
+        "kind": "def",
+        "printable": "anon_9"
+      },
+      {
+        "def": "anon_10",
+        "kind": "def",
+        "printable": "anon_10"
+      }
+    ]
+  },
+  "anon_9": {
+    "!superclasses": [
+      "Pred",
+      "CPred"
+    ],
+    "predExpr": "(::llvm::isa<::mlir::IntegerAttr>($_self))"
+  },
+  "ins": {
+    "!superclasses": []
+  },
+  "outs": {
+    "!superclasses": []
+  }
+}

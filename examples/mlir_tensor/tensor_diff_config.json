@@ -1,0 +1,14 @@
+{
+  "ops": {
+    "tensor.ConcatOp": {
+      "bounds": {
+        "max_rank": 3
+      }
+    },
+    "tensor.ReshapeOp": {
+      "bounds": {
+        "max_rank": 4
+      }
+    }
+  }
+}

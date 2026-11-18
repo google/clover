@@ -1,0 +1,218 @@
+# Copyright 2026 The Clover authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://llvm.org/LICENSE.txt
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+# Currently...this is just a placeholder for testing and bootstrapping.
+# This will grow "real" functionality as we go along, and soon!
+
+# Sentinel value matching mlir::ShapedType::kDynamic (INT64_MIN).
+DYNAMIC_DIM = -9223372036854775807 - 1
+
+# Actually not very random.
+RANDOM_VALUE = 1
+
+
+def all_axes_valid(axes: list[int], rank: int) -> bool:
+  """Returns True if every axis in `axes` is in `[0, rank)`."""
+  return all(0 <= axis and axis < rank for axis in axes)
+
+
+def axes_unique(axes: list[int]) -> bool:
+  """Returns True if `axes` contains no duplicate values."""
+  return all(
+      not any(axes[j] == axes[i] for j in range(i)) for i in range(len(axes))
+  )
+
+
+def canonicalize_axis(axis: int, rank: int) -> int:
+  """Returns `axis` normalized into `[0, rank)` (`CanonicalizeAxis`)."""
+  return axis + rank if axis < 0 else axis
+
+
+def ceil_div(numerator: int, denominator: int) -> int:
+  """Returns `ceil(numerator / denominator)`, exactly (`MathUtil::CeilOfRatio`).
+
+  Floor division is Python-exact in both backends, so negating around it gives
+  the ceiling for either sign of `denominator`, which must be non-zero.
+  """
+  return -((-numerator) // denominator)
+
+
+# Compiler built-ins (e.g. `constant_int`, `constant_ints`) have `...` stub
+# bodies because they are lowered directly by cloverc, cpp_emitter, and
+# z3_emitter.
+def constant_int(x: tensor) -> optional[int]:
+  """Returns the splat integer value when `x` is a constant splat tensor, or None."""
+  ...
+
+
+def constant_ints(x: tensor) -> optional[list[int]]:
+  """Returns the elements of `x` when it is a constant 1-D integer tensor, or None."""
+  ...
+
+
+def dim_at_least_if_static(dim: int, lower_bound: int) -> bool:
+  """Returns True if `dim` is dynamic (`DYNAMIC_DIM`) or `>= lower_bound`."""
+  return dim == DYNAMIC_DIM or dim >= lower_bound
+
+
+def dim_at_most_if_static(dim: int, upper_bound: int) -> bool:
+  """Returns True if `dim` is dynamic (`DYNAMIC_DIM`) or `<= upper_bound`."""
+  return dim == DYNAMIC_DIM or dim <= upper_bound
+
+
+def dims_compatible(d1: int, d2: int) -> bool:
+  """Returns True if `d1` and `d2` are equal or either is DYNAMIC_DIM."""
+  return d1 == DYNAMIC_DIM or d2 == DYNAMIC_DIM or d1 == d2
+
+
+def dims_equal_if_static(d1: int, d2: int) -> bool:
+  """Returns True if `d1` and `d2` are equal whenever both are static."""
+  return d1 == DYNAMIC_DIM or d2 == DYNAMIC_DIM or d1 == d2
+
+
+def has_static_shape(t: tensor) -> bool:
+  """Returns true if `t` is ranked and has no dynamic dimensions."""
+  # Inlines `is_ranked(t)`: helpers must be defined before use, and this file
+  # is kept alphabetized.
+  return t.shape is not None and DYNAMIC_DIM not in t.shape
+
+
+def is_dynamic_dim(dim: int) -> bool:
+  """Returns true if `dim` represents a dynamic tensor dimension (`kDynamic`)."""
+  return dim == DYNAMIC_DIM
+
+
+def is_permuted_shape(
+    input_shape: list[int], perm: list[int], output_shape: list[int]
+) -> bool:
+  """Returns True if `output_shape` is `input_shape` permuted by `perm`.
+
+  This relational predicate replaces `permute(shape, perm) -> list[int]` because
+  runtime list construction is not supported in Clover.
+  """
+  return (
+      len(input_shape) == len(perm)
+      and len(output_shape) == len(perm)
+      and all(output_shape[i] == input_shape[perm[i]] for i in range(len(perm)))
+  )
+
+
+def is_quantized_type(elem_type: type_meta) -> bool:
+  """Returns true if `elem_type` is an MLIR quantized element type."""
+  return isinstance(elem_type, quantized)
+
+
+def is_ranked(t: tensor) -> bool:
+  """Returns true if `t` is a ranked tensor (`t.shape is not None`)."""
+  return t.shape is not None
+
+
+def is_static_dim(dim: int) -> bool:
+  """Returns True if `dim` is a static dimension (not `DYNAMIC_DIM`)."""
+  return dim != DYNAMIC_DIM
+
+
+def is_valid_axis(axis: int, rank: int) -> bool:
+  """Returns true if `axis` is in `[-rank, rank)` (`CanCanonicalizeAxis`)."""
+  return -rank <= axis < rank
+
+
+def num_static_elements(shape: list[int]) -> int:
+  """Returns the product of dimensions in a static `shape`."""
+  total = 1
+  for d in shape:
+    total = total * d
+  return total
+
+
+def permuted_shapes_compatible(
+    input_shape: list[int], perm: list[int], output_shape: list[int]
+) -> bool:
+  """Returns True if `input_shape` permuted by `perm` is compatible with `output_shape`."""
+  return (
+      len(input_shape) == len(perm)
+      and len(output_shape) == len(perm)
+      and all(
+          dims_compatible(input_shape[perm[i]], output_shape[i])
+          for i in range(len(perm))
+      )
+  )
+
+
+def ranks_match_or_unranked(a: tensor, b: tensor) -> bool:
+  """Returns true if `a` or `b` is unranked or their ranks match (`AllRanksMatchOrUnranked`)."""
+  return a.shape is None or b.shape is None or len(a.shape) == len(b.shape)
+
+
+def right_aligned_dim(shape: list[int], target_rank: int, axis: int) -> int:
+  """Returns the dimension of `shape` at `axis` when right-aligned to `target_rank`."""
+  return (
+      1
+      if axis < target_rank - len(shape)
+      else shape[axis - (target_rank - len(shape))]
+  )
+
+
+# TODO: Temporary workaround until Clover supports `__str__` /
+# `__repr__` and structured type/shape formatting; delete `shape_str` and
+# `tensor_type_str` as soon as that support lands.
+def shape_str(shape: list[int]) -> str:
+  """Formats a shape list as an MLIR dimension string (e.g., `'2x?x4'`)."""
+  ...
+
+
+def shapes_compatible(a: list[int], b: list[int]) -> bool:
+  """Returns True if `a` and `b` have the same rank and each dimension pair is compatible."""
+  return len(a) == len(b) and all(
+      dims_compatible(a[i], b[i]) for i in range(len(a))
+  )
+
+
+def tensor_has_rank_or_is_unranked(t: tensor, min_rank: int) -> bool:
+  """Returns true if `t` is unranked or has rank at least `min_rank`."""
+  return t.shape is None or len(t.shape) >= min_rank
+
+
+# TODO: Temporary workaround until Clover supports `__str__` /
+# `__repr__` and structured type/shape formatting; delete `shape_str` and
+# `tensor_type_str` as soon as that support lands.
+def tensor_type_str(shape: list[int], element_type: type_meta) -> str:
+  """Formats a `(shape, element_type)` pair as an MLIR tensor type string (e.g., `'tensor<2x?xf32>'`)."""
+  ...
+
+
+def unique_valid_axes(axes: list[int], rank: int) -> bool:
+  """Returns True if every axis in `axes` is in `[0, rank)` and `axes` contains no duplicates."""
+  return all_axes_valid(axes, rank) and axes_unique(axes)
+
+
+# TODO: Should we have more Clover-native types? How can we do
+# this and still lower to C++ (in the case of "special" types like Tensor)?
+# class Tensor:
+#   DYNAMIC_RANK = -1
+# 
+#   def __init__(self, shape: list[int] | None, element_type: type_meta):
+#     self.shape = shape
+#     self.element_type = element_type
+# 
+#   def is_ranked(self) -> bool:
+#     return self.shape is not None
+
+# TODO: I'd _really_ like to have an actuall class def for
+# Verifiers, but we'd need to support abstract classes, etc., which might take
+# a COLOSSAL amount of work and...might just be overkill?
+# class Verifier:
+#   def verify(self):
+#     pass

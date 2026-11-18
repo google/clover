@@ -1,0 +1,10 @@
+{
+  "default_max_rank": 6,
+  "ops": {
+    "tfl.OneHotOp": {"packed_output_rank_delta": 1},
+    "tfl.PackOp": {"packed_output_rank_delta": 1},
+    "tfl.PadOp": {"constant_operand_max_ranks": {"padding": 2}},
+    "tfl.PadV2Op": {"constant_operand_max_ranks": {"padding": 2}},
+    "tfl.ReshapeOp": {"max_rank": 4}
+  }
+}

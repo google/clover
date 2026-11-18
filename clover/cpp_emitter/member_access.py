@@ -1,0 +1,899 @@
+# Copyright 2026 The Clover authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://llvm.org/LICENSE.txt
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+"""Member access, shaped type lowering, and optional unwrapping for C++ emitter."""
+
+from collections.abc import Callable
+import re
+from typing import Any, cast
+
+from clover import floating_point as fp
+from clover import types as types_mod
+from clover import utils
+from clover.cpp_emitter import builtins
+from clover.cpp_emitter import emitc_utils
+from clover.cpp_emitter import namespaces
+from clover.cpp_emitter import verbatim
+from mlir import ir
+from mlir.dialects import emitc
+
+
+def ap_scalar_conversion(
+    scalar_type: types_mod.Type | None, cpp_type: str
+) -> tuple[str, str] | None:
+  """Returns `(raw_cpp_type, ext_fn)` if `scalar_type` is an `APInt`/`APFloat` attribute."""
+  if isinstance(scalar_type, types_mod.FloatType) and utils.is_apfloat_cpp_type(
+      cpp_type
+  ):
+    return ('llvm::APFloat', apfloat_convert_fn(scalar_type))
+  if isinstance(scalar_type, types_mod.IntegerType) and utils.is_apint_cpp_type(
+      cpp_type
+  ):
+    ext_fn = 'getZExtValue' if scalar_type.is_unsigned else 'getSExtValue'
+    return ('llvm::APInt', ext_fn)
+  return None
+
+
+def _emit_elements_attr_extraction(
+    dst_var: ir.Value,
+    attr_val: ir.Value,
+    *,
+    elem_cpp_type: str,
+    ext_fn: str,
+    is_optional: bool,
+    op_val: ir.Value | None = None,
+    member_name: str = '',
+) -> None:
+  """Emits integer vector extraction from `(optional) ElementsAttr` into `dst_var`.
+
+  Args:
+    dst_var: Destination `ir.Value` holding the extracted `std::vector<T>`.
+    attr_val: The MLIR attribute `ir.Value` (or optional wrapper) being read.
+    elem_cpp_type: C++ type of vector elements (e.g. `'int64_t'`).
+    ext_fn: The `llvm::APInt` bit-width extension method name (`'getSExtValue'`
+      for signed or signless target integer types, or `'getZExtValue'` for
+      unsigned target integer types), invoked on each element prior to
+      `static_cast`ing to `elem_cpp_type`.
+    is_optional: Whether the attribute is wrapped in `std::optional`.
+    op_val: Optional MLIR operation `ir.Value` for emitting op errors if the
+      attribute elements are not integer/index types.
+    member_name: Member name string used in op error diagnostics.
+  """
+  attr_ref = '(*{})' if is_optional else '{}'
+  guard = ''
+  guard_args: list[ir.Value] = []
+  if op_val is not None:
+    escaped_msg = verbatim.escape_cpp_string(
+        f'{member_name} must hold integers.', for_verbatim=True
+    )
+    guard = (
+        f'if (!{attr_ref}.getElementType().isIntOrIndex()) return'
+        f' {{}}.emitOpError({escaped_msg});'
+    )
+    guard_args = [attr_val, op_val]
+
+  def push_values_str(vector: str) -> str:
+    return (
+        'for (const llvm::APInt& element :'
+        f' {attr_ref}.getValues<llvm::APInt>())'
+        f' {vector}.push_back(static_cast<{elem_cpp_type}>(element.{ext_fn}()));'
+    )
+
+  if is_optional:
+    fmt = (
+        f'if ({{}}.has_value()) {{{{ {guard + " " if guard else ""}'
+        f'std::vector<{elem_cpp_type}> elements;'
+        f' {push_values_str("elements")} {{}} = std::move(elements); }}'
+    )
+    verbatim.emit_via_format_string(
+        fmt, [attr_val, *guard_args, attr_val, dst_var]
+    )
+  else:
+    if guard:
+      verbatim.emit_via_format_string(guard, guard_args)
+    verbatim.emit_via_format_string(push_values_str('{}'), [attr_val, dst_var])
+
+
+def _emit_optional_unwrap_or_default(
+    dst_var: ir.Value,
+    opt_val: ir.Value,
+    cpp_res_type: str,
+) -> None:
+  """Emits `<dst> = <opt>.has_value() ? *(<opt>) : <cpp_res_type>();`.
+
+  Args:
+    dst_var: Destination `ir.Value` receiving the unwrapped value or default.
+    opt_val: The `std::optional` `ir.Value` to unwrap.
+    cpp_res_type: C++ result type whose default value is used when empty.
+  """
+  fmt = f'{{}} = {{}}.has_value() ? *({{}}) : {cpp_res_type}();'
+  verbatim.emit_via_format_string(fmt, [dst_var, opt_val, opt_val])
+
+
+def _emit_range_to_vector(
+    dst_var: ir.Value,
+    range_val: ir.Value,
+    vec_cpp_type: str,
+) -> None:
+  """Emits `<dst> = <vec_cpp_type>(<range>.begin(), <range>.end());`.
+
+  Args:
+    dst_var: Destination `ir.Value` receiving the constructed vector.
+    range_val: The range/container `ir.Value` whose iterator bounds are used.
+    vec_cpp_type: C++ vector type to construct (e.g. `'std::vector<int64_t>'`).
+  """
+  fmt = f'{{}} = {vec_cpp_type}({{}}.begin(), {{}}.end());'
+  verbatim.emit_via_format_string(fmt, [dst_var, range_val, range_val])
+
+
+def apfloat_convert_fn(float_type: types_mod.FloatType) -> str:
+  """Returns the `llvm::APFloat` conversion method for `float_type`."""
+  if float_type.fmt == fp.FloatFormat.F32:
+    return 'convertToFloat'
+  if float_type.fmt == fp.FloatFormat.F64:
+    return 'convertToDouble'
+  raise ValueError(
+      f'Unsupported FloatType format for APFloat conversion: {float_type}'
+  )
+
+
+def emit_attribute_type(
+    emitter: Any,
+    operand: ir.Value,
+    result_type: ir.Type,
+) -> ir.Value:
+  """Emits `llvm::dyn_cast<mlir::TypedAttr>(attr).getType()` with a null check."""
+  attr_name = namespaces.qualify_cpp_name(emitter, 'mlir::TypedAttr')
+  typed_attr_t = ir.Type.parse(f'!emitc.opaque<"{attr_name}">')
+  cast_op = emitc.CallOpaqueOp(
+      result=[typed_attr_t],
+      callee=f'llvm::dyn_cast<{attr_name}>',
+      arg_operands=[operand],
+  )
+  typed_attr = cast_op.results[0]
+  if not emitter.is_verifier:
+    raise ValueError(
+        'Attribute .type access is only supported inside verifier functions'
+        ' until non-verifier error propagation (mlir::FailureOr<T>) is'
+        ' implemented.'
+    )
+  if emitter.has_op_receiver:
+    verbatim.emit_guard_return_error(
+        '!{}',
+        [typed_attr],
+        emitter.fn_args[0],
+        'Expected a TypedAttr',
+    )
+  else:
+    fail_str = namespaces.qualify_cpp_name(emitter, 'mlir::failure') + '()'
+    verbatim.emit_guard_return_failure('!{}', [typed_attr], fail_str)
+  return emitter.get_value(
+      emitc.MemberCallOpaqueOp(
+          result=[result_type],
+          receiver=typed_attr,
+          callee=ir.StringAttr.get('getType'),
+          arg_operands=[],
+      )
+  )
+
+
+def emit_elements_attr_values(
+    emitter: Any,
+    operand: ir.Value,
+    getter: str,
+    declared_type: types_mod.Type,
+    cpp_type: str,
+    result_type: ir.Type,
+    member_name: str,
+) -> ir.Value:
+  """Emits integer vector extraction for an `ElementsAttr` op member.
+
+  Values are read as `llvm::APInt`s and sign- (or, for unsigned element types,
+  zero-) extended, so the attribute's element width need not match the declared
+  `list[...]` element type (e.g. an untyped `ElementsAttr` holding `i32`s read
+  as
+  `list[i64]`). In verifiers, attributes with non-integer elements are rejected
+  with `<member> must hold integers.` before any value is read.
+
+  Args:
+    emitter: The active `CppEmitter`.
+    operand: The EmitC value of the op.
+    getter: The getter call, e.g. `getSliceSize()`.
+    declared_type: The member's declared `list[...]` or `optional[list[...]]`
+      type.
+    cpp_type: The normalized C++ attribute type, e.g. `mlir::ElementsAttr`.
+    result_type: The EmitC type of the resulting (optional) vector.
+    member_name: The op member's name, for diagnostics.
+
+  Returns:
+    The EmitC value of the (optional) vector.
+  """
+  unwrapped_type, is_optional = types_mod.unwrap_optional(declared_type)
+  list_t = cast(types_mod.ListType, unwrapped_type)
+  elem_emitc_type = namespaces.map_ast_type(emitter, list_t.element_type)
+  elem_cpp = namespaces.get_cpp_type_name(emitter, elem_emitc_type)
+  element_type = list_t.element_type
+  is_unsigned = (
+      isinstance(element_type, types_mod.IntegerType)
+      and element_type.is_unsigned
+  )
+  ext_fn = 'getZExtValue' if is_unsigned else 'getSExtValue'
+  raw_cpp_type = namespaces.qualify_cpp_name(emitter, cpp_type.lstrip(':'))
+  if is_optional:
+    attr_emitc_type = ir.Type.parse(
+        f'!emitc.opaque<"std::optional<{raw_cpp_type}>">'
+    )
+  else:
+    attr_emitc_type = ir.Type.parse(f'!emitc.opaque<"{raw_cpp_type}">')
+  attr_val = emitter.get_value(
+      emitc.MemberOp(
+          result=attr_emitc_type,
+          member=getter,
+          operand=operand,
+      )
+  )
+  op_val = (
+      emitter.fn_args[0]
+      if (emitter.is_verifier and emitter.has_op_receiver)
+      else None
+  )
+  var_val = emitc_utils.declare_emitc_var(result_type)
+  _emit_elements_attr_extraction(
+      var_val,
+      attr_val,
+      elem_cpp_type=elem_cpp,
+      ext_fn=ext_fn,
+      is_optional=is_optional,
+      op_val=op_val,
+      member_name=member_name,
+  )
+  return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+
+def emit_get_global_symbol(emitter: Any, op: ir.Operation) -> None:
+  """Emits EmitC operations to retrieve a symbol defined at global scope."""
+  sym_name = cast(ir.FlatSymbolRefAttr, op.attributes['name']).value
+  result_type = namespaces.map_type(emitter, op.result.type)
+
+  ctx_provider = find_context_provider(emitter)
+  if sym_name not in builtins.ISINSTANCE_TYPE_CLASSES:
+    try:
+      clover_type = types_mod.parse_clover_type(sym_name)
+      mnemonic = str(clover_type.to_mlir_type())
+    except ValueError:
+      mnemonic = None
+    if mnemonic is not None and not mnemonic.startswith('!clover.'):
+      if ctx_provider is None:
+        raise ValueError(
+            f'Cannot resolve MLIR type symbol {sym_name!r} in function'
+            f' {emitter.func_name!r}: function has no op, mlir::Value, or'
+            ' mlir::Type argument providing getContext()'
+        )
+      ctx_name = namespaces.qualify_cpp_name(emitter, 'mlir::MLIRContext')
+      ctx_type = ir.Type.parse(f'!emitc.ptr<!emitc.opaque<"{ctx_name}">>')
+      ctx_op = emitc.MemberCallOpaqueOp(
+          result=[ctx_type],
+          receiver=ctx_provider,
+          callee=ir.StringAttr.get('getContext'),
+          arg_operands=[],
+      )
+      ctx_val = ctx_op.results[0]
+
+      string_ref_type = ir.Type.parse('!emitc.opaque<"llvm::StringRef">')
+      sym_name_literal = emitc.LiteralOp(
+          value=ir.StringAttr.get(f'llvm::StringRef("{mnemonic}")'),
+          result=string_ref_type,
+      )
+
+      parse_type_name = namespaces.qualify_cpp_name(emitter, 'mlir::parseType')
+      type_op = emitc.CallOpaqueOp(
+          result=[result_type],
+          callee=parse_type_name,
+          arg_operands=[sym_name_literal.result, ctx_val],
+      )
+      emitter.value_map[op.result] = type_op.results[0]
+      return
+
+  cpp_sym_name = namespaces.qualify_symbol(emitter, sym_name)
+  emitter.value_map[op.result] = emitter.get_value(
+      emitter.get_value(
+          emitc.LiteralOp(
+              value=ir.StringAttr.get(cpp_sym_name),
+              result=result_type,
+          )
+      )
+  )
+
+
+def emit_get_instance_member(emitter: Any, op: ir.Operation) -> None:
+  """Emits EmitC operations to retrieve a member from an op instance."""
+  member_name = cast(ir.StringAttr, op.attributes['member_name']).value
+  operand = emitter._get_emitc_value(op.operands[0])
+  operand_type_str = str(op.operands[0].type)
+  result_type = namespaces.map_type(emitter, op.result.type)
+
+  if (
+      operand_type_str in SPECIAL_MEMBER_ACCESSORS
+      and member_name in SPECIAL_MEMBER_ACCESSORS[operand_type_str]
+  ):
+    handler = SPECIAL_MEMBER_ACCESSORS[operand_type_str][member_name]
+    emitter.value_map[op.result] = handler(emitter, operand, result_type)
+  elif (
+      types_mod.OptionalType.matches(operand_type_str)
+      and member_name == 'value'
+  ):
+    emitter.value_map[op.result] = unwrap_optional(
+        emitter, operand, result_type
+    )
+  elif (
+      types_mod.AttributeType.matches(operand_type_str)
+      and member_name == 'type'
+  ):
+    emitter.value_map[op.result] = emit_attribute_type(
+        emitter, operand, result_type
+    )
+  else:
+    declared_member_type = None
+    member_cpp_type = ''
+    ods_getter = None
+    try:
+      operand_clover_t = emitter.get_clover_type(op.operands[0].type)
+      result_clover_t = emitter.get_clover_type(op.result.type)
+      if isinstance(operand_clover_t, types_mod.TypeRef):
+        struct_name = operand_clover_t.name_val
+        meta = (
+            emitter.struct_metadata.get(struct_name)
+            if hasattr(emitter, 'struct_metadata')
+            else None
+        )
+        if meta is not None:
+          declared_member_type = meta.member_types.get(member_name)
+          member_cpp_type = meta.member_cpp_types.get(member_name, '')
+          ods_getter = meta.member_ods_getters.get(member_name)
+        else:
+          declared_member_type = (
+              getattr(emitter, 'struct_member_types', {})
+              .get(struct_name, {})
+              .get(member_name)
+          )
+          member_cpp_type = (
+              getattr(emitter, 'struct_member_cpp_types', {})
+              .get(struct_name, {})
+              .get(member_name, '')
+          )
+          ods_getter = (
+              getattr(emitter, 'struct_member_ods_getters', {})
+              .get(struct_name, {})
+              .get(member_name)
+          )
+    except ValueError:
+      result_clover_t = None
+
+    effective_type = declared_member_type or result_clover_t
+    is_narrowed_optional = isinstance(
+        declared_member_type, types_mod.OptionalType
+    ) and not isinstance(result_clover_t, types_mod.OptionalType)
+    member_emitc_type = (
+        namespaces.map_ast_type(emitter, declared_member_type)
+        if is_narrowed_optional
+        else result_type
+    )
+    getter = 'get' + to_title_case(member_name) + '()'
+    if isinstance(effective_type, types_mod.ListType):
+      member_val = emit_list_member(
+          emitter,
+          operand,
+          ods_getter or getter,
+          effective_type,
+          member_cpp_type,
+          member_emitc_type,
+          member_name,
+      )
+    elif isinstance(effective_type, types_mod.OptionalType):
+      inner_type = effective_type.inner_type
+      ap_conv = ap_scalar_conversion(inner_type, member_cpp_type)
+      match inner_type:
+        case types_mod.ListType():
+          member_val = emit_list_member(
+              emitter,
+              operand,
+              ods_getter or getter,
+              effective_type,
+              member_cpp_type,
+              member_emitc_type,
+              member_name,
+          )
+        case types_mod.StringType():
+          member_val = emit_optional_string_member(
+              emitter, operand, getter, member_emitc_type
+          )
+        case _ if member_cpp_type.removeprefix('::') == 'mlir::Value':
+          member_val = emit_optional_value_member(
+              emitter, operand, getter, member_emitc_type, ods_getter=ods_getter
+          )
+        case _ if ap_conv:
+          raw_cpp_type, ext_fn = ap_conv
+          member_val = emit_optional_ap_scalar_member(
+              emitter,
+              operand,
+              getter,
+              inner_type,
+              raw_cpp_type,
+              ext_fn,
+              member_emitc_type,
+          )
+        case _:
+          member_val = emitter.get_value(
+              emitc.MemberOp(
+                  result=member_emitc_type,
+                  member=getter,
+                  operand=operand,
+              )
+          )
+    else:
+      raw_emitc_type = member_emitc_type
+      ap_conv = ap_scalar_conversion(effective_type, member_cpp_type)
+      match effective_type:
+        case types_mod.IntegerType() if ap_conv:
+          getter = f'{getter}.{ap_conv[1]}()'
+          raw_emitc_type = (
+              ir.IntegerType.get_unsigned(64)
+              if effective_type.is_unsigned
+              else ir.IntegerType.get_signed(64)
+          )
+        case _ if ap_conv:  # `llvm::APFloat`.
+          getter = f'{getter}.{ap_conv[1]}()'
+        case types_mod.IntegerType(signed=None, width=width):
+          # Signless `I<N>Attr` ODS getters (`TypedSignlessIntegerAttrBase`)
+          # return `uint<N>_t`, whereas Clover maps signless `i<N>` to `int<N>_t`.
+          raw_emitc_type = ir.IntegerType.get_unsigned(
+              width or types_mod.DEFAULT_INT_WIDTH
+          )
+        case types_mod.StringType():
+          # String attribute getters return `llvm::StringRef`.
+          getter = f'{getter}.str()'
+      if ods_getter:
+        member_val = emitter.get_value(
+            emitc_utils.emit_deref_first(operand, ods_getter, raw_emitc_type)
+        )
+      else:
+        member_val = emitter.get_value(
+            emitc.MemberOp(
+                result=raw_emitc_type,
+                member=getter,
+                operand=operand,
+            )
+        )
+      if raw_emitc_type != member_emitc_type:
+        target_cpp = namespaces.get_cpp_type_name(emitter, member_emitc_type)
+        member_val = emitter.get_value(
+            emitc.CallOpaqueOp(
+                result=[member_emitc_type],
+                callee=f'static_cast<{target_cpp}>',
+                arg_operands=[member_val],
+            )
+        )
+    if is_narrowed_optional:
+      member_val = unwrap_optional(emitter, member_val, result_type)
+    emitter.value_map[op.result] = member_val
+
+
+def emit_get_scoped_member(emitter: Any, op: ir.Operation) -> None:
+  """Emits EmitC operations to retrieve a static member of some type."""
+  operand = op.operands[0]
+  defining_op = operand.owner
+  raw_op = (
+      defining_op.operation
+      if hasattr(defining_op, 'operation')
+      else defining_op
+  )
+  if (
+      isinstance(raw_op, ir.Operation)
+      and raw_op.name == 'clover.get_global_symbol'
+  ):
+    sym_name = cast(ir.FlatSymbolRefAttr, raw_op.attributes['name']).value
+  else:
+    type_str = str(operand.type)
+    try:
+      clover_t = emitter.get_clover_type(operand.type)
+    except ValueError:
+      clover_t = None
+    if isinstance(clover_t, types_mod.TypeRef):
+      sym_name = clover_t.name_val
+    else:
+      parts = type_str.strip('!').split('.')
+      if len(parts) >= 3 and parts[0] == 'clover':
+        sym_name = f'{parts[1]}.{parts[2]}'
+      else:
+        raise ValueError(
+            f'Unexpected type format for get_scoped_member: {type_str}'
+        )
+
+  qualified_enum = namespaces.qualify_symbol(emitter, sym_name)
+  member_name = cast(ir.StringAttr, op.attributes['member_name']).value
+  cpp_value = f'{qualified_enum}::{member_name}'
+  emitc_type = ir.Type.parse(f'!emitc.opaque<"{qualified_enum}">')
+  emitter.value_map[op.result] = emitter.get_value(
+      emitter.get_value(
+          emitc.LiteralOp(
+              value=ir.StringAttr.get(cpp_value),
+              result=emitc_type,
+          )
+      ),
+  )
+
+
+def emit_list_member(
+    emitter: Any,
+    operand: ir.Value,
+    getter: str,
+    declared_type: types_mod.Type,
+    cpp_type: str,
+    result_type: ir.Type,
+    member_name: str,
+) -> ir.Value:
+  """Dispatches list-typed op member extraction based on `cpp_type`."""
+  normalized_cpp_type = cpp_type.removeprefix('::')
+  converter = LIST_MEMBER_CONVERTERS.get(normalized_cpp_type)
+  if converter is None:
+    raise ValueError(
+        f'Unsupported or missing C++ type for list member {getter}:'
+        f' {cpp_type!r}'
+    )
+  return converter(
+      emitter,
+      operand,
+      getter,
+      declared_type,
+      normalized_cpp_type,
+      result_type,
+      member_name,
+  )
+
+
+def emit_optional_ap_scalar_member(
+    emitter: Any,
+    operand: ir.Value,
+    getter: str,
+    inner_type: types_mod.Type,
+    raw_cpp_type: str,
+    ext_fn: str,
+    result_type: ir.Type,
+) -> ir.Value:
+  """Extracts an optional `llvm::APInt` or `llvm::APFloat` scalar op member."""
+  attr_emitc_type = ir.Type.parse(
+      f'!emitc.opaque<"std::optional<{raw_cpp_type}>">'
+  )
+  attr_val = emitter.get_value(
+      emitc.MemberOp(
+          result=attr_emitc_type,
+          member=getter,
+          operand=operand,
+      )
+  )
+  var_val = emitc_utils.declare_emitc_var(result_type)
+  inner_cpp = namespaces.get_cpp_type_name(
+      emitter, namespaces.map_ast_type(emitter, inner_type)
+  )
+  val_expr = f'{{}}->{ext_fn}()'
+  if isinstance(inner_type, types_mod.IntegerType) and inner_type.width != 64:
+    val_expr = f'static_cast<{inner_cpp}>({val_expr})'
+  verbatim.emit_optional_from_cond(
+      var_val,
+      '{}.has_value()',
+      [attr_val],
+      inner_cpp,
+      val_expr,
+      [attr_val],
+  )
+  return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+
+def emit_optional_string_member(
+    emitter: Any,
+    operand: ir.Value,
+    getter: str,
+    result_type: ir.Type,
+) -> ir.Value:
+  """Extracts an optional string attribute as a `std::optional<std::string>`.
+
+  ODS getters of optional string attributes return
+  `std::optional<llvm::StringRef>`.
+
+  Args:
+    emitter: The active `CppEmitter`.
+    operand: The EmitC value of the op.
+    getter: The getter call, e.g. `getName()`.
+    result_type: The EmitC `std::optional<std::string>` result type.
+
+  Returns:
+    The EmitC value of the `std::optional<std::string>`.
+  """
+  string_ref = namespaces.qualify_cpp_name(emitter, 'llvm::StringRef')
+  attr_val = emitter.get_value(
+      emitc.MemberOp(
+          result=ir.Type.parse(f'!emitc.opaque<"std::optional<{string_ref}>">'),
+          member=getter,
+          operand=operand,
+      )
+  )
+  var_val = emitc_utils.declare_emitc_var(result_type)
+  verbatim.emit_optional_from_cond(
+      var_val,
+      '{}.has_value()',
+      [attr_val],
+      'std::string',
+      '{}->str()',
+      [attr_val],
+  )
+  return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+
+def emit_optional_value_member(
+    emitter: Any,
+    operand: ir.Value,
+    getter: str,
+    result_type: ir.Type,
+    ods_getter: str | None = None,
+) -> ir.Value:
+  """Extracts an `Optional<...>` operand or result as a `std::optional`.
+
+  The ODS getter returns a null `mlir::Value` when the operand (result) is
+  absent; presence is tested via `static_cast<bool>(v)`, so `.getType()` is
+  never called on a null value.
+
+  Args:
+    emitter: The active `CppEmitter`.
+    operand: The EmitC value of the op.
+    getter: The getter call, e.g. `getDynamicShape()`.
+    result_type: The EmitC `std::optional<mlir::Value>` result type.
+    ods_getter: Optional untyped ODS getter, e.g. `getODSOperands(0)`.
+
+  Returns:
+    The EmitC value of the `std::optional<mlir::Value>`.
+  """
+  value_name = namespaces.qualify_cpp_name(emitter, 'mlir::Value')
+  if ods_getter:
+    var_val = emitc_utils.declare_emitc_var(result_type)
+    verbatim.emit_optional_from_cond(
+        var_val,
+        f'!{{}}.{ods_getter}.empty()',
+        [operand],
+        value_name,
+        f'*{{}}.{ods_getter}.begin()',
+        [operand],
+    )
+    return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+  raw_val = emitter.get_value(
+      emitc.MemberOp(
+          result=ir.Type.parse(f'!emitc.opaque<"{value_name}">'),
+          member=getter,
+          operand=operand,
+      )
+  )
+  var_val = emitc_utils.declare_emitc_var(result_type)
+  verbatim.emit_optional_from_cond(
+      var_val,
+      'static_cast<bool>({})',
+      [raw_val],
+      value_name,
+      '{}',
+      [raw_val],
+  )
+  return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+
+def emit_shaped_type_member(
+    emitter: Any,
+    operand: ir.Value,
+    callee_name: str,
+    result_type: ir.Type,
+) -> ir.Value:
+  """Helper to emit shaped type member access."""
+  type_name = namespaces.qualify_cpp_name(emitter, 'mlir::Type')
+  mlir_type_t = ir.Type.parse(f'!emitc.opaque<"{type_name}">')
+  get_type_op = emitc.MemberCallOpaqueOp(
+      result=[mlir_type_t],
+      receiver=operand,
+      callee=ir.StringAttr.get('getType'),
+      arg_operands=[],
+  )
+
+  shaped_name = namespaces.qualify_cpp_name(emitter, 'mlir::ShapedType')
+  shaped_type_t = ir.Type.parse(f'!emitc.opaque<"{shaped_name}">')
+  cast_op = emitc.CallOpaqueOp(
+      result=[shaped_type_t],
+      callee=f'llvm::cast<{shaped_name}>',
+      arg_operands=[get_type_op.results[0]],
+  )
+
+  return emitter.get_value(
+      emitc.MemberCallOpaqueOp(
+          result=[result_type],
+          receiver=cast_op.results[0],
+          callee=ir.StringAttr.get(callee_name),
+          arg_operands=[],
+      )
+  )
+
+
+def emit_tensor_shape(
+    emitter: Any,
+    operand: ir.Value,
+    result_type: ir.Type,
+) -> ir.Value:
+  """Emits a `hasRank()`-guarded tensor shape access (`optional` or `vector`)."""
+  type_name = namespaces.qualify_cpp_name(emitter, 'mlir::Type')
+  mlir_type_t = ir.Type.parse(f'!emitc.opaque<"{type_name}">')
+  get_type_op = emitc.MemberCallOpaqueOp(
+      result=[mlir_type_t],
+      receiver=operand,
+      callee=ir.StringAttr.get('getType'),
+      arg_operands=[],
+  )
+
+  shaped_name = namespaces.qualify_cpp_name(emitter, 'mlir::ShapedType')
+  shaped_type_t = ir.Type.parse(f'!emitc.opaque<"{shaped_name}">')
+  cast_op = emitc.CallOpaqueOp(
+      result=[shaped_type_t],
+      callee=f'llvm::cast<{shaped_name}>',
+      arg_operands=[get_type_op.results[0]],
+  )
+  shaped_val = cast_op.results[0]
+
+  var_val = emitc_utils.declare_emitc_var(result_type)
+  if str(result_type).startswith('!emitc.opaque<"std::optional<'):
+    verbatim.emit_optional_from_cond(
+        var_val,
+        '{}.hasRank()',
+        [shaped_val],
+        'std::vector<int64_t>',
+        '{}.getShape().vec()',
+        [shaped_val],
+    )
+  else:
+    verbatim.emit_ternary_assign(
+        var_val,
+        '{}.hasRank()',
+        [shaped_val],
+        '{}.getShape().vec()',
+        [shaped_val],
+        'std::vector<int64_t>()',
+        [],
+    )
+  return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+
+def emit_value_range_values(
+    emitter: Any,
+    operand: ir.Value,
+    getter: str,
+    declared_type: types_mod.Type,
+    cpp_type: str,
+    result_type: ir.Type,
+    member_name: str,
+) -> ir.Value:
+  """Emits `std::vector<T>(r.begin(), r.end())` for a variadic op member.
+
+  `Variadic<...>` operand (result) getters return an
+  `mlir::Operation::operand_range` (`result_range`) of `mlir::Value`s (or
+  `mlir::OpResult`s), which are copied into the `std::vector` that `list[...]`
+  lowers to.
+
+  Args:
+    emitter: The active `CppEmitter`.
+    operand: The EmitC value of the op.
+    getter: The getter call, e.g. `getValues()`.
+    declared_type: The member's declared `list[...]` type.
+    cpp_type: The normalized C++ range type, e.g.
+      `mlir::Operation::operand_range`.
+    result_type: The EmitC type of the resulting vector.
+    member_name: The op member's name (unused).
+
+  Returns:
+    The EmitC value of the vector.
+  """
+  del member_name  # Unused.
+  list_t = cast(types_mod.ListType, declared_type)
+  elem_emitc_type = namespaces.map_ast_type(emitter, list_t.element_type)
+  elem_cpp = namespaces.get_cpp_type_name(emitter, elem_emitc_type)
+  vec_cpp = f'std::vector<{elem_cpp}>'
+  range_cpp = namespaces.qualify_cpp_name(emitter, cpp_type.lstrip(':'))
+  range_val = emitter.get_value(
+      emitc.MemberOp(
+          result=ir.Type.parse(f'!emitc.opaque<"{range_cpp}">'),
+          member=getter,
+          operand=operand,
+      )
+  )
+  var_val = emitc_utils.declare_emitc_var(result_type)
+  _emit_range_to_vector(var_val, range_val, vec_cpp)
+  return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+
+def find_context_provider(emitter: Any) -> ir.Value | None:
+  """Returns a function argument that provides `.getContext()`, if any."""
+  if emitter.is_verifier and emitter.fn_args:
+    return emitter.fn_args[0]
+  for arg in emitter.fn_args:
+    if (
+        is_opaque_type(arg.type, 'mlir::Value')
+        or is_opaque_type(arg.type, 'Value')
+        or is_opaque_type(arg.type, 'mlir::Type')
+        or is_opaque_type(arg.type, 'Type')
+    ):
+      return arg
+  return None
+
+
+def is_opaque_type(ir_type: ir.Type, cpp_name: str) -> bool:
+  """Returns whether `ir_type` is `!emitc.opaque<"<cpp_name>">`."""
+  return ir_type == ir.Type.parse(
+      f'!emitc.opaque<"{cpp_name}">', context=ir_type.context
+  )
+
+
+def to_title_case(name: str) -> str:
+  """Converts a snake_case name to TitleCase matching `llvm::convertToCamelFromSnakeCase`."""
+  if not name:
+    return ''
+  return name[:1].upper() + re.sub(
+      r'_([a-z])', lambda m: m.group(1).upper(), name[1:]
+  )
+
+
+def unwrap_optional(
+    emitter: Any, opt_operand: ir.Value, result_type: ir.Type
+) -> ir.Value:
+  """Emits `opt.has_value() ? *opt : T()` to unwrap a narrowed optional."""
+  cpp_res_type = namespaces.get_cpp_type_name(emitter, result_type)
+  var_val = emitc_utils.declare_emitc_var(result_type)
+  _emit_optional_unwrap_or_default(var_val, opt_operand, cpp_res_type)
+  return emitter.get_value(emitc.LoadOp(result_type, var_val))
+
+
+# Maps the normalized C++ attribute return/storage type of a list-typed op
+# member to its C++ vector extraction helper.
+LIST_MEMBER_CONVERTERS: dict[str, Callable[..., ir.Value]] = {
+    'mlir::DenseIntElementsAttr': emit_elements_attr_values,
+    'mlir::ElementsAttr': emit_elements_attr_values,
+    'mlir::Operation::operand_range': emit_value_range_values,
+    'mlir::Operation::result_range': emit_value_range_values,
+}
+
+# Maps tensor member names to their C++ extraction functions.
+TENSOR_MEMBER_ACCESSORS: dict[str, Callable[..., ir.Value]] = {
+    'element_type': lambda emitter, operand, res_type: (
+        emit_shaped_type_member(emitter, operand, 'getElementType', res_type)
+    ),
+    'shape': emit_tensor_shape,
+    'type': lambda emitter, operand, res_type: emitter.get_value(
+        emitc.MemberCallOpaqueOp(
+            result=[res_type],
+            receiver=operand,
+            callee=ir.StringAttr.get('getType'),
+            arg_operands=[],
+        )
+    ),
+}
+
+# Maps type + member name to a function that emits the member access.
+SPECIAL_MEMBER_ACCESSORS: dict[str, dict[str, Callable[..., ir.Value]]] = {
+    '!clover.clover_type<ANY>': TENSOR_MEMBER_ACCESSORS,
+    '!clover.runtime_type': TENSOR_MEMBER_ACCESSORS,
+    '!clover.typeref<Tensor>': TENSOR_MEMBER_ACCESSORS,
+    '!clover.typeref<tensor>': TENSOR_MEMBER_ACCESSORS,
+}

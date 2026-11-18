@@ -1,0 +1,454 @@
+# Copyright 2026 The Clover authors
+#
+# Licensed under the Apache License v2.0 with LLVM Exceptions (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     https://llvm.org/LICENSE.txt
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+"""Unit tests for control_flow.py."""
+
+import ast
+
+from absl.testing import absltest
+from clover import clover_attrs
+from clover import clover_ops
+from clover import types as types_mod
+from clover.cloverc import builtins
+from clover.cloverc import cloverc_lib
+from clover.cloverc import context as context_mod
+from clover.cloverc import control_flow
+from clover.cloverc import scope as scope_mod
+from mlir import ir
+from mlir.dialects import scf
+
+
+class ControlFlowTest(absltest.TestCase):
+  """Unit tests for structured control-flow lowering and state tracking."""
+
+  def setUp(self):
+    super().setUp()
+    self.mlir_ctx = ir.Context()
+    self.mlir_ctx.load_all_available_dialects()
+    self.mlir_ctx.allow_unregistered_dialects = True
+    self.enter_context(self.mlir_ctx)
+
+    self.loc = ir.Location.file('test.clover', 1, 0)
+    self.enter_context(self.loc)
+
+    self.mlir_module = ir.Module.create()
+    self.enter_context(ir.InsertionPoint(self.mlir_module.body))
+
+    self.root_scope = scope_mod.Scope(parent=None)
+    builtins.init_builtins(self.root_scope)
+    self.module_scope = self.root_scope.push_scope()
+
+    self.ctx = context_mod.CompilationContext(
+        src_filename='test.clover',
+        current_scope=self.module_scope,
+        mlir_context=self.mlir_ctx,
+        root_scope=self.root_scope,
+        module=self.mlir_module,
+    )
+    self.converter = cloverc_lib.CloverConverter(ctx=self.ctx)
+
+  def test_block_has_fallible_op_false_for_non_fallible_ops(self):
+    staging_op = control_flow.create_staging_op(1, self.loc)
+    block = staging_op.regions[0].blocks.append()
+    with ir.InsertionPoint(block):
+      c1 = clover_ops.literal(
+          value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 1),
+          result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+          loc=self.loc,
+      )
+      c2 = clover_ops.literal(
+          value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 2),
+          result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+          loc=self.loc,
+      )
+      clover_ops.binop(
+          result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+          kind=clover_attrs.BinOpKind.ADD,
+          lhs=c1,
+          rhs=c2,
+          loc=self.loc,
+      )
+    self.assertFalse(control_flow.block_has_fallible_op(block))
+    staging_op.erase()
+
+  def test_block_has_fallible_op_true_for_direct_get_element(self):
+    staging_op = control_flow.create_staging_op(1, self.loc)
+    block = staging_op.regions[0].blocks.append()
+    with ir.InsertionPoint(block):
+      idx = clover_ops.literal(
+          value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 0),
+          result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+          loc=self.loc,
+      )
+      list_type = types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+      dummy_seq = clover_ops.literal(
+          value=ir.ArrayAttr.get(
+              [ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 42)]
+          ),
+          result=list_type.to_mlir_type(),
+          loc=self.loc,
+      )
+      clover_ops.get_element(
+          result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+          sequence=dummy_seq,
+          index=idx,
+          loc=self.loc,
+      )
+    self.assertTrue(control_flow.block_has_fallible_op(block))
+    staging_op.erase()
+
+  def test_block_has_fallible_op_true_for_nested_get_element(self):
+    staging_op = control_flow.create_staging_op(1, self.loc)
+    block = staging_op.regions[0].blocks.append()
+    with ir.InsertionPoint(block):
+      cond = clover_ops.literal(
+          value=ir.BoolAttr.get(True),
+          result=types_mod.BoolType().to_mlir_type(),
+          loc=self.loc,
+      )
+      if_op = scf.IfOp(cond, [], has_else=False, loc=self.loc)
+      with ir.InsertionPoint(if_op.then_block):
+        idx = clover_ops.literal(
+            value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 0),
+            result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+            loc=self.loc,
+        )
+        list_type = types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+        dummy_seq = clover_ops.literal(
+            value=ir.ArrayAttr.get(
+                [ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 42)]
+            ),
+            result=list_type.to_mlir_type(),
+            loc=self.loc,
+        )
+        clover_ops.get_element(
+            result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+            sequence=dummy_seq,
+            index=idx,
+            loc=self.loc,
+        )
+        scf.YieldOp([], loc=self.loc)
+    self.assertTrue(control_flow.block_has_fallible_op(block))
+    staging_op.erase()
+
+  def test_block_has_fallible_op_true_for_optional_tensor_unwraps(self):
+    tensor = self.root_scope.get_type('tensor')
+    optional_tensor = types_mod.OptionalType(tensor)
+    op_type = types_mod.StructType(
+        name='test.MaskOp',
+        members={'input': tensor, 'mask': optional_tensor},
+    )
+    self.module_scope.add_type('test.MaskOp', op_type)
+    op_ref = types_mod.TypeRef('test.MaskOp').to_mlir_type()
+
+    def member_block(member_name: str, result_type: types_mod.Type):
+      staging_op = control_flow.create_staging_op(1, self.loc)
+      block = staging_op.regions[0].blocks.append(op_ref)
+      with ir.InsertionPoint(block):
+        clover_ops.get_instance_member(
+            value=block.arguments[0],
+            member_name=ir.StringAttr.get(member_name),
+            result=result_type.to_mlir_type(),
+            loc=self.loc,
+        )
+      return staging_op, block
+
+    # A narrowed `optional[tensor]` struct member read needs the scope.
+    staging_op, block = member_block('mask', tensor)
+    self.assertTrue(
+        control_flow.block_has_fallible_op(block, self.module_scope)
+    )
+    self.assertFalse(control_flow.block_has_fallible_op(block))
+    staging_op.erase()
+    # Neither a plain tensor member nor an unnarrowed optional is fallible.
+    for member_name, result_type in (
+        ('input', tensor),
+        ('mask', optional_tensor),
+    ):
+      staging_op, block = member_block(member_name, result_type)
+      self.assertFalse(
+          control_flow.block_has_fallible_op(block, self.module_scope)
+      )
+      staging_op.erase()
+    # Unwrapping an `optional[tensor]` SSA value is fallible without a scope.
+    staging_op = control_flow.create_staging_op(1, self.loc)
+    block = staging_op.regions[0].blocks.append(optional_tensor.to_mlir_type())
+    with ir.InsertionPoint(block):
+      clover_ops.get_instance_member(
+          value=block.arguments[0],
+          member_name=ir.StringAttr.get('value'),
+          result=tensor.to_mlir_type(),
+          loc=self.loc,
+      )
+    self.assertTrue(control_flow.block_has_fallible_op(block))
+    staging_op.erase()
+
+  def test_classify_assigned_symbol_body_local(self):
+    scope = scope_mod.Scope(parent=self.module_scope)
+    kind = control_flow.classify_assigned_symbol(scope, 'unbound', self.loc)
+    self.assertEqual(kind, control_flow.SymbolFlowKind.BODY_LOCAL)
+
+  def test_classify_assigned_symbol_carried_value(self):
+    scope = scope_mod.Scope(parent=self.module_scope)
+    val = clover_ops.literal(
+        value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 1),
+        result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+        loc=self.loc,
+    )
+    scope.add_symbol(
+        'x',
+        scope_mod.ResolvedNode(value=val, type=types_mod.DEFAULT_INT_TYPE),
+    )
+    kind = control_flow.classify_assigned_symbol(scope, 'x', self.loc)
+    self.assertEqual(kind, control_flow.SymbolFlowKind.CARRIED)
+
+  def test_classify_assigned_symbol_function_rejected(self):
+    scope = scope_mod.Scope(parent=self.module_scope)
+    scope.add_symbol(
+        'my_func',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.FunctionType(
+                inputs=[],
+                outputs=[types_mod.DEFAULT_INT_TYPE],
+            ),
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        'Cannot reassign outer local function `my_func` inside a conditional'
+        ' branch: local functions cannot be branch-carried',
+    ):
+      control_flow.classify_assigned_symbol(
+          scope,
+          'my_func',
+          self.loc,
+          construct_label='conditional branch',
+          carried_label='branch-carried',
+      )
+
+  def test_classify_assigned_symbol_module_rejected(self):
+    scope = scope_mod.Scope(parent=self.module_scope)
+    scope.add_symbol(
+        'my_mod',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.ImportType(types_mod.ModulePath(['my_mod'])),
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        'Cannot reassign imported module `my_mod` inside a runtime loop:'
+        ' modules cannot be loop-carried',
+    ):
+      control_flow.classify_assigned_symbol(scope, 'my_mod', self.loc)
+
+  def test_classify_assigned_symbol_type_meta_rejected(self):
+    scope = scope_mod.Scope(parent=self.module_scope)
+    scope.add_symbol(
+        'my_meta',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.TypeMetaType(types_mod.DEFAULT_INT_TYPE),
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r'Cannot reassign outer local symbol `my_meta` of type `type_meta.*`'
+        r' inside a runtime loop: type metadata values cannot be loop-carried',
+    ):
+      control_flow.classify_assigned_symbol(scope, 'my_meta', self.loc)
+
+  def test_classify_assigned_symbol_comptime_only_rejected(self):
+    scope = scope_mod.Scope(parent=self.module_scope)
+    scope.add_symbol(
+        'comptime_sym',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.StringType(),
+            constant_value='hello',
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        'Cannot reassign outer local symbol `comptime_sym` of type `str`'
+        ' inside a runtime loop: compile-time-only values with no SSA'
+        ' representation cannot be loop-carried',
+    ):
+      control_flow.classify_assigned_symbol(scope, 'comptime_sym', self.loc)
+
+  def test_create_staging_op_and_migrate_block_ops(self):
+    staging_op = control_flow.create_staging_op(2, self.loc)
+    self.assertEqual(len(staging_op.regions), 2)
+    src_block = staging_op.regions[0].blocks.append()
+
+    with self.ctx.insertion_guard(src_block):
+      lit_op = clover_ops.literal(
+          value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 42),
+          result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+          loc=self.loc,
+      )
+
+    self.assertLen(list(src_block.operations), 1)
+
+    dst_block = staging_op.regions[1].blocks.append()
+    control_flow.migrate_block_ops(src_block, dst_block)
+
+    self.assertEmpty(list(src_block.operations))
+    self.assertLen(list(dst_block.operations), 1)
+    self.assertEqual(list(dst_block.operations)[0], lit_op.owner)
+    staging_op.erase()
+
+  def test_poison_symbol(self):
+    scope = scope_mod.Scope(parent=None)
+    control_flow.poison_symbol(scope, 'bad_var', 'cannot access bad_var')
+    with self.assertRaisesRegex(ValueError, 'cannot access bad_var'):
+      scope.get_symbol('bad_var')
+    sym = scope.symbol_table['bad_var']
+    self.assertEqual(sym.poison_error, 'cannot access bad_var')
+    self.assertIsNone(sym.value)
+    self.assertEqual(sym.type, types_mod.NoneType())
+
+  def test_get_leaked_symbols(self):
+    fn_scope = scope_mod.Scope(parent=self.module_scope)
+    scope = scope_mod.Scope(parent=fn_scope)
+    val1 = clover_ops.literal(
+        value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 1),
+        result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+        loc=self.loc,
+    )
+    val2 = clover_ops.literal(
+        value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 2),
+        result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+        loc=self.loc,
+    )
+    val3 = clover_ops.literal(
+        value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 3),
+        result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+        loc=self.loc,
+    )
+
+    scope.add_symbol(
+        'outer_var',
+        scope_mod.ResolvedNode(value=val1, type=types_mod.DEFAULT_INT_TYPE),
+    )
+    scope.add_symbol(
+        'unmodified_var',
+        scope_mod.ResolvedNode(value=val1, type=types_mod.DEFAULT_INT_TYPE),
+    )
+
+    then_symbols = {
+        'outer_var': scope_mod.ResolvedNode(
+            value=val2, type=types_mod.DEFAULT_INT_TYPE
+        ),
+        'unmodified_var': scope_mod.ResolvedNode(
+            value=val1, type=types_mod.DEFAULT_INT_TYPE
+        ),
+        'joint_var': scope_mod.ResolvedNode(
+            value=val2, type=types_mod.DEFAULT_INT_TYPE
+        ),
+        'one_sided_var': scope_mod.ResolvedNode(
+            value=val2, type=types_mod.DEFAULT_INT_TYPE
+        ),
+        'poisoned_var': scope_mod.ResolvedNode(
+            value=None, type=types_mod.NoneType(), poison_error='err'
+        ),
+    }
+    else_symbols = {
+        'outer_var': scope_mod.ResolvedNode(
+            value=val3, type=types_mod.DEFAULT_INT_TYPE
+        ),
+        'unmodified_var': scope_mod.ResolvedNode(
+            value=val1, type=types_mod.DEFAULT_INT_TYPE
+        ),
+        'joint_var': scope_mod.ResolvedNode(
+            value=val3, type=types_mod.DEFAULT_INT_TYPE
+        ),
+    }
+
+    leaked = control_flow.get_leaked_symbols(scope, then_symbols, else_symbols)
+    self.assertIn('outer_var', leaked)
+    self.assertIn('joint_var', leaked)
+    self.assertNotIn('unmodified_var', leaked)
+    self.assertNotIn('one_sided_var', leaked)
+    self.assertNotIn('poisoned_var', leaked)
+
+  def test_emit_if_rejects_reassigning_local_function(self):
+    code = """
+def outer():
+  def helper() -> int:
+    return 1
+  if True:
+    helper = 2
+"""
+    with self.assertRaisesRegex(
+        ValueError,
+        'Cannot reassign outer local function `helper` inside a conditional'
+        ' branch: local functions cannot be branch-carried',
+    ):
+      tree = ast.parse(code)
+      for stmt in tree.body:
+        self.converter.visit(stmt)
+
+  def test_emit_if_narrowed_optional_is_not_none_with_else_assignment(self):
+    code = """
+def test_fn(x: optional[int]) -> int:
+  if x is not None:
+    pass
+  else:
+    x = 0
+  return x
+"""
+    tree = ast.parse(code)
+    for stmt in tree.body:
+      self.converter.visit(stmt)
+    fn_sym = self.module_scope.get_symbol('test_fn')
+    self.assertIsInstance(fn_sym.type, types_mod.FunctionType)
+    self.assertEqual(fn_sym.type.output(), types_mod.IntegerType())
+
+  def test_emit_if_narrowed_optional_is_none_with_then_assignment(self):
+    code = """
+def test_fn(x: optional[int]) -> int:
+  if x is None:
+    x = 0
+  return x
+"""
+    tree = ast.parse(code)
+    for stmt in tree.body:
+      self.converter.visit(stmt)
+    fn_sym = self.module_scope.get_symbol('test_fn')
+    self.assertIsInstance(fn_sym.type, types_mod.FunctionType)
+    self.assertEqual(fn_sym.type.output(), types_mod.IntegerType())
+
+  def test_staging_block_erases_on_exit_and_error(self):
+    with control_flow.staging_block(self.loc) as block:
+      self.assertIsInstance(block, ir.Block)
+      with ir.InsertionPoint(block):
+        clover_ops.literal(
+            value=ir.IntegerAttr.get(ir.IntegerType.get_signed(64), 1),
+            result=types_mod.DEFAULT_INT_TYPE.to_mlir_type(),
+            loc=self.loc,
+        )
+
+    class DummyError(Exception):
+      pass
+
+    with self.assertRaises(DummyError):
+      with control_flow.staging_block(self.loc) as block:
+        raise DummyError('error in staging')
+
+
+if __name__ == '__main__':
+  absltest.main()

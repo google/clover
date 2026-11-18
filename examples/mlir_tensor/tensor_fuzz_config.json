@@ -1,0 +1,7 @@
+{
+  "default_max_rank": 6,
+  "ops": {
+    "tensor.ConcatOp": {"max_rank": 3},
+    "tensor.ReshapeOp": {"max_rank": 4}
+  }
+}
