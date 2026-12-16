@@ -30,6 +30,7 @@ py_library(
     deps = [
         "//clover:clover_dialect_py",
         "//clover:floating_point",
+        "//clover:types",
         "//clover:utils",
         "//clover/sampler",
         "//clover/sampler:negative_sampler",
@@ -70,6 +71,7 @@ filegroup(
         exclude = [
             "BUILD",
             "differential/**",
+            "graph_fuzzer/**",
         ],
     ),
 )

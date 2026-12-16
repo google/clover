@@ -16,58 +16,21 @@
 """End-to-end Z3 verifier tests for ops using imported Clover helpers."""
 
 import re
-from typing import Any
 
 from absl.testing import absltest
-from mlir import ir
+from clover.z3_emitter import z3_emitter_lib
+from clover.z3_emitter import z3_emitter_test_lib
 from mlir.dialects import func  # pylint: disable=unused-import
 from mlir.dialects import scf  # pylint: disable=unused-import
 import z3
 
-from clover import clover_dialect
-from clover import utils
-from clover.z3_emitter import z3_emitter_lib
-from clover.z3_emitter import z3_emitter_test_lib
 
-_E2E_OPS_MLIR_PATH = "clover/test/e2e_ops_verifiers.clover.mlir"
-
-
-class E2eOpsZ3Test(absltest.TestCase):
+class E2eOpsZ3Test(z3_emitter_test_lib.MlirFileZ3TestBase):
   """Z3 verifier tests exercising cross-module Clover helpers."""
 
-  ir_text: str
-  ctx: ir.Context
-  module: ir.Module
-
-  @classmethod
-  def setUpClass(cls):
-    super().setUpClass()
-    mlir_file = utils.get_resource_filename(_E2E_OPS_MLIR_PATH)
-    with open(mlir_file, "rt", encoding="utf-8") as f:
-      cls.ir_text = f.read()
-    cls.ctx = ir.Context()
-    clover_dialect.register_dialect(cls.ctx)
-    cls.ctx.load_all_available_dialects()
-    cls.ctx.allow_unregistered_dialects = True
-    with cls.ctx, ir.Location.unknown():
-      cls.module = ir.Module.parse(cls.ir_text, cls.ctx)
-
-  def setUp(self):
-    super().setUp()
-    z3_emitter_test_lib.configure_z3_test_limits(self)
-    self.enter_context(self.ctx)
-    self.enter_context(ir.Location.unknown())
-
-  def _check(
-      self,
-      solver: z3.Solver,
-      *assumptions: Any,
-      expected: z3.CheckSatResult | None = None,
-  ) -> z3.CheckSatResult:
-    """Runs `solver.check(*assumptions)` with limits and diagnostics."""
-    return z3_emitter_test_lib.check_with_limits(
-        self, solver, *assumptions, expected=expected
-    )
+  MLIR_RESOURCE_PATH = (
+      "clover/test/e2e_ops_verifiers.clover.mlir"
+  )
 
   def test_confined_op_z3(self):
     """Verifies Z3InputGenerator on ConfinedOp using e2e_helpers.MAX_CONFINED_VALUE."""

@@ -15,6 +15,8 @@
 
 """Tests for `z3_emitter/utils.py`."""
 
+from unittest import mock
+
 from absl.testing import absltest
 from clover import types as clover_types
 from clover.z3_emitter import types as z3_types
@@ -137,6 +139,47 @@ class DeconstructValAndTypeMetaTest(absltest.TestCase):
       self.assertEqual(decoded, type_str)
 
 
+class SetRandomSeedTest(absltest.TestCase):
+  """Tests `utils.to_z3_uint32_seed` and `utils.set_random_seed`."""
+
+  def test_preserves_uint32_seeds_verbatim(self):
+    for seed in (0, 1, 42, (1 << 31) - 1, 1 << 31, (1 << 32) - 1):
+      self.assertEqual(utils.to_z3_uint32_seed(seed), seed)
+
+  def test_folds_64bit_and_negative_seeds_into_uint32(self):
+    wide_a = (1 << 40) + 7
+    wide_b = (2 << 40) + 7
+    folded_a = utils.to_z3_uint32_seed(wide_a)
+    folded_b = utils.to_z3_uint32_seed(wide_b)
+    self.assertBetween(folded_a, 0, (1 << 32) - 1)
+    self.assertBetween(folded_b, 0, (1 << 32) - 1)
+    self.assertNotEqual(folded_a, folded_b)
+    neg_one = utils.to_z3_uint32_seed(-1)
+    neg_two = utils.to_z3_uint32_seed(-2)
+    self.assertNotEqual(neg_one, 0)
+    self.assertNotEqual(neg_one, neg_two)
+    # Pin a negative seed wider than 64 bits (96-bit two's complement chunks
+    # 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFD) to catch bit-width rounding errors.
+    self.assertEqual(utils.to_z3_uint32_seed(-(1 << 65) - 1), 0x9E50AD4D)
+
+  def test_set_random_seed_accepts_64bit_and_negative_seeds(self):
+    for seed in (
+        0,
+        42,
+        (1 << 32) - 1,
+        (1 << 62) + 42,
+        (1 << 63) - 1,
+        -7,
+    ):
+      solver = z3.Solver()
+      with mock.patch.object(solver, 'set', wraps=solver.set) as mock_set:
+        utils.set_random_seed(solver, seed)
+      mock_set.assert_called_once_with(
+          'random_seed', utils.to_z3_uint32_seed(seed)
+      )
+      self.assertEqual(solver.check(), z3.sat)
+
+
 class SetRlimitTest(absltest.TestCase):
   """Tests `utils.set_rlimit` solver configuration."""
 
@@ -152,6 +195,58 @@ class SetRlimitTest(absltest.TestCase):
     # `Z3Exception('canceled')` from `Solver.check()`.
     self.assertEqual(
         _nra_calls_after_check(lambda s: utils.set_rlimit(s, 3_000_000)), 0
+    )
+
+
+class SubtagHelpersTest(absltest.TestCase):
+  """Tests `utils.get_subtag` and `utils.subtag_matches_sort`."""
+
+  def test_subtag_matches_sort_symbolic_and_folded(self):
+    super_dt = z3.Datatype('SubtagSuperTest')
+    super_dt.declare(
+        'mk_super',
+        ('member_x', z3.IntSort()),
+        (utils.SUBTAG_Z3_FIELD, z3.IntSort()),
+    )
+    super_sort = super_dt.create()
+    super_sort.type_id = 10
+    super_sort.subtag_accessor = getattr(super_sort, utils.SUBTAG_Z3_FIELD)
+
+    child_sort = z3.DeclareSort('SubtagChildTest')
+    setattr(child_sort, 'type_id', 11)
+    super_sort.child_sorts = [child_sort]
+
+    empty_sort = z3.DeclareSort('SubtagEmptyTest')
+
+    sym = z3.Const('sym_super', super_sort)
+    self.assertEqual(
+        utils.subtag_matches_sort(super_sort, sym, child_sort),
+        super_sort.subtag_accessor(sym) == 11,
+    )
+    self.assertEqual(
+        utils.subtag_matches_sort(super_sort, sym, super_sort),
+        z3.Or(
+            super_sort.subtag_accessor(sym) == 10,
+            super_sort.subtag_accessor(sym) == 11,
+        ),
+    )
+    self.assertEqual(
+        utils.subtag_matches_sort(super_sort, sym, empty_sort),
+        z3.BoolVal(False),
+    )
+
+    # Constructor applications beta-reduce and constant-fold to `BoolVal`.
+    ctor_val = super_sort.constructor(0)(z3.IntVal(7), z3.IntVal(11))
+    self.assertEqual(utils.get_subtag(super_sort, ctor_val), z3.IntVal(11))
+    self.assertEqual(
+        utils.subtag_matches_sort(super_sort, ctor_val, child_sort),
+        z3.BoolVal(True),
+    )
+    other_child = z3.DeclareSort('SubtagOtherChildTest')
+    setattr(other_child, 'type_id', 12)
+    self.assertEqual(
+        utils.subtag_matches_sort(super_sort, ctor_val, other_child),
+        z3.BoolVal(False),
     )
 
 

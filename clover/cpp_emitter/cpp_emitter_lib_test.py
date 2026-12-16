@@ -487,6 +487,51 @@ class CppEmitterLibTest(absltest.TestCase):
         "flat_operand_idx += {}.getODSOperands(2).size();", emitc_text
     )
 
+  def test_fallible_helper_with_shaped_first_arg_gets_implicit_op_arg(self):
+    """A fallible helper starting with `shaped`/`tensor` must not use arg0 as op."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {members = [], sym_name = "shaped"} : () -> ()
+          "clover.declare_struct"() {members = [], parent = "shaped", sym_name = "tensor"} : () -> ()
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [{name = "input", ods_operand_index = 0 : i64, type = !clover.typeref<tensor>}],
+            sym_name = "test.CheckOp"
+          } : () -> ()
+          func.func private @assert_shaped(%s: !clover.typeref<shaped>) {
+            %c = "clover.literal"() {value = true} : () -> i1
+            %msg = "clover.literal"() {value = "bad shaped"} : () -> !clover.string
+            "clover.assert_"(%c, %msg) : (i1, !clover.string) -> ()
+            return
+          }
+          func.func @verify_test_CheckOp(%arg0: !clover.typeref<test.CheckOp>) attributes {clover_base_op = "test.CheckOp"} {
+            %in = "clover.get_instance_member"(%arg0) {member_name = "input"} : (!clover.typeref<test.CheckOp>) -> !clover.typeref<tensor>
+            %s = "clover.cast"(%in) : (!clover.typeref<tensor>) -> !clover.typeref<shaped>
+            %unused = "clover.call"(%s) {callee = @assert_shaped} : (!clover.typeref<shaped>) -> !clover.none
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_text = str(cpp_module)
+    self.assertIn(
+        'func.func @assert_shaped(%arg0: !emitc.opaque<"auto">,'
+        ' %arg1: !emitc.opaque<"Value">) -> !emitc.opaque<"LogicalResult">',
+        emitc_text,
+    )
+    self.assertIn(
+        'emitc.call_opaque "::mlir::test::assert_shaped"(%arg0, %0) :'
+        ' (!emitc.opaque<"CheckOp">, !emitc.opaque<"Value">) ->'
+        ' !emitc.opaque<"LogicalResult">',
+        emitc_text,
+    )
+
 
 class CppEmitterSnippetsTest(absltest.TestCase):
   """Tests for private snippet helpers in cpp_emitter_lib.py and builtins.py."""

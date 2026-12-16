@@ -671,6 +671,92 @@ TEST_F(E2eOpsCcTest, ConstantOpReads2DAnd3DConstantStrides) {
   EXPECT_EQ(err, "stride 2 mismatch: got 40, expected 30");
 }
 
+TEST_F(E2eOpsCcTest, ArrayAttrsOpReadsIntArrayAndDenseArrayAttrs) {
+  std::string err;
+  ArrayAttrsOp op;
+  op.error_out = &err;
+  mlir::Builder builder(&context_);
+  op.perm = builder.getI64ArrayAttr({1, 0});
+  op.opt_perm = builder.getI32ArrayAttr({0, 1});
+  op.strides = {1, 2};
+  op.opt_dilation = llvm::SmallVector<int32_t>{1, 1};
+  op.flags = {true, false};
+  op.scales = {1.5f, 2.5f};
+  EXPECT_TRUE(mlir::succeeded(verify_test_ArrayAttrsOp(op))) << err;
+  EXPECT_EQ(err, "");
+}
+
+TEST_F(E2eOpsCcTest, ArrayAttrsOpRejectsInvalidValuesAndNonIntegerElements) {
+  mlir::Builder builder(&context_);
+  auto make_valid = [&](std::string* err) {
+    ArrayAttrsOp op;
+    op.error_out = err;
+    op.perm = builder.getI64ArrayAttr({1, 0});
+    op.strides = {1, 2};
+    op.flags = {true, false};
+    op.scales = {1.0f, 2.0f};
+    return op;
+  };
+
+  {
+    std::string err;
+    ArrayAttrsOp op = make_valid(&err);
+    op.perm = builder.getI64ArrayAttr({-1, 0});
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "perm must be non-negative, got -1");
+  }
+  {
+    std::string err;
+    ArrayAttrsOp op = make_valid(&err);
+    op.perm = builder.getArrayAttr({builder.getF32FloatAttr(1.0f),
+                                    builder.getI64IntegerAttr(0)});
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "perm must hold integers.");
+  }
+  {
+    std::string err;
+    ArrayAttrsOp op = make_valid(&err);
+    // Null ArrayAttr inside std::optional is treated as absent (matching ODS).
+    op.opt_perm = mlir::ArrayAttr();
+    EXPECT_TRUE(mlir::succeeded(verify_test_ArrayAttrsOp(op))) << err;
+    op.opt_perm = builder.getI32ArrayAttr({0});
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "opt_perm length mismatch");
+    op.opt_perm = builder.getArrayAttr(
+        {builder.getStringAttr("x"), builder.getI32IntegerAttr(1)});
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "opt_perm must hold integers.");
+  }
+  {
+    std::string err;
+    ArrayAttrsOp op = make_valid(&err);
+    op.strides = {0, 1};
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "strides[0] must be positive");
+  }
+  {
+    std::string err;
+    ArrayAttrsOp op = make_valid(&err);
+    op.opt_dilation = llvm::SmallVector<int32_t>{1};
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "opt_dilation length mismatch");
+  }
+  {
+    std::string err;
+    ArrayAttrsOp op = make_valid(&err);
+    op.flags = {true};
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "flags length mismatch");
+  }
+  {
+    std::string err;
+    ArrayAttrsOp op = make_valid(&err);
+    op.scales = {1.0f};
+    EXPECT_TRUE(mlir::failed(verify_test_ArrayAttrsOp(op)));
+    EXPECT_EQ(err, "scales length mismatch");
+  }
+}
+
 TEST_F(E2eOpsCcTest, ElementsOpReadsIntegerElementsOfAnyWidth) {
   std::string err;
   ElementsOp op;

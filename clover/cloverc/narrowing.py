@@ -46,30 +46,49 @@ def get_narrowings(
 materialize_symbol_value = value_resolver.materialize_symbol_value
 
 
+def _refine_struct_members(
+    base: types_mod.StructType,
+    overlay: types_mod.StructType,
+    *,
+    allow_new: bool = False,
+) -> types_mod.StructType:
+  """Returns `base` with any narrower member types from `overlay` applied."""
+  updated = dict(base.members)
+  for k, overlay_v in overlay.transitive_members().items():
+    if base.has_member(k):
+      base_v = base.get_member(k)
+      refined = narrow_type(base_v, overlay_v)
+      if refined != base_v or k in updated:
+        updated[k] = refined
+    elif allow_new:
+      updated[k] = overlay_v
+  return base.with_members(updated) if updated != base.members else base
+
+
 def narrow_type(
     current_type: types_mod.Type, target_type: types_mod.Type
 ) -> types_mod.Type:
   """Refines `current_type` toward `target_type` without widening."""
   if current_type == target_type:
     return current_type
-  if isinstance(target_type, types_mod.StructType) and (
-      not target_type.mnemonic()
-      or (
-          isinstance(current_type, types_mod.StructType)
-          and current_type.mnemonic() == target_type.mnemonic()
-      )
-  ):
+  if isinstance(target_type, types_mod.StructType):
     if not isinstance(current_type, types_mod.StructType):
+      if not target_type.mnemonic():
+        return current_type
+    elif not target_type.mnemonic() or current_type.is_subtype_of(target_type):
+      allow_new = (
+          not target_type.mnemonic()
+          or current_type.mnemonic() == target_type.mnemonic()
+      )
+      return _refine_struct_members(
+          current_type, target_type, allow_new=allow_new
+      )
+    elif target_type.is_subtype_of(current_type):
+      # Preserve already-narrowed member types (e.g. `x.shape is not None`
+      # before `isinstance(x, tensor)`) when refining a supertype to a subtype.
+      return _refine_struct_members(target_type, current_type)
+    else:
       return current_type
-    new_members = dict(current_type.members)
-    for k, v in target_type.members.items():
-      new_members[k] = narrow_type(new_members[k], v) if k in new_members else v
-    return types_mod.StructType(
-        name=current_type.mnemonic(),
-        members=new_members,
-        member_constraints=current_type.member_constraints,
-        member_constraint_summaries=current_type.member_constraint_summaries,
-    )
   if isinstance(current_type, types_mod.OptionalType) and not isinstance(
       target_type, types_mod.OptionalType
   ):

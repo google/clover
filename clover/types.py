@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, cast, overload, override
+from typing import Any, TypeGuard, cast, overload, override
 
 from clover import floating_point as fp
 from mlir import ir
@@ -735,6 +735,44 @@ DEFAULT_INT_WIDTH = 64
 DEFAULT_INT_TYPE = IntegerType(width=DEFAULT_INT_WIDTH, signed=True)
 
 
+def _describes_container_elem(expected: Type, actual: Type) -> bool:
+  """Checks container element compatibility without covariant struct subtyping.
+
+  Container types (`list[T]`, `optional[T]`) are invariant in `StructType`
+  identity because `!clover.list<!clover.typeref<tensor>>` and
+  `!clover.list<!clover.typeref<shaped>>` (and their Z3 sorts) are distinct
+  representations without elementwise container cast operations.
+
+  Args:
+    expected: The expected container element type.
+    actual: The actual container element type.
+
+  Returns:
+    Whether `expected` describes `actual` under invariant struct matching.
+  """
+  if (
+      isinstance(expected, StructType)
+      and isinstance(actual, StructType)
+      and expected.mnemonic() != actual.mnemonic()
+  ):
+    return False
+  return expected.describes(actual)
+
+
+def is_shaped_struct(clover_type: Type) -> TypeGuard[StructType]:
+  """Returns whether `clover_type` is `shaped`, `tensor`, or a subtype.
+
+  Also recognizes standalone `StructType('tensor')` (without `parent=shaped`)
+  so isolated unit-test fixtures need not construct the full built-in hierarchy.
+
+  Args:
+    clover_type: The Clover type to inspect.
+  """
+  return isinstance(clover_type, StructType) and any(
+      clover_type.has_ancestor(name) for name in ('shaped', 'tensor')
+  )
+
+
 @register_type('list')
 class ListType(Type):
   """Represents a list type with a specific element type."""
@@ -777,8 +815,8 @@ class ListType(Type):
 
   @override
   def describes(self, other: Type) -> bool:
-    return isinstance(other, ListType) and self.element_type.describes(
-        other.element_type
+    return isinstance(other, ListType) and _describes_container_elem(
+        self.element_type, other.element_type
     )
 
   @override
@@ -1011,8 +1049,8 @@ class OptionalType(Type):
 
   @override
   def describes(self, other: Type) -> bool:
-    return isinstance(other, OptionalType) and self.inner_type.describes(
-        other.inner_type
+    return isinstance(other, OptionalType) and _describes_container_elem(
+        self.inner_type, other.inner_type
     )
 
   @override
@@ -1138,7 +1176,7 @@ class StringType(Type):
 
 @register_type('struct')
 class StructType(Type):
-  """Represents a struct type."""
+  """Represents a struct type, optionally inheriting from a parent struct."""
 
   def __init__(
       self,
@@ -1146,17 +1184,48 @@ class StructType(Type):
       members: Mapping[str, Type] | None = None,
       member_constraints: Mapping[str, str] | None = None,
       member_constraint_summaries: Mapping[str, str] | None = None,
+      parent: StructType | None = None,
   ):
     self._name = name
     self.members = dict(members or {})
     self.member_constraints = dict(member_constraints or {})
     self.member_constraint_summaries = dict(member_constraint_summaries or {})
+    self.parent = parent
+
+  def ancestors(self) -> tuple[StructType, ...]:
+    """Returns `(self, parent, ...)` from most specific to root."""
+    chain: list[StructType] = []
+    seen: set[str] = set()
+    cur: StructType | None = self
+    while cur is not None:
+      mnemonic = cur.mnemonic()
+      if mnemonic and mnemonic in seen:
+        break
+      if mnemonic:
+        seen.add(mnemonic)
+      chain.append(cur)
+      cur = cur.parent
+    return tuple(chain)
+
+  def has_ancestor(self, name: str) -> bool:
+    """Returns whether this struct or any ancestor has mnemonic `name`."""
+    return any(ancestor.mnemonic() == name for ancestor in self.ancestors())
+
+  def transitive_members(self) -> dict[str, Type]:
+    """Returns all members, inheriting from ancestors with child overrides."""
+    merged: dict[str, Type] = {}
+    for ancestor in reversed(self.ancestors()):
+      merged.update(ancestor.members)
+    return merged
 
   @override
   def name(self) -> str:
-    if not self.members:
+    merged_members = self.transitive_members()
+    if not merged_members:
       return f'struct<{self._name}>'
-    members_str = ', '.join(f'{k}: {v.name()}' for k, v in self.members.items())
+    members_str = ', '.join(
+        f'{k}: {v.name()}' for k, v in merged_members.items()
+    )
     return f'struct<{self._name}, {members_str}>'
 
   @override
@@ -1191,12 +1260,16 @@ class StructType(Type):
   def __eq__(self, other: Any) -> bool:
     if not isinstance(other, StructType):
       return NotImplemented
-    return self._name == other._name and self.members == other.members
+    return (
+        self._name == other._name
+        and self.members == other.members
+        and self.parent == other.parent
+    )
 
   @override
   def __hash__(self) -> int:
     sorted_members = tuple(sorted(self.members.items(), key=lambda x: x[0]))
-    return hash((StructType, self._name, sorted_members))
+    return hash((StructType, self._name, sorted_members, self.parent))
 
   def __str__(self) -> str:
     return self.name()
@@ -1205,9 +1278,18 @@ class StructType(Type):
   def to_mlir_type(self) -> ir.Type:
     return ir.Type.parse(f'!clover.typeref<{self._name}>')
 
+  def is_subtype_of(self, other: Type) -> bool:
+    """Returns whether this struct is `other` or descends from `other`."""
+    if not isinstance(other, StructType):
+      return False
+    target_name = other.mnemonic()
+    if not target_name:
+      return self._name == target_name
+    return self.has_ancestor(target_name)
+
   @override
   def describes(self, other: Type) -> bool:
-    return isinstance(other, StructType) and other.mnemonic() == self.mnemonic()
+    return isinstance(other, StructType) and other.is_subtype_of(self)
 
   @override
   def concretize(self) -> StructType:
@@ -1216,15 +1298,31 @@ class StructType(Type):
         members={k: v.concretize() for k, v in self.members.items()},
         member_constraints=self.member_constraints,
         member_constraint_summaries=self.member_constraint_summaries,
+        parent=self.parent.concretize() if self.parent is not None else None,
     )
 
+  def has_member(self, name: str) -> bool:
+    """Returns whether `name` is defined on this struct or any ancestor."""
+    return any(name in ancestor.members for ancestor in self.ancestors())
+
   def get_member(self, name: str) -> Type:
-    if name not in self.members:
-      raise ValueError(f'Member {name} not found in struct {self._name}')
-    return self.members[name]
+    for ancestor in self.ancestors():
+      if name in ancestor.members:
+        return ancestor.members[name]
+    raise ValueError(f'Member {name} not found in struct {self._name}')
 
   def get_member_type(self, name: str) -> Type:
     return self.get_member(name)
+
+  def with_members(self, members: Mapping[str, Type]) -> StructType:
+    """Returns a copy of this struct with updated `members` and preserved metadata."""
+    return StructType(
+        name=self._name,
+        members=members,
+        member_constraints=self.member_constraints,
+        member_constraint_summaries=self.member_constraint_summaries,
+        parent=self.parent,
+    )
 
 
 @register_type('attribute')

@@ -88,6 +88,7 @@ filegroup(
         "//clover/test:all_files",
         "//clover/testing:all_files",
         "//clover/testing/differential:all_files",
+        "//clover/testing/graph_fuzzer:all_files",
         "//clover/tools:all_files",
         "//clover/tools/testdata:all_files",
         "//clover/z3_emitter:all_files",
@@ -110,6 +111,21 @@ py_extension(
         "@llvm-project//mlir:MLIRBindingsPythonNanobindHeadersAndDeps",
         "@nanobind",
         "//clover/ir:dialect_reg",
+    ],
+)
+
+py_library(
+    name = "_runfiles",
+    srcs = ["_runfiles.py"],
+    deps = ["@rules_python//python/runfiles"],
+)
+
+py_test(
+    name = "_runfiles_test",
+    srcs = ["_runfiles_test.py"],
+    deps = [
+        ":_runfiles",
+        "@abseil-py//absl/testing:absltest",
     ],
 )
 
@@ -240,22 +256,7 @@ py_library(
     name = "utils",
     srcs = ["utils.py"],
     visibility = [":friends"],
-    deps = [":utils_runfiles"],
-)
-
-py_library(
-    name = "utils_runfiles",
-    srcs = ["utils_runfiles.py"],
-    deps = ["@rules_python//python/runfiles"],
-)
-
-py_test(
-    name = "utils_runfiles_test",
-    srcs = ["utils_runfiles_test.py"],
-    deps = [
-        ":utils_runfiles",
-        "@abseil-py//absl/testing:absltest",
-    ],
+    deps = [":_runfiles"],
 )
 
 py_test(

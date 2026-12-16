@@ -22,6 +22,81 @@ from absl.testing import parameterized
 from clover import utils
 
 
+class DenseArrayAttrSpecTest(parameterized.TestCase):
+  """Tests for `utils.DenseArrayAttrSpec` metadata and lookup helpers."""
+
+  def test_lookup_tables_cover_all_specs(self):
+    self.assertLen(utils.DENSE_ARRAY_ATTR_SPECS, 7)
+    self.assertLen(utils.DENSE_ARRAY_ATTR_BY_CPP_TYPE, 7)
+    self.assertLen(utils.DENSE_ARRAY_ATTR_BY_ELEMENT_CPP_TYPE, 7)
+    for spec in utils.DENSE_ARRAY_ATTR_SPECS:
+      self.assertEqual(
+          utils.DENSE_ARRAY_ATTR_BY_CPP_TYPE[spec.attr_cpp_type], spec
+      )
+      self.assertEqual(
+          utils.DENSE_ARRAY_ATTR_BY_ELEMENT_CPP_TYPE[spec.element_cpp_type],
+          spec,
+      )
+
+  @parameterized.named_parameters(
+      (
+          "bool_unprefixed",
+          "mlir::DenseBoolArrayAttr",
+          "bool",
+          "i1",
+          None,
+          False,
+      ),
+      (
+          "f32_global",
+          "::mlir::DenseF32ArrayAttr",
+          "float",
+          "f32",
+          None,
+          True,
+      ),
+      (
+          "i64_global",
+          "::mlir::DenseI64ArrayAttr",
+          "int64_t",
+          "i64",
+          64,
+          False,
+      ),
+      (
+          "i8_unprefixed",
+          "mlir::DenseI8ArrayAttr",
+          "int8_t",
+          "i8",
+          8,
+          False,
+      ),
+  )
+  def test_get_dense_array_attr_spec(
+      self,
+      cpp_type,
+      expected_elem_cpp,
+      expected_mlir_elem,
+      expected_bits,
+      expected_is_float,
+  ):
+    spec = utils.get_dense_array_attr_spec(cpp_type)
+    self.assertIsNotNone(spec)
+    assert spec is not None
+    self.assertEqual(spec.element_cpp_type, expected_elem_cpp)
+    self.assertEqual(spec.mlir_element_type, expected_mlir_elem)
+    self.assertEqual(spec.int_bit_width, expected_bits)
+    self.assertEqual(spec.is_float, expected_is_float)
+
+  @parameterized.named_parameters(
+      ("array_attr", "::mlir::ArrayAttr"),
+      ("empty", ""),
+      ("unknown_dense", "mlir::DenseI128ArrayAttr"),
+  )
+  def test_get_dense_array_attr_spec_unknown_returns_none(self, cpp_type):
+    self.assertIsNone(utils.get_dense_array_attr_spec(cpp_type))
+
+
 class GetResourceFilenameTest(absltest.TestCase):
   """Tests for `utils.get_resource_filename`."""
 

@@ -29,7 +29,7 @@ This project follows
 
 All submissions, including submissions by project members, require review. We
 use GitHub pull requests for this purpose. Consult
-[GitHub Help](https://help.github.com/articles/about-pull-requests/) for more
+[GitHub Help](https://docs.github.com/en/pull-requests) for more
 information on using pull requests.
 
 ### Building and testing
@@ -39,14 +39,16 @@ toolchain to build and run the suite locally:
 
 ```bash
 bazel build //...
-bazel test //...
+bazel test --test_tag_filters=-requires-network //...
 ```
 
+(`//:requirements.test` requires network access to check the Python lockfile;
+omit `--test_tag_filters=-requires-network` if you want to run it as well.)
 Uncached first builds compile LLVM/MLIR from source.
 
 ### Pull request import
 
 Accepted pull requests are imported into Google's internal repository and
-synchronized back to `https://github.com/google/clover`
+synchronized back to [github.com/google/clover](https://github.com/google/clover)
 through [Copybara](https://github.com/google/copybara) once CLA and review checks
 pass.

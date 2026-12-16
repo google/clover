@@ -16,7 +16,8 @@
 """Z3 sort declaration, registration, and domain constraints for Clover types."""
 
 from collections.abc import Callable, Sequence
-from typing import Any
+import dataclasses
+from typing import Any, cast
 
 from absl import logging
 from clover import types as types_mod
@@ -26,6 +27,252 @@ from clover.z3_emitter import types as z3_types
 from clover.z3_emitter import utils
 from mlir import ir
 import z3
+
+
+@dataclasses.dataclass(frozen=True)
+class RuntimeValueVariant:
+  """One mutually exclusive concrete tag variant for `opaque_runtime_type`."""
+
+  struct_type: types_mod.StructType
+  sort: Any
+  is_fn: Callable[[Any], Any]
+  unwrap_fn: Callable[[Any], Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class StructHierarchyAnalysis:
+  """Pre-scanned struct inheritance relationships for a Clover MLIR module.
+
+  Attributes:
+    children_by_parent: Maps each parent struct name to its declared direct
+      child struct names.
+    runtime_supertype_targets: Supertype struct names (keys of
+      `children_by_parent`) that are actively targeted as runtime values or
+      direct verifier inputs (e.g. via `isinstance(..., shaped)`, narrowing a
+      `RuntimeType` to `shaped`, or declaring a `shaped` verifier parameter / op
+      member). Supertypes that only appear as static helper parameter types
+      (e.g. `clover.is_ranked(t: shaped)` called with a `tensor`) are excluded
+      so existing specs keep their single-tag `RuntimeType` schemas.
+    struct_ops: Mapping from declared struct name to its `clover.declare_struct`
+      MLIR op, allowing `declare_struct_type` to materialize parents before
+      children regardless of module declaration order.
+  """
+
+  children_by_parent: dict[str, tuple[str, ...]]
+  runtime_supertype_targets: frozenset[str]
+  struct_ops: dict[str, ir.Operation] = dataclasses.field(default_factory=dict)
+
+
+def _mentioned_typeref_names(clover_type: types_mod.Type) -> set[str]:
+  """Collects `TypeRef` target names mentioned anywhere inside `clover_type`."""
+  match clover_type:
+    case types_mod.TypeRef():
+      return {clover_type.name_val}
+    case types_mod.OptionalType():
+      return _mentioned_typeref_names(clover_type.inner_type)
+    case types_mod.ListType():
+      return _mentioned_typeref_names(clover_type.element_type)
+    case _:
+      return set()
+
+
+def _op_mentions_supertype_target(
+    op: ir.Operation, supertypes: set[str]
+) -> set[str]:
+  """Returns supertype names targeted as runtime values by `op`."""
+  found: set[str] = set()
+  op_name = op.name
+  if op_name == 'clover.literal' and 'value' in op.attributes:
+    res_type = types_mod.parse_clover_type(str(op.result.type))
+    if isinstance(res_type, types_mod.TypeMetaType) and isinstance(
+        op.attributes['value'], ir.TypeAttr
+    ):
+      represented = types_mod.parse_clover_type(
+          str(ir.TypeAttr(op.attributes['value']).value)
+      )
+      found.update(_mentioned_typeref_names(represented) & supertypes)
+  elif op_name == 'clover.get_global_symbol' and 'name' in op.attributes:
+    res_type = types_mod.parse_clover_type(str(op.result.type))
+    if isinstance(res_type, types_mod.TypeMetaType):
+      sym = cast(ir.FlatSymbolRefAttr, op.attributes['name']).value
+      if sym in supertypes:
+        found.add(sym)
+  elif op_name == 'clover.cast' and op.operands:
+    src_type = types_mod.parse_clover_type(str(op.operands[0].type))
+    if isinstance(src_type, (types_mod.RuntimeType, types_mod.AnyType)):
+      dst_type = types_mod.parse_clover_type(str(op.result.type))
+      found.update(_mentioned_typeref_names(dst_type) & supertypes)
+  elif op_name == 'clover.get_instance_member' and op.operands:
+    dst_type = types_mod.parse_clover_type(str(op.result.type))
+    dst_refs = _mentioned_typeref_names(dst_type) & supertypes
+    if dst_refs:
+      src_type = types_mod.parse_clover_type(str(op.operands[0].type))
+      src_refs = _mentioned_typeref_names(src_type)
+      found.update(dst_refs - src_refs)
+  return found
+
+
+def analyze_struct_hierarchy(
+    module: ir.Module, target_op_name: str | None = None
+) -> StructHierarchyAnalysis:
+  """Pre-scans `module` for struct parent/child links and active supertypes."""
+  children_lists: dict[str, list[str]] = {}
+  struct_ops: dict[str, ir.Operation] = {}
+  func_ops: dict[str, ir.Operation] = {}
+  root_funcs: list[ir.Operation] = []
+  top_level_ops: list[ir.Operation] = []
+
+  for op_view in module.body.operations:
+    op = op_view.operation if isinstance(op_view, ir.OpView) else op_view
+    if op.name == 'clover.declare_struct':
+      sym_name = utils.string_from_attr(op, 'sym_name')
+      struct_ops[sym_name] = op
+      if 'parent' in op.attributes:
+        parent_name = utils.string_from_attr(op, 'parent')
+        children_lists.setdefault(parent_name, []).append(sym_name)
+    elif op.name == 'func.func':
+      sym_name = utils.string_from_attr(op, 'sym_name')
+      func_ops[sym_name] = op
+      if target_op_name is not None and 'clover_base_op' in op.attributes:
+        if utils.string_from_attr(op, 'clover_base_op') == target_op_name:
+          root_funcs.append(op)
+    else:
+      top_level_ops.append(op)
+
+  if not children_lists:
+    return StructHierarchyAnalysis({}, frozenset(), struct_ops)
+
+  children_by_parent = {
+      parent: tuple(children) for parent, children in children_lists.items()
+  }
+  supertypes = set(children_by_parent)
+  runtime_targets: set[str] = set()
+
+  def _scan_struct_members(struct_op: ir.Operation) -> None:
+    for member_attr in ir.ArrayAttr(struct_op.attributes['members']):
+      member_dict = ir.DictAttr(member_attr)
+      m_type = types_mod.parse_clover_type(
+          str(ir.TypeAttr(member_dict['type']).value)
+      )
+      runtime_targets.update(_mentioned_typeref_names(m_type) & supertypes)
+
+  def _scan_func_params(fn_op: ir.Operation) -> None:
+    if fn_op.regions and fn_op.regions[0].blocks:
+      for arg in fn_op.regions[0].blocks[0].arguments:
+        arg_type = types_mod.parse_clover_type(str(arg.type))
+        runtime_targets.update(_mentioned_typeref_names(arg_type) & supertypes)
+
+  def _walk_for_targets(
+      op: ir.Operation,
+      worklist: list[ir.Operation] | None = None,
+      visited_funcs: set[str] | None = None,
+  ) -> None:
+    def _visit(inner_op: ir.Operation | ir.OpView) -> ir.WalkResult:
+      raw = inner_op.operation if isinstance(inner_op, ir.OpView) else inner_op
+      runtime_targets.update(_op_mentions_supertype_target(raw, supertypes))
+      if (
+          worklist is not None
+          and visited_funcs is not None
+          and raw.name == 'clover.call'
+          and 'callee' in raw.attributes
+      ):
+        callee = cast(ir.FlatSymbolRefAttr, raw.attributes['callee']).value
+        if callee in func_ops and callee not in visited_funcs:
+          worklist.append(func_ops[callee])
+      return ir.WalkResult.ADVANCE
+
+    op.walk(_visit, ir.WalkOrder.PRE_ORDER)
+
+  if target_op_name is not None:
+    if target_op_name in struct_ops:
+      _scan_struct_members(struct_ops[target_op_name])
+    visited_funcs: set[str] = set()
+    worklist = list(root_funcs)
+    for root_fn in root_funcs:
+      _scan_func_params(root_fn)
+    while worklist:
+      fn_op = worklist.pop()
+      fn_name = utils.string_from_attr(fn_op, 'sym_name')
+      if fn_name in visited_funcs:
+        continue
+      visited_funcs.add(fn_name)
+      _walk_for_targets(fn_op, worklist, visited_funcs)
+  else:
+    for op in top_level_ops:
+      _walk_for_targets(op)
+    for fn_op in func_ops.values():
+      if (
+          'sym_visibility' not in fn_op.attributes
+          or utils.string_from_attr(fn_op, 'sym_visibility') != 'private'
+      ):
+        _scan_func_params(fn_op)
+      _walk_for_targets(fn_op)
+    for sym_name, struct_op in struct_ops.items():
+      if '.' in sym_name:
+        _scan_struct_members(struct_op)
+
+  return StructHierarchyAnalysis(
+      children_by_parent=children_by_parent,
+      runtime_supertype_targets=frozenset(runtime_targets),
+      struct_ops=struct_ops,
+  )
+
+
+def cast_struct_value(
+    val: Any,
+    src_struct: types_mod.StructType,
+    src_sort: Any,
+    dst_struct: types_mod.StructType,
+    dst_sort: Any,
+) -> z3.ExprRef:
+  """Converts a Z3 struct expression across an inheritance relationship.
+
+  Supports no-op casts (`src_struct == dst_struct`), upcasts
+  (`src_struct.is_subtype_of(dst_struct)`), and downcasts
+  (`dst_struct.is_subtype_of(src_struct)`).
+
+  Args:
+    val: The Z3 expression of `src_sort`.
+    src_struct: The source Clover `StructType`.
+    src_sort: The registered Z3 sort for `src_struct`.
+    dst_struct: The destination Clover `StructType`.
+    dst_sort: The registered Z3 sort for `dst_struct`.
+
+  Returns:
+    A Z3 expression of `dst_sort`.
+
+  Raises:
+    ValueError: If `src_struct` and `dst_struct` are unrelated, or if
+      `dst_struct` declares fields absent from `src_struct`.
+  """
+  if src_struct == dst_struct and val.sort() == dst_sort:
+    return val
+  is_upcast = src_struct.is_subtype_of(dst_struct)
+  is_downcast = dst_struct.is_subtype_of(src_struct)
+  if not (is_upcast or is_downcast):
+    raise ValueError(
+        f'Unsupported clover.cast between unrelated structs: {src_struct} ->'
+        f' {dst_struct}'
+    )
+
+  dst_members = dst_struct.transitive_members()
+  missing = [m for m in dst_members if not src_struct.has_member(m)]
+  if missing:
+    raise ValueError(
+        f'Cannot cast {src_struct.mnemonic()!r} to {dst_struct.mnemonic()!r}:'
+        f' missing fields {missing}'
+    )
+
+  field_vals: list[Any] = [
+      getattr(val.members, m_name) for m_name in dst_members
+  ]
+  if getattr(dst_sort, 'is_supertype', False):
+    if getattr(src_sort, 'is_supertype', False):
+      field_vals.append(utils.get_subtag(src_sort, val))
+    else:
+      field_vals.append(z3.IntVal(src_sort.type_id))
+
+  return dst_sort.constructor(0)(*field_vals)
 
 
 def _bounded_list_clauses(
@@ -137,6 +384,76 @@ def _quantified_list_clauses(
   return [z3.ForAll([index], z3.Implies(in_bounds, z3.And(*body)))]
 
 
+def _configure_supertype_sort(
+    generator: Any, struct_sort: Any, member_names: tuple[str, ...]
+) -> None:
+  """Attaches supertype subtag metadata and subtype-aware runtime helpers."""
+  child_sorts: list[Any] = []
+  direct_is_fn = struct_sort.is_fn
+  raw_unwrap_fn = struct_sort.unwrap_fn
+
+  struct_sort.is_supertype = True
+  struct_sort.child_sorts = child_sorts
+  struct_sort.subtag_accessor = getattr(struct_sort, utils.SUBTAG_Z3_FIELD)
+  struct_sort.direct_type_id = struct_sort.type_id
+  struct_sort.direct_is_fn = direct_is_fn
+  struct_sort.raw_unwrap_fn = raw_unwrap_fn
+
+  def _supertype_is_fn(x: Any) -> Any:
+    if not child_sorts:
+      return direct_is_fn(x)
+    return z3.Or(direct_is_fn(x), *(c.is_fn(x) for c in child_sorts))
+
+  def _supertype_unwrap_fn(x: Any) -> Any:
+    raw = raw_unwrap_fn(x)
+    return struct_sort.constructor(0)(
+        *(getattr(raw.members, m) for m in member_names),
+        generator.sort_tag_fn(x),
+    )
+
+  struct_sort.is_fn = _supertype_is_fn
+  struct_sort.unwrap_fn = _supertype_unwrap_fn
+
+
+def _configure_subtype_sort(
+    parent_struct: types_mod.StructType,
+    parent_sort: Any,
+    struct_name: str,
+    struct_sort: Any,
+    member_names: tuple[str, ...],
+    is_supertype: bool,
+) -> None:
+  """Links a subtype sort to its parent supertype and shared raw unwrapper."""
+  if parent_struct.parent is not None or is_supertype:
+    raise ValueError(
+        'Z3 emitter only supports single-level struct inheritance:'
+        f' {struct_name} -> {parent_struct.mnemonic()}'
+    )
+  extra_members = [m for m in member_names if not parent_struct.has_member(m)]
+  if extra_members:
+    raise ValueError(
+        f'Subtype struct {struct_name!r} declares fields not on parent'
+        f' {parent_struct.mnemonic()!r}: {extra_members}'
+    )
+  parent_sort.child_sorts.append(struct_sort)
+
+  # Share the parent supertype's uninterpreted `raw_unwrap_fn` so narrowing a
+  # `RuntimeType` to either parent or child beta-reduces inherited fields
+  # (e.g. `.shape` / `.element_type`) to identical Z3 ASTs.
+  def _child_unwrap_fn(
+      x: Any,
+      p_raw_unwrap: Callable[[Any], Any] = parent_sort.raw_unwrap_fn,
+      s_sort: Any = struct_sort,
+      m_names: tuple[str, ...] = member_names,
+  ) -> Any:
+    parent_raw = p_raw_unwrap(x)
+    return s_sort.constructor(0)(
+        *(getattr(parent_raw.members, m) for m in m_names)
+    )
+
+  struct_sort.unwrap_fn = _child_unwrap_fn
+
+
 def create_enum_sort(
     enum_name: str, enum_values: list[str]
 ) -> tuple[z3.DatatypeSortRef, dict[str, z3.ExprRef]]:
@@ -230,8 +547,38 @@ def declare_struct_type(generator: Any, op: ir.Operation) -> None:
   """Declares a struct type in Z3 and generates sort helpers."""
   logging.vlog(2, 'visit_declare_struct: %s', op)
   struct_name = utils.string_from_attr(op, 'sym_name')
-  struct_members = {}
-  z3_members = []
+  predeclared: set[str] | None = getattr(
+      generator, '_predeclared_structs', None
+  )
+  if predeclared is not None and struct_name in predeclared:
+    predeclared.discard(struct_name)
+    return
+
+  declaring: set[str] = getattr(generator, '_declaring_structs', set())
+  declaring.add(struct_name)
+  try:
+    parent_struct: types_mod.StructType | None = None
+    if 'parent' in op.attributes:
+      parent_name = utils.string_from_attr(op, 'parent')
+      if parent_name in declaring:
+        raise ValueError(
+            f'Cyclic struct inheritance involving {parent_name!r}.'
+        )
+      struct_ops: dict[str, ir.Operation] = getattr(generator, 'struct_ops', {})
+      if (
+          parent_name not in generator.name_to_clover_type
+          and parent_name in struct_ops
+      ):
+        declare_struct_type(generator, struct_ops[parent_name])
+        if predeclared is not None:
+          predeclared.add(parent_name)
+      parent_candidate = generator.name_to_clover_type.get(parent_name)
+      if isinstance(parent_candidate, types_mod.StructType):
+        parent_struct = parent_candidate
+  finally:
+    declaring.discard(struct_name)
+
+  struct_members: dict[str, types_mod.Type] = {}
   for member_attr in ir.ArrayAttr(op.attributes['members']):
     member_dict = ir.DictAttr(member_attr)
     m_name = ir.StringAttr(member_dict['name']).value
@@ -244,13 +591,24 @@ def declare_struct_type(generator: Any, op: ir.Operation) -> None:
       )
       m_type = types_mod.with_string_values(m_type, allowed)
     struct_members[m_name] = m_type
+
+  clover_type = types_mod.StructType(
+      struct_name, struct_members, parent=parent_struct
+  )
+  generator.name_to_clover_type[struct_name] = clover_type
+
+  all_members = clover_type.transitive_members()
+  z3_members = []
+  for m_name, m_type in all_members.items():
     z3_sort = get_or_create_sort_for_type(generator, m_type)
     # Prepend member_ prefix to the members declared inside z3.Datatype to
     # avoid name collisions.
     z3_members.append((utils.clover_to_z3_member_name(m_name), z3_sort))
 
-  clover_type = types_mod.StructType(struct_name, struct_members)
-  generator.name_to_clover_type[struct_name] = clover_type
+  children_by_parent = getattr(generator, 'struct_children_by_parent', {})
+  is_supertype = bool(children_by_parent.get(struct_name))
+  if is_supertype:
+    z3_members.append((utils.SUBTAG_Z3_FIELD, z3.IntSort()))
 
   # TODO: String "mk_" prefix is fragile.
   new_sort = z3.Datatype(struct_name)
@@ -258,12 +616,29 @@ def declare_struct_type(generator: Any, op: ir.Operation) -> None:
   struct_sort = new_sort.create()
 
   members = {}
-  for m_name in struct_members:
+  for m_name in all_members:
     prefixed_name = utils.clover_to_z3_member_name(m_name)
     accessor_fn = getattr(struct_sort, prefixed_name)
     members[m_name] = accessor_fn
 
   register_sort(generator, clover_type, struct_sort, members)
+  struct_sort.clover_type = clover_type
+
+  member_names = tuple(all_members)
+  if is_supertype:
+    _configure_supertype_sort(generator, struct_sort, member_names)
+
+  if parent_struct is not None:
+    parent_sort = generator.clover_to_z3_sort.get(parent_struct)
+    if parent_sort is not None and getattr(parent_sort, 'is_supertype', False):
+      _configure_subtype_sort(
+          parent_struct,
+          parent_sort,
+          struct_name,
+          struct_sort,
+          member_names,
+          is_supertype,
+      )
 
 
 def domain_constraints(
@@ -272,6 +647,8 @@ def domain_constraints(
     clover_type: types_mod.Type,
     enclosing_structs: frozenset[str] = frozenset(),
     enclosing_guards: tuple[z3.BoolRef, ...] = (),
+    *,
+    constrain_subtag: bool = True,
 ) -> list[z3.BoolRef]:
   """Returns constraints confining `expr` to the values `clover_type` admits.
 
@@ -298,6 +675,8 @@ def domain_constraints(
       guarded by `if x.shape is not None:` are recognized as covering all active
       paths without emitting a dead `ForAll` fallback for the `Not(is_some)`
       case.
+    constrain_subtag: Whether to constrain a supertype struct's internal
+      `__clover_subtag` field to valid type IDs in its subtype hierarchy.
 
   Returns:
     The (possibly empty) list of constraints.
@@ -311,27 +690,24 @@ def domain_constraints(
       return [generator.sort_tag_fn(expr) == 0]
     case types_mod.RuntimeType():
       # An opaque runtime value (`!clover.runtime_type`) may remain untagged
-      # (`sort_tag == 0`) or unwrap into any registered value struct;
-      # constrain each value-struct candidate under its own `is_` tag and
+      # (`sort_tag == 0`) or unwrap into any active concrete value-struct
+      # variant; constrain each variant under its mutually exclusive tag and
       # exclude non-value sorts (dialect op structs, enums, and builtin sorts).
       constraints = []
       allowed_tags = [generator.sort_tag_fn(expr) == 0]
-      for candidate in generator.name_to_clover_type.values():
-        if not isinstance(candidate, types_mod.StructType):
-          continue
-        sort = generator.clover_to_z3_sort.get(candidate)
-        if sort is None or not is_value_struct(candidate):
-          continue
-        allowed_tags.append(sort.is_fn(expr))
+      for variant in runtime_value_variants(generator):
+        tag_guard = variant.is_fn(expr)
+        allowed_tags.append(tag_guard)
         inner = domain_constraints(
             generator,
-            sort.unwrap_fn(expr),
-            candidate,
+            variant.unwrap_fn(expr),
+            variant.struct_type,
             enclosing_structs,
-            enclosing_guards=enclosing_guards + (sort.is_fn(expr),),
+            enclosing_guards=enclosing_guards + (tag_guard,),
+            constrain_subtag=False,
         )
         if inner:
-          constraints.append(z3.Implies(sort.is_fn(expr), z3.And(*inner)))
+          constraints.append(z3.Implies(tag_guard, z3.And(*inner)))
       constraints.append(z3.Or(*allowed_tags))
       return constraints
     case types_mod.IntegerType():
@@ -405,9 +781,18 @@ def domain_constraints(
         return []
       enclosing_structs = enclosing_structs | {struct_name}
       constraints = []
-      for member_name, member_type in clover_type.members.items():
+      struct_sort = generator.clover_to_z3_sort.get(clover_type)
+      if (
+          constrain_subtag
+          and getattr(struct_sort, 'is_supertype', False)
+          and utils.subtree_type_ids(struct_sort)
+      ):
+        constraints.append(
+            utils.subtag_matches_sort(struct_sort, expr, struct_sort)
+        )
+      for member_name, member_type in clover_type.transitive_members().items():
         member = getattr(expr.members, member_name)
-        if struct_name == 'tensor' and member_name == 'shape':
+        if types_mod.is_shaped_struct(clover_type) and member_name == 'shape':
           # MLIR's `ShapedType` invariant: every extent is non-negative or
           # `kDynamic`. This also bounds extents to `si64` from above.
           dim_constraints = lambda dim: [
@@ -575,9 +960,10 @@ def is_value_struct(struct_type: types_mod.StructType) -> bool:
 
   An opaque (`!clover.runtime_type` or `!clover.attribute`) value can be
   unwrapped to any registered value struct sort. Value structs such as `tensor`
-  are the plausible targets; dialect op structs (`tfl.TransposeOp`, ...), whose
-  names are dialect-qualified (`<dialect>.<Op>`), are not, and following them
-  would recurse through every op in the dialect.
+  and `shaped` are the plausible targets; dialect op structs
+  (`tfl.TransposeOp`, ...), whose names are dialect-qualified
+  (`<dialect>.<Op>`), are not, and following them would recurse through every op
+  in the dialect.
 
   Args:
     struct_type: The struct type to inspect.
@@ -596,7 +982,9 @@ def is_value_struct(struct_type: types_mod.StructType) -> bool:
       case _:
         return False
 
-  return not any(is_opaque(t) for t in struct_type.members.values())
+  return not any(
+      is_opaque(t) for t in struct_type.transitive_members().values()
+  )
 
 
 def list_domain_constraints(
@@ -652,12 +1040,64 @@ def register_sort(
     proxies.register_sort_members(sort, members)
 
 
+def runtime_value_variants(generator: Any) -> list[RuntimeValueVariant]:
+  """Returns mutually exclusive concrete runtime tag variants for `generator`.
+
+  Leaf value structs (e.g. `tensor`) are always included. Supertype value
+  structs (e.g. `shaped`, which has child `tensor`) are included using their
+  direct non-subtype tag (`direct_is_fn` / `raw_unwrap_fn`) only when the
+  module actively targets that supertype at runtime (see
+  `analyze_struct_hierarchy`).
+
+  Args:
+    generator: The active `Z3InputGenerator` instance.
+
+  Returns:
+    Concrete `RuntimeValueVariant` descriptors ordered by struct name.
+  """
+  active_supertypes = getattr(
+      generator, 'runtime_supertype_targets', frozenset()
+  )
+  variants: list[RuntimeValueVariant] = []
+  for name in sorted(generator.name_to_clover_type):
+    candidate = generator.name_to_clover_type[name]
+    if not (
+        isinstance(candidate, types_mod.StructType)
+        and is_value_struct(candidate)
+    ):
+      continue
+    r_sort = generator.clover_to_z3_sort.get(candidate)
+    if (
+        r_sort is None
+        or not hasattr(r_sort, 'is_fn')
+        or not hasattr(r_sort, 'unwrap_fn')
+    ):
+      continue
+    if getattr(r_sort, 'is_supertype', False):
+      if candidate.mnemonic() not in active_supertypes:
+        continue
+      is_fn, unwrap_fn = r_sort.direct_is_fn, r_sort.raw_unwrap_fn
+    else:
+      is_fn, unwrap_fn = r_sort.is_fn, r_sort.unwrap_fn
+    variants.append(
+        RuntimeValueVariant(
+            struct_type=candidate,
+            sort=r_sort,
+            is_fn=is_fn,
+            unwrap_fn=unwrap_fn,
+        )
+    )
+  return variants
+
+
 def value_differs_from_model(
     generator: Any,
     expr: Any,
     clover_type: types_mod.Type,
     model: z3.ModelRef,
     enclosing_structs: frozenset[str] = frozenset(),
+    *,
+    include_subtag: bool = True,
 ) -> list[z3.BoolRef]:
   """Returns clauses under which `expr` differs in value from `model`."""
   resolved = clover_type
@@ -672,26 +1112,21 @@ def value_differs_from_model(
   if expr.sort() == generator.opaque_runtime_sort or isinstance(
       resolved, types_mod.RuntimeType
   ):
-    value_struct_sorts: list[tuple[types_mod.StructType, Any]] = []
-    for candidate in generator.name_to_clover_type.values():
-      if not isinstance(candidate, types_mod.StructType):
-        continue
-      r_sort = generator.clover_to_z3_sort.get(candidate)
-      if r_sort is None or not is_value_struct(candidate):
-        continue
-      value_struct_sorts.append((candidate, r_sort))
-      if z3.is_true(model.eval(r_sort.is_fn(expr), model_completion=True)):
+    variants = runtime_value_variants(generator)
+    for variant in variants:
+      if z3.is_true(model.eval(variant.is_fn(expr), model_completion=True)):
         return [
-            z3.Not(r_sort.is_fn(expr)),
+            z3.Not(variant.is_fn(expr)),
             *value_differs_from_model(
                 generator,
-                r_sort.unwrap_fn(expr),
-                candidate,
+                variant.unwrap_fn(expr),
+                variant.struct_type,
                 model,
                 enclosing_structs,
+                include_subtag=False,
             ),
         ]
-    return [r_sort.is_fn(expr) for _, r_sort in value_struct_sorts]
+    return [variant.is_fn(expr) for variant in variants]
 
   match resolved:
     case types_mod.ListType():
@@ -731,7 +1166,13 @@ def value_differs_from_model(
         return []
       next_enclosing = enclosing_structs | {struct_name}
       clauses: list[z3.BoolRef] = []
-      for member_name, member_type in resolved.members.items():
+      struct_sort = generator.clover_to_z3_sort.get(resolved)
+      if include_subtag and getattr(struct_sort, 'is_supertype', False):
+        subtag_expr = utils.get_subtag(struct_sort, expr)
+        clauses.append(
+            subtag_expr != model.eval(subtag_expr, model_completion=True)
+        )
+      for member_name, member_type in resolved.transitive_members().items():
         member_expr = getattr(expr.members, member_name)
         clauses.extend(
             value_differs_from_model(

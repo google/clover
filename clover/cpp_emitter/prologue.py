@@ -20,16 +20,27 @@ attributes, attribute presence and constraints, group sizes, and struct member
 types via `cpp_emitter.verbatim`.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
+import types as py_types
 from typing import Any
 
 from clover import floating_point as fp
 from clover import types as types_mod
+from clover import utils
 from clover.cpp_emitter import member_access
 from clover.cpp_emitter import namespaces
 from clover.cpp_emitter import verbatim
 from mlir import ir
+
+_FLOAT_ATTR_PREDICATES: Mapping[fp.FloatFormat, tuple[str, str]] = (
+    py_types.MappingProxyType({
+        fp.FloatFormat.BF16: ('isBF16()', '16-bit bfloat attribute'),
+        fp.FloatFormat.F16: ('isF16()', '16-bit float attribute'),
+        fp.FloatFormat.F32: ('isF32()', '32-bit float attribute'),
+        fp.FloatFormat.F64: ('isF64()', '64-bit float attribute'),
+    })
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -70,7 +81,112 @@ class StructMetadata:
   num_operands: int | None = None
   num_results: int | None = None
   operand_groups: list[OdsGroupInfo] = dataclasses.field(default_factory=list)
+  parent: str | None = None
   result_groups: list[OdsGroupInfo] = dataclasses.field(default_factory=list)
+
+
+def _int_type_predicate(
+    int_type: types_mod.IntegerType,
+    *,
+    signless_prefix: str = 'signless ',
+) -> tuple[str, str]:
+  """Returns `(type_method, width_desc)` for an MLIR integer type check."""
+  width = int_type.width or types_mod.DEFAULT_INT_WIDTH
+  if bool(int_type.signed):
+    return (f'isSignedInteger({width})', f'{width}-bit signed integer')
+  if int_type.is_unsigned:
+    return (f'isUnsignedInteger({width})', f'{width}-bit unsigned integer')
+  return (
+      f'isSignlessInteger({width})',
+      f'{width}-bit {signless_prefix}integer',
+  )
+
+
+def _string_attr_constraint_check(
+    emitter: Any,
+    str_type: types_mod.StringType,
+    deref_expr: str,
+    summary: str,
+) -> tuple[str, str]:
+  """Returns `(cond_expr, summary)` for a `StringAttr` constraint."""
+  str_attr = namespaces.qualify_cpp_name(emitter, 'mlir::StringAttr')
+  if str_type.values:
+    val_checks = ' || '.join(
+        f'llvm::cast<{str_attr}>({deref_expr}).getValue() =='
+        f' {verbatim.escape_cpp_string(allowed_val, for_verbatim=True)}'
+        for allowed_val in str_type.values
+    )
+    default_summary = 'string attribute whose value is ' + ', or '.join(
+        str_type.values
+    )
+    return (
+        f'llvm::isa<{str_attr}>({deref_expr}) && ({val_checks})',
+        summary or default_summary,
+    )
+  return (
+      f'llvm::isa<{str_attr}>({deref_expr})',
+      summary or 'string attribute',
+  )
+
+
+def _list_attr_constraint_check(
+    emitter: Any,
+    list_type: types_mod.ListType,
+    cpp_type: str,
+    deref_expr: str,
+    summary: str,
+) -> tuple[str, str] | None:
+  """Returns `(cond_expr, summary)` for a list-typed attribute, or `None`."""
+  if (spec := utils.get_dense_array_attr_spec(cpp_type)) is not None:
+    dense_array_attr = namespaces.qualify_cpp_name(
+        emitter, spec.attr_cpp_type
+    )
+    return (
+        f'llvm::isa<{dense_array_attr}>({deref_expr})',
+        summary or f'{spec.mlir_element_type} dense array attribute',
+    )
+
+  elem_type = list_type.element_type
+  if not isinstance(elem_type, types_mod.IntegerType):
+    return None
+
+  match cpp_type:
+    case 'mlir::DenseIntElementsAttr':
+      dense_attr = namespaces.qualify_cpp_name(
+          emitter, 'mlir::DenseIntElementsAttr'
+      )
+      type_method, desc = _int_type_predicate(elem_type)
+      cond = (
+          f'llvm::isa<{dense_attr}>({deref_expr}) &&'
+          f' llvm::cast<{dense_attr}>({deref_expr})'
+          f'.getType().getElementType().{type_method}'
+      )
+      return (cond, summary or f'{desc} elements attribute')
+    case 'mlir::ElementsAttr':
+      elem_attr = namespaces.qualify_cpp_name(emitter, 'mlir::ElementsAttr')
+      return (
+          f'llvm::isa<{elem_attr}>({deref_expr})',
+          summary or 'constant vector/tensor attribute',
+      )
+    case 'mlir::ArrayAttr':
+      # Mirrors upstream `TypedArrayAttrBase<AnyI*Attr>` predicates (e.g.
+      # `I64ArrayAttr`): an `ArrayAttr` whose elements are all `IntegerAttr`s
+      # of the element type's width and signedness.
+      array_attr = namespaces.qualify_cpp_name(emitter, 'mlir::ArrayAttr')
+      attribute = namespaces.qualify_cpp_name(emitter, 'mlir::Attribute')
+      int_attr = namespaces.qualify_cpp_name(emitter, 'mlir::IntegerAttr')
+      type_method, desc = _int_type_predicate(elem_type, signless_prefix='')
+      # `{` is doubled for `verbatim.emit_via_format_string`.
+      cond = (
+          f'llvm::isa<{array_attr}>({deref_expr}) &&'
+          f' llvm::all_of(llvm::cast<{array_attr}>({deref_expr}),'
+          f' []({attribute} element) {{{{ return element &&'
+          f' llvm::isa<{int_attr}>(element) &&'
+          f' llvm::cast<{int_attr}>(element).getType().{type_method}; }})'
+      )
+      return (cond, summary or f'{desc} array attribute')
+    case _:
+      return None
 
 
 def _attr_constraint_check(
@@ -78,7 +194,7 @@ def _attr_constraint_check(
     attr_member: AttrMemberInfo | dict[str, Any],
     deref_expr: str,
 ) -> tuple[str, str] | None:
-  """Returns `(cond_expr, summary)` for an attribute's storage/type constraint."""
+  """Returns `(cond_expr, summary)` for an attr constraint, or `None`."""
   if isinstance(attr_member, AttrMemberInfo):
     attr_type = attr_member.type
     cpp_type = attr_member.cpp_type.removeprefix('::')
@@ -90,112 +206,53 @@ def _attr_constraint_check(
 
   unwrapped_type, _ = types_mod.unwrap_optional(attr_type)
 
-  if isinstance(unwrapped_type, types_mod.BoolType):
-    bool_attr = namespaces.qualify_cpp_name(emitter, 'mlir::BoolAttr')
-    return (
-        f'llvm::isa<{bool_attr}>({deref_expr})',
-        summary or 'boolean attribute',
-    )
-
-  if isinstance(unwrapped_type, types_mod.IntegerType):
-    int_attr = namespaces.qualify_cpp_name(emitter, 'mlir::IntegerAttr')
-    width = unwrapped_type.width or types_mod.DEFAULT_INT_WIDTH
-    if bool(unwrapped_type.signed):
-      type_method = f'isSignedInteger({width})'
-      default_summary = f'{width}-bit signed integer attribute'
-    elif unwrapped_type.is_unsigned:
-      type_method = f'isUnsignedInteger({width})'
-      default_summary = f'{width}-bit unsigned integer attribute'
-    else:
-      type_method = f'isSignlessInteger({width})'
-      default_summary = f'{width}-bit signless integer attribute'
-    cond = (
-        f'llvm::isa<{int_attr}>({deref_expr}) &&'
-        f' llvm::cast<{int_attr}>({deref_expr}).getType().{type_method}'
-    )
-    return (cond, summary or default_summary)
-
-  if isinstance(unwrapped_type, types_mod.FloatType):
-    float_attr = namespaces.qualify_cpp_name(emitter, 'mlir::FloatAttr')
-    fmt = unwrapped_type.fmt
-    if fmt == fp.FloatFormat.F16:
-      type_method = 'isF16()'
-      default_summary = '16-bit float attribute'
-    elif fmt == fp.FloatFormat.BF16:
-      type_method = 'isBF16()'
-      default_summary = '16-bit bfloat attribute'
-    elif fmt == fp.FloatFormat.F32:
-      type_method = 'isF32()'
-      default_summary = '32-bit float attribute'
-    elif fmt == fp.FloatFormat.F64:
-      type_method = 'isF64()'
-      default_summary = '64-bit float attribute'
-    else:
-      return None
-    cond = (
-        f'llvm::isa<{float_attr}>({deref_expr}) &&'
-        f' llvm::cast<{float_attr}>({deref_expr}).getType().{type_method}'
-    )
-    return (cond, summary or default_summary)
-
-  if isinstance(unwrapped_type, types_mod.StringType):
-    str_attr = namespaces.qualify_cpp_name(emitter, 'mlir::StringAttr')
-    if unwrapped_type.values:
-      val_checks = ' || '.join(
-          f'llvm::cast<{str_attr}>({deref_expr}).getValue() =='
-          f' {verbatim.escape_cpp_string(v, for_verbatim=True)}'
-          for v in unwrapped_type.values
-      )
-      default_summary = 'string attribute whose value is ' + ', or '.join(
-          unwrapped_type.values
-      )
+  match unwrapped_type:
+    case types_mod.BoolType():
+      bool_attr = namespaces.qualify_cpp_name(emitter, 'mlir::BoolAttr')
       return (
-          f'llvm::isa<{str_attr}>({deref_expr}) && ({val_checks})',
-          summary or default_summary,
+          f'llvm::isa<{bool_attr}>({deref_expr})',
+          summary or 'boolean attribute',
       )
-    return (
-        f'llvm::isa<{str_attr}>({deref_expr})',
-        summary or 'string attribute',
-    )
-
-  if isinstance(unwrapped_type, types_mod.ListType) and isinstance(
-      unwrapped_type.element_type, types_mod.IntegerType
-  ):
-    if cpp_type == 'mlir::DenseIntElementsAttr':
-      dense_attr = namespaces.qualify_cpp_name(
-          emitter, 'mlir::DenseIntElementsAttr'
-      )
-      elem_t = unwrapped_type.element_type
-      width = elem_t.width or types_mod.DEFAULT_INT_WIDTH
-      if bool(elem_t.signed):
-        type_method = f'isSignedInteger({width})'
-        default_summary = f'{width}-bit signed integer elements attribute'
-      elif elem_t.is_unsigned:
-        type_method = f'isUnsignedInteger({width})'
-        default_summary = f'{width}-bit unsigned integer elements attribute'
-      else:
-        type_method = f'isSignlessInteger({width})'
-        default_summary = f'{width}-bit signless integer elements attribute'
+    case types_mod.IntegerType():
+      int_attr = namespaces.qualify_cpp_name(emitter, 'mlir::IntegerAttr')
+      type_method, desc = _int_type_predicate(unwrapped_type)
       cond = (
-          f'llvm::isa<{dense_attr}>({deref_expr}) &&'
-          f' llvm::cast<{dense_attr}>({deref_expr}).getType().getElementType().{type_method}'
+          f'llvm::isa<{int_attr}>({deref_expr}) &&'
+          f' llvm::cast<{int_attr}>({deref_expr}).getType().{type_method}'
+      )
+      return (cond, summary or f'{desc} attribute')
+    case types_mod.FloatType(fmt=fmt):
+      if fmt is None:
+        return None
+      spec = _FLOAT_ATTR_PREDICATES.get(fmt)
+      if spec is None:
+        return None
+      float_attr = namespaces.qualify_cpp_name(emitter, 'mlir::FloatAttr')
+      type_method, default_summary = spec
+      cond = (
+          f'llvm::isa<{float_attr}>({deref_expr}) &&'
+          f' llvm::cast<{float_attr}>({deref_expr}).getType().{type_method}'
       )
       return (cond, summary or default_summary)
-    if cpp_type == 'mlir::ElementsAttr':
-      elem_attr = namespaces.qualify_cpp_name(emitter, 'mlir::ElementsAttr')
-      return (
-          f'llvm::isa<{elem_attr}>({deref_expr})',
-          summary or 'constant vector/tensor attribute',
+    case types_mod.StringType():
+      return _string_attr_constraint_check(
+          emitter, unwrapped_type, deref_expr, summary
       )
+    case types_mod.ListType():
+      return _list_attr_constraint_check(
+          emitter, unwrapped_type, cpp_type, deref_expr, summary
+      )
+    case _:
+      return None
 
-  return None
 
-
-def _is_tensor_type(clover_type: types_mod.Type) -> bool:
-  """Returns whether `clover_type` is the builtin `tensor` struct type."""
-  return isinstance(
-      clover_type, types_mod.TypeRef
-  ) and clover_type.name_val in ('Tensor', 'tensor')
+def _required_value_mlir_type(
+    emitter: Any, clover_type: types_mod.Type
+) -> tuple[str, str, str] | None:
+  """Returns `(cpp_type, singular_desc, plural_desc)` for value structs."""
+  if not isinstance(clover_type, types_mod.TypeRef):
+    return None
+  return namespaces.lookup_value_struct_mlir_type(emitter, clover_type.name_val)
 
 
 def emit_attr_guards(
@@ -475,18 +532,23 @@ def emit_tensor_member_guard(
     is_optional: bool = False,
     is_variadic: bool = False,
     value_type_name: str = 'mlir::Value',
+    singular_desc: str = 'a tensor',
+    plural_desc: str = 'tensors',
 ) -> None:
-  """Emits the `llvm::isa<TensorType>` prologue guard for tensor members.
+  """Emits the `llvm::isa<...>` prologue guard for tensor/shaped members.
 
   Args:
     op_val: The MLIR operation `ir.Value` being verified.
     member_name: Identifier name of the member for diagnostic messages.
     getter: C++ getter method on the operation (e.g. `'getOperands()[0]'`).
     ods_getter: Name of the ODS accessor if applicable, or None.
-    tensor_type_name: C++ type name of the required tensor type.
+    tensor_type_name: C++ type name of the required MLIR type (`TensorType` or
+      `ShapedType`).
     is_optional: Whether the member is optional.
     is_variadic: Whether the member is variadic.
     value_type_name: C++ value type name (defaults to `'mlir::Value'`).
+    singular_desc: Singular type phrase for diagnostics (e.g. `'a tensor'`).
+    plural_desc: Plural type phrase for diagnostics (e.g. `'tensors'`).
   """
   if is_variadic:
     effective_getter = ods_getter or getter
@@ -497,7 +559,7 @@ def emit_tensor_member_guard(
         f'!llvm::isa<{tensor_type_name}>(element.getType())',
         [],
         op_val,
-        f'{member_name} must be tensors',
+        f'{member_name} must be {plural_desc}',
     )
     return
 
@@ -520,7 +582,7 @@ def emit_tensor_member_guard(
       cond_fmt,
       cond_args,
       op_val,
-      f'{member_name} must be a tensor',
+      f'{member_name} must be {singular_desc}',
   )
 
 
@@ -673,41 +735,38 @@ def emit_verifier_prologue(
   for member_name, member_type in member_types.items():
     getter = f'get{member_access.to_title_case(member_name)}()'
     ods_getter = member_ods_getters.get(member_name)
-    tensor_type_name = namespaces.qualify_cpp_name(emitter, 'mlir::TensorType')
-    if _is_tensor_type(member_type):
-      emit_tensor_member_guard(
-          emitter.fn_args[0],
-          member_name=member_name,
-          getter=getter,
-          ods_getter=ods_getter,
-          tensor_type_name=tensor_type_name,
-      )
-    elif isinstance(member_type, types_mod.OptionalType) and _is_tensor_type(
-        member_type.inner_type
-    ):
-      # `Optional<...>` tensor operands/results: null when absent.
-      emit_tensor_member_guard(
-          emitter.fn_args[0],
-          member_name=member_name,
-          getter=getter,
-          ods_getter=ods_getter,
-          tensor_type_name=tensor_type_name,
-          is_optional=True,
-      )
-    elif isinstance(member_type, types_mod.ListType) and _is_tensor_type(
-        member_type.element_type
-    ):
-      # `Variadic<...>` tensor operands/results: check every element.
-      value_name = namespaces.qualify_cpp_name(emitter, 'mlir::Value')
-      emit_tensor_member_guard(
-          emitter.fn_args[0],
-          member_name=member_name,
-          getter=getter,
-          ods_getter=ods_getter,
-          tensor_type_name=tensor_type_name,
-          is_variadic=True,
-          value_type_name=value_name,
-      )
+    is_optional = False
+    is_variadic = False
+    inner_type = member_type
+    if isinstance(member_type, types_mod.OptionalType):
+      is_optional = True
+      inner_type = member_type.inner_type
+    elif isinstance(member_type, types_mod.ListType):
+      is_variadic = True
+      inner_type = member_type.element_type
+
+    guard_spec = _required_value_mlir_type(emitter, inner_type)
+    if guard_spec is None:
+      continue
+    cpp_type, singular_desc, plural_desc = guard_spec
+    qualified_type = namespaces.qualify_cpp_name(emitter, cpp_type)
+    value_name = (
+        namespaces.qualify_cpp_name(emitter, 'mlir::Value')
+        if is_variadic
+        else 'mlir::Value'
+    )
+    emit_tensor_member_guard(
+        emitter.fn_args[0],
+        member_name=member_name,
+        getter=getter,
+        ods_getter=ods_getter,
+        tensor_type_name=qualified_type,
+        is_optional=is_optional,
+        is_variadic=is_variadic,
+        value_type_name=value_name,
+        singular_desc=singular_desc,
+        plural_desc=plural_desc,
+    )
 
 
 def _parse_member_metadata(
@@ -812,6 +871,8 @@ def _parse_struct_counts_and_flags(
     meta.has_result_segments = bool(
         ir.BoolAttr(raw_op.attributes['has_result_segments']).value
     )
+  if 'parent' in raw_op.attributes:
+    meta.parent = ir.StringAttr(raw_op.attributes['parent']).value
 
 
 def _populate_legacy_struct_maps(

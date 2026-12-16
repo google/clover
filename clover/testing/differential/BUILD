@@ -255,6 +255,7 @@ cc_library(
     deps = [
         ":diff_harness_lib",
     ],
+    alwayslink = True,
 )
 
 py_library(
@@ -264,6 +265,7 @@ py_library(
     deps = [
         "//clover:clover_dialect_py",
         "//clover:symbols",
+        "//clover/cpp_emitter:namespaces",
         "//clover/z3_emitter:z3_emitter_lib",
         "//deps/mlir:func_dialect",
         "//deps/mlir:ir",

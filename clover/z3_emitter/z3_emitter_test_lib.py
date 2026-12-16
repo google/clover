@@ -16,11 +16,12 @@
 """Shared test library and fixtures for Z3 emitter tests."""
 
 import operator
-from typing import Any
+from typing import Any, ClassVar
 
 from absl.testing import absltest
 from clover import clover_dialect
 from clover import types as types_mod
+from clover import utils as clover_utils
 from clover.z3_emitter import types as z3_types
 from clover.z3_emitter import utils as z3_utils
 from clover.z3_emitter import z3_emitter_lib
@@ -137,6 +138,43 @@ def check_with_limits(
         f'Solver returned unknown ({solver.reason_unknown()}){assumptions_msg}'
     )
   return actual
+
+
+class MlirFileZ3TestBase(absltest.TestCase):
+  """Shared fixture for Z3 tests backed by a compiled `.clover.mlir` resource."""
+
+  MLIR_RESOURCE_PATH: ClassVar[str]
+  ir_text: str
+  ctx: ir.Context
+  module: ir.Module
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    mlir_file = clover_utils.get_resource_filename(cls.MLIR_RESOURCE_PATH)
+    with open(mlir_file, 'rt', encoding='utf-8') as f:
+      cls.ir_text = f.read()
+    cls.ctx = ir.Context()
+    clover_dialect.register_dialect(cls.ctx)
+    cls.ctx.load_all_available_dialects()
+    cls.ctx.allow_unregistered_dialects = True
+    with cls.ctx, ir.Location.unknown():
+      cls.module = ir.Module.parse(cls.ir_text, cls.ctx)
+
+  def setUp(self):
+    super().setUp()
+    configure_z3_test_limits(self)
+    self.enter_context(self.ctx)
+    self.enter_context(ir.Location.unknown())
+
+  def _check(
+      self,
+      solver: z3.Solver,
+      *assumptions: Any,
+      expected: z3.CheckSatResult | None = None,
+  ) -> z3.CheckSatResult:
+    """Runs `solver.check(*assumptions)` with limits and diagnostics."""
+    return check_with_limits(self, solver, *assumptions, expected=expected)
 
 
 class Z3EmitterTestBase(absltest.TestCase):

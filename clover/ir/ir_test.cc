@@ -13,6 +13,7 @@
 // limitations under the License.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <optional>
 #include <string>
 
 #include "gtest/gtest.h"
@@ -117,6 +118,27 @@ TEST(CloverIrTest, SymbolOps) {
   EXPECT_TRUE(DeclareEnumOp::hasTrait<SymbolOpInterface::Trait>());
   EXPECT_TRUE(DeclareFnOp::hasTrait<SymbolOpInterface::Trait>());
   EXPECT_TRUE(DeclareStructOp::hasTrait<SymbolOpInterface::Trait>());
+}
+
+TEST(CloverIrTest, DeclareStructParentAttr) {
+  MLIRContext context;
+  context.loadDialect<CloverDialect>();
+
+  OpBuilder builder(&context);
+  auto loc = builder.getUnknownLoc();
+  auto empty_members = builder.getArrayAttr({});
+
+  auto shaped_op = DeclareStructOp::create(
+      builder, loc, builder.getStringAttr("shaped"), empty_members,
+      /*mlir_op_name=*/nullptr, /*parent=*/nullptr);
+  EXPECT_EQ(shaped_op.getParent(), std::nullopt);
+  shaped_op->erase();
+
+  auto tensor_op = DeclareStructOp::create(
+      builder, loc, builder.getStringAttr("tensor"), empty_members,
+      /*mlir_op_name=*/nullptr, builder.getStringAttr("shaped"));
+  EXPECT_EQ(tensor_op.getParent(), "shaped");
+  tensor_op->erase();
 }
 
 }  // namespace

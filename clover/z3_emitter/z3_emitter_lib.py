@@ -29,6 +29,7 @@ verifier assertions and preconditions for negative sampling
 constant-operand provenance in a single IR walk without asserting solver
 constraints.
 """
+# TODO: Split this module (~2k LoC) into focused helpers.
 
 from collections.abc import Callable, Mapping, Sequence
 import contextlib
@@ -122,6 +123,7 @@ class Z3InputGenerator:
       *,
       assert_verifier: bool = True,
       default_bound: int | None = None,
+      enable_runtime_supertypes: bool = True,
       track_assertions: bool = False,
       skip_assert_sites: set[tuple[str, int]] | None = None,
   ):
@@ -151,6 +153,12 @@ class Z3InputGenerator:
         want a uniform fallback bound) applied to any required loop bound not
         explicitly present in `bounds`, avoiding a separate
         `list_required_bounds` pass.
+      enable_runtime_supertypes: Whether `RuntimeType` schemas may activate
+        direct non-subtype supertype variants (such as non-tensor `shaped`,
+        rendered as `memref<...>` by `mlir_bridge`) when targeted by the
+        verifier. Set `False` for tensor-only callers (such as graph fuzzers
+        for dialects that do not admit `memref<...>`) while still letting
+        `isinstance(..., shaped)` match `tensor` values.
       track_assertions: Whether to track each `clover.assert_` site as an
         `AssertionSite` with a boolean switch variable, for mutation testing and
         divergence classification.
@@ -168,6 +176,7 @@ class Z3InputGenerator:
         assert_verifier=assert_verifier,
         bounds=bounds,
         default_bound=default_bound,
+        enable_runtime_supertypes=enable_runtime_supertypes,
         collect_bounds_only=False,
         track_assertions=track_assertions,
         skip_assert_sites=skip_assert_sites,
@@ -197,6 +206,7 @@ class Z3InputGenerator:
       assert_verifier: bool = True,
       bounds: Mapping[str, int] | None,
       default_bound: int | None,
+      enable_runtime_supertypes: bool = True,
       collect_bounds_only: bool,
       track_assertions: bool = False,
       skip_assert_sites: set[tuple[str, int]] | None = None,
@@ -205,6 +215,11 @@ class Z3InputGenerator:
     if not isinstance(assert_verifier, bool):
       raise ValueError(
           f'assert_verifier must be a bool, got {assert_verifier!r}'
+      )
+    if not isinstance(enable_runtime_supertypes, bool):
+      raise ValueError(
+          'enable_runtime_supertypes must be a bool, got'
+          f' {enable_runtime_supertypes!r}'
       )
     if default_bound is not None and (
         isinstance(default_bound, bool)
@@ -281,9 +296,20 @@ class Z3InputGenerator:
     self.attr_type_fn = z3.Function(
         'attr_type', self.opaque_runtime_sort, z3_types.TypeMetaSort
     )
-    # Maps each tensor sort to the uninterpreted function modeling `t.type`.
+    # Maps each tensor/shaped sort to the uninterpreted `.type` function.
     self.tensor_type_fns: dict[z3.SortRef, z3.FuncDeclRef] = {}
     self.next_sort_id = 1
+
+    hierarchy = domain.analyze_struct_hierarchy(module, op_name)
+    self.struct_children_by_parent = hierarchy.children_by_parent
+    self.runtime_supertype_targets = (
+        hierarchy.runtime_supertype_targets
+        if enable_runtime_supertypes
+        else frozenset()
+    )
+    self.struct_ops = hierarchy.struct_ops
+    self._declaring_structs: set[str] = set()
+    self._predeclared_structs: set[str] = set()
 
     # The inputs to the function we're generating samples for.
     self.inputs: list[z3_types.Input] = []
@@ -324,9 +350,23 @@ class Z3InputGenerator:
     self.inline_depth = 0
 
     self.path_conditions: list[z3.BoolRef] = []
+    # Block-scoped conditions recorded from `clover.assert_` for runtime-type
+    # narrowing only (kept separate from `path_conditions` so negative sampling
+    # with `assert_verifier=False` is unaffected).
+    self._asserted_narrowing_guards: list[z3.ExprRef] = []
+    # Caches guarded symbolic floor-division quotient variables keyed by
+    # `(lhs.get_id(), rhs.get_id())`, the path-guard AST IDs under which their
+    # defining axioms were emitted, and operand links/axioms for loop-bound
+    # tracing and proofs.
+    self._expr_axioms: dict[int, z3.BoolRef] = {}
+    self._expr_dependencies: dict[int, tuple[z3.ExprRef, ...]] = {}
+    self._floor_div_guard_ids: dict[tuple[int, int], set[int | None]] = {}
+    self._floor_div_vars: dict[tuple[int, int], z3.ArithRef] = {}
 
     self._loop_bounds = z3_bounds.LoopBoundResolver(
         domain_constraints=functools.partial(domain.domain_constraints, self),
+        expr_axioms=self._expr_axioms,
+        expr_deps=self._expr_dependencies,
         function_ops=self.function_ops,
         get_or_create_sort_for_type=functools.partial(
             domain.get_or_create_sort_for_type, self
@@ -334,6 +374,7 @@ class Z3InputGenerator:
         inputs=self.inputs,
         name_to_clover_type=self.name_to_clover_type,
         resolve_clover_type=self._resolve_clover_type,
+        runtime_supertype_targets=self.runtime_supertype_targets,
         target_op_name=self._target_op_name,
     )
 
@@ -667,7 +708,7 @@ class Z3InputGenerator:
             if (
                 i == 0
                 and isinstance(resolved_arg_type, types_mod.StructType)
-                and resolved_arg_type.mnemonic() != 'tensor'
+                and not domain.is_value_struct(resolved_arg_type)
             ):
               self._op_instance_expr_id = my_arg.get_id()
         else:
@@ -696,6 +737,72 @@ class Z3InputGenerator:
       return result
     return ir.WalkResult.ADVANCE
 
+  def _coerce_value_to_type(
+      self,
+      val: Any,
+      src_type: types_mod.Type | None,
+      dst_type: types_mod.Type,
+      *,
+      strict_struct_source: bool = False,
+  ) -> Any:
+    """Unwraps `opaque_runtime_sort` or casts across a struct hierarchy."""
+    resolved_dst = self._resolve_clover_type(dst_type)
+    is_opaque = (
+        isinstance(val, z3.ExprRef) and val.sort() == self.opaque_runtime_sort
+    )
+    res = val
+    if isinstance(resolved_dst, types_mod.StructType):
+      dst_sort = domain.get_or_create_sort_for_type(self, resolved_dst)
+      if isinstance(val, z3.ExprRef) and val.sort() == dst_sort:
+        return val
+      if is_opaque:
+        res = dst_sort.unwrap_fn(val)
+      else:
+        resolved_src = (
+            self._resolve_clover_type(src_type)
+            if src_type is not None
+            else None
+        )
+        if not isinstance(resolved_src, types_mod.StructType) and isinstance(
+            val, z3.ExprRef
+        ):
+          candidate = self.name_to_clover_type.get(str(val.sort().name()))
+          if isinstance(candidate, types_mod.StructType):
+            resolved_src = candidate
+        if isinstance(resolved_src, types_mod.StructType):
+          src_sort = domain.get_or_create_sort_for_type(self, resolved_src)
+          res = domain.cast_struct_value(
+              val, resolved_src, src_sort, resolved_dst, dst_sort
+          )
+        elif strict_struct_source:
+          raise ValueError(
+              f'Unsupported clover.cast source {src_type} to {dst_type}'
+          )
+    elif is_opaque and isinstance(dst_type, types_mod.TypeRef):
+      if dst_type.name_val not in self.name_to_clover_type:
+        raise ValueError(f'Unknown type for unwrapping: {dst_type.name_val}')
+      dst_sort = self.clover_to_z3_sort.get(resolved_dst)
+      if dst_sort is None or not hasattr(dst_sort, 'unwrap_fn'):
+        raise ValueError(
+            f'Type {dst_type.name_val!r} cannot be unwrapped from runtime_type'
+        )
+      res = dst_sort.unwrap_fn(val)
+    elif isinstance(src_type, types_mod.RuntimeType) and isinstance(
+        dst_type, types_mod.TypeRef
+    ):
+      raise ValueError(f'Unknown type for unwrapping: {dst_type.name_val}')
+
+    if (
+        res is not val
+        and isinstance(val, z3.AstRef)
+        and val.get_id() in self._operand_member_by_expr_id
+        and isinstance(res, z3.AstRef)
+    ):
+      self._operand_member_by_expr_id[res.get_id()] = (
+          self._operand_member_by_expr_id[val.get_id()]
+      )
+    return res
+
   def _inline_call(
       self,
       func_op: func.FuncOp,
@@ -716,16 +823,26 @@ class Z3InputGenerator:
     """
     old_value_map = self.value_map
     self.value_map = {}
+    saved_narrowing_len = len(self._asserted_narrowing_guards)
     block = func_op.regions[0].blocks[0]
     with self._loop_bounds.inline_frame(func_op, caller_operands):
       try:
         for block_arg, actual_arg in zip(block.arguments, actual_args):
+          if (
+              isinstance(actual_arg, z3.ExprRef)
+              and actual_arg.sort() == self.opaque_runtime_sort
+          ):
+            formal_type = types_mod.parse_clover_type(str(block_arg.type))
+            actual_arg = self._coerce_value_to_type(
+                actual_arg, types_mod.RuntimeType(), formal_type
+            )
           self.value_map[block_arg] = actual_arg
         self.inline_depth += 1
         func_op.walk(self.dispatch, ir.WalkOrder.PRE_ORDER)
       finally:
         self.inline_depth -= 1
         self.value_map = old_value_map
+        del self._asserted_narrowing_guards[saved_narrowing_len:]
 
     return self.return_value_stack.pop()
 
@@ -804,14 +921,18 @@ class Z3InputGenerator:
 
   def _traverse_branch(self, block: ir.Block) -> list[Any]:
     """Traverses a block and returns the yielded values."""
-    for op in block.operations:
-      raw_op = cast(
-          ir.Operation, op.operation if hasattr(op, 'operation') else op
-      )
-      if raw_op.name == 'scf.yield':
-        return [self.value_map[val] for val in raw_op.operands]
-      self.dispatch(raw_op)
-    return []
+    saved_narrowing_len = len(self._asserted_narrowing_guards)
+    try:
+      for op in block.operations:
+        raw_op = cast(
+            ir.Operation, op.operation if hasattr(op, 'operation') else op
+        )
+        if raw_op.name == 'scf.yield':
+          return [self.value_map[val] for val in raw_op.operands]
+        self.dispatch(raw_op)
+      return []
+    finally:
+      del self._asserted_narrowing_guards[saved_narrowing_len:]
 
   def get_or_create_constant_int(
       self, operand: ir.Value | z3.ExprRef
@@ -970,9 +1091,16 @@ class Z3InputGenerator:
   def visit_assert(self, op: ir.Operation):
     """Translates `clover.assert_` and harvests sequence length relations."""
     logging.vlog(2, 'visit_assert: %s', op)
+    condition = (
+        self.value_map.get(op.operands[0])
+        if self._suppress_assertions_depth > 0
+        else self.value_map[op.operands[0]]
+    )
+    if isinstance(condition, z3.ExprRef):
+      self._asserted_narrowing_guards.append(condition)
     if self._suppress_assertions_depth > 0:
       return
-    condition = self.value_map[op.operands[0]]
+    assert condition is not None
     if self.track_assertions:
       if op not in self._assertion_sites_by_op:
         site_idx = len(self.assertion_sites)
@@ -1200,6 +1328,17 @@ class Z3InputGenerator:
         self.value_map[result] = then_val + z3.If(
             cond, z3.IntVal(0), else_delta
         )
+      elif z3.is_bool(then_val) and z3.is_bool(else_val):
+        if z3.is_false(else_val):
+          self.value_map[result] = z3.And(cond, then_val)
+        elif z3.is_true(then_val):
+          self.value_map[result] = z3.Or(cond, else_val)
+        elif z3.is_true(else_val):
+          self.value_map[result] = z3.Implies(cond, then_val)
+        elif z3.is_false(then_val):
+          self.value_map[result] = z3.And(z3.Not(cond), else_val)
+        else:
+          self.value_map[result] = z3.If(cond, then_val, else_val)
       else:
         self.value_map[result] = z3.If(cond, then_val, else_val)
 
@@ -1266,6 +1405,13 @@ class Z3InputGenerator:
         )
       self.value_map[op.result] = operand
       return
+    resolved_dst = self._resolve_clover_type(result_type)
+    if isinstance(resolved_dst, types_mod.StructType):
+      src_type = types_mod.parse_clover_type(str(op.operands[0].type))
+      self.value_map[op.result] = self._coerce_value_to_type(
+          operand, src_type, result_type, strict_struct_source=True
+      )
+      return
     raise ValueError(f'Unsupported clover.cast target type: {result_type}')
 
   @emitter_common.register_visitor('clover.contains')
@@ -1298,6 +1444,56 @@ class Z3InputGenerator:
 
     self.value_map[op.result] = res
 
+  def _can_guard_floor_div(self, lhs: Any, rhs: Any) -> bool:
+    """Returns whether `lhs // rhs` can use a path-guarded quotient variable."""
+    return (
+        self._suppress_assertions_depth == 0
+        and z3.is_int(lhs)
+        and z3.is_int(rhs)
+        and not z3.is_int_value(rhs)
+    )
+
+  def _emit_floor_div(self, lhs: Any, rhs: Any) -> Any:
+    """Translates `lhs // rhs`, guarding symbolic integer division by path.
+
+    For symbolic integer divisors, Z3's built-in `div`/`mod` triggers expensive
+    unconditional nonlinear axioms even on inactive branches and out-of-bounds
+    unrolled loop iterations. Introducing a memoized quotient variable `q`
+    defined by `rhs * q <= lhs < rhs * (q + 1)` (for `rhs > 0`) and
+    `rhs * q >= lhs > rhs * (q + 1)` (for `rhs < 0`) under the active path guard
+    preserves exact Python floor-division semantics while skipping inactive
+    branches completely.
+
+    Args:
+      lhs: Dividend expression (Z3 integer/real or Python numeric value).
+      rhs: Divisor expression (Z3 integer/real or Python numeric value).
+
+    Returns:
+      Z3 expression representing the Python floor quotient `lhs // rhs`.
+    """
+    if self._can_guard_floor_div(lhs, rhs):
+      key = (lhs.get_id(), rhs.get_id())
+      q = self._floor_div_vars.get(key)
+      if q is None:
+        q = z3.FreshInt('fdiv_q')
+        self._floor_div_vars[key] = q
+        self._expr_dependencies[q.get_id()] = (lhs, rhs)
+        pos_def = z3.And(rhs * q <= lhs, lhs < rhs * (q + 1))
+        neg_def = z3.And(rhs * q >= lhs, lhs > rhs * (q + 1))
+        self._expr_axioms[q.get_id()] = z3.And(
+            z3.Implies(rhs > 0, pos_def),
+            z3.Implies(rhs < 0, neg_def),
+        )
+      guard_id = (
+          self._active_path_guard().get_id() if self.path_conditions else None
+      )
+      seen_guards = self._floor_div_guard_ids.setdefault(key, set())
+      if None not in seen_guards and guard_id not in seen_guards:
+        seen_guards.add(guard_id)
+        self._add_guarded_constraint(self._expr_axioms[q.get_id()])
+      return q
+    return utils.floor_div(lhs, rhs)
+
   @emitter_common.register_visitor('clover.binop')
   def visit_binop(self, op: ir.Operation):
     """Translates Clover binary operations to Z3."""
@@ -1322,9 +1518,12 @@ class Z3InputGenerator:
     elif kind == clover_attrs.BinOpKind.DIV:
       res = lhs / rhs
     elif kind == clover_attrs.BinOpKind.FLOORDIV:
-      res = utils.floor_div(lhs, rhs)
+      res = self._emit_floor_div(lhs, rhs)
     elif kind == clover_attrs.BinOpKind.MOD:
-      res = utils.python_mod(lhs, rhs)
+      if self._can_guard_floor_div(lhs, rhs):
+        res = lhs - rhs * self._emit_floor_div(lhs, rhs)
+      else:
+        res = utils.python_mod(lhs, rhs)
     elif kind == clover_attrs.BinOpKind.LOGICAL_AND:
       res = z3.And(lhs, rhs)
     elif kind == clover_attrs.BinOpKind.LOGICAL_OR:
@@ -1524,6 +1723,99 @@ class Z3InputGenerator:
       z3_sort = domain.get_or_create_sort_for_type(self, result_type)
       self.value_map[op.result] = z3.Const(sym_name, z3_sort)
 
+  def _narrow_runtime_candidates(
+      self,
+      base_val: z3.ExprRef,
+      candidates: Sequence[tuple[types_mod.StructType, Any]],
+  ) -> list[tuple[types_mod.StructType, Any]]:
+    """Filters `candidates` by active `isinstance` path and assert guards."""
+    visited: set[int] = set()
+    active_atoms: dict[int, z3.ExprRef] = {}
+    stack: list[z3.ExprRef] = [
+        *self.path_conditions,
+        *self._asserted_narrowing_guards,
+    ]
+    while stack:
+      cond = stack.pop()
+      cond_id = cond.get_id()
+      if cond_id in visited:
+        continue
+      visited.add(cond_id)
+      if z3.is_and(cond):
+        stack.extend(cond.children())
+      elif z3.is_not(cond):
+        inner = cond.arg(0)
+        if z3.is_not(inner):
+          stack.append(inner.arg(0))
+        elif z3.is_or(inner):
+          stack.extend(z3.Not(c) for c in inner.children())
+        else:
+          active_atoms[cond_id] = cond
+      else:
+        active_atoms[cond_id] = cond
+    return [
+        (cand, cand_sort)
+        for cand, cand_sort in candidates
+        if (
+            (guard := cand_sort.is_fn(base_val)).get_id() in active_atoms
+            and active_atoms[guard.get_id()].eq(guard)
+        )
+    ]
+
+  def _unwrap_runtime_member_base(
+      self, base_val: z3.ExprRef, member_name: str
+  ) -> tuple[z3.ExprRef, types_mod.StructType]:
+    """Resolves and unwraps a `!clover.runtime_type` base for member access."""
+    if base_val.sort() != self.opaque_runtime_sort:
+      sort_name = str(base_val.sort().name())
+      resolved = self.name_to_clover_type.get(sort_name)
+      if isinstance(resolved, types_mod.StructType):
+        return base_val, resolved
+      raise ValueError(
+          f'Cannot resolve struct type for runtime_type sort: {sort_name}'
+      )
+    candidates: list[tuple[types_mod.StructType, Any]] = []
+    for cand in self.name_to_clover_type.values():
+      if not (
+          isinstance(cand, types_mod.StructType)
+          and domain.is_value_struct(cand)
+      ):
+        continue
+      has_member = cand.has_member(member_name) or (
+          member_name == 'type' and types_mod.is_shaped_struct(cand)
+      )
+      if not has_member:
+        continue
+      cand_sort = self.clover_to_z3_sort.get(cand)
+      if cand_sort is not None and hasattr(cand_sort, 'unwrap_fn'):
+        candidates.append((cand, cand_sort))
+    if not candidates:
+      raise ValueError(
+          'Unsupported base type for get_instance_member: runtime_type'
+          f' (no registered value struct has member {member_name!r})'
+      )
+    if len(candidates) == 1:
+      target_struct, target_sort = candidates[0]
+      return target_sort.unwrap_fn(base_val), target_struct
+    narrowed = self._narrow_runtime_candidates(base_val, candidates)
+    if len(narrowed) == 1:
+      target_struct, target_sort = narrowed[0]
+      return target_sort.unwrap_fn(base_val), target_struct
+    pool = narrowed or candidates
+    roots = [
+        (cand, cand_sort)
+        for cand, cand_sort in pool
+        if all(other.is_subtype_of(cand) for other, _ in pool)
+    ]
+    if len(roots) == 1:
+      target_struct, target_sort = roots[0]
+      return target_sort.unwrap_fn(base_val), target_struct
+    names = ', '.join(sorted(c.mnemonic() for c, _ in candidates))
+    raise ValueError(
+        f'Ambiguous runtime_type member {member_name!r} across value structs:'
+        f' {names}'
+    )
+
   @emitter_common.register_visitor('clover.get_instance_member')
   def visit_get_instance_member(self, op: ir.Operation):
     """Translates get_instance_member op, supporting type unwrapping."""
@@ -1538,11 +1830,17 @@ class Z3InputGenerator:
             f' {parsed_base_type}'
         )
       opt_sort = domain.get_or_create_sort_for_type(self, parsed_base_type)
-      unwrapped_val = opt_sort.val(base_val)
+      expected_result_type = types_mod.parse_clover_type(str(op.result.type))
+      unwrapped_val = self._coerce_value_to_type(
+          opt_sort.val(base_val),
+          parsed_base_type.inner_type,
+          expected_result_type,
+      )
       self.value_map[op.result] = unwrapped_val
       if (
           isinstance(base_val, z3.AstRef)
           and base_val.get_id() in self._operand_member_by_expr_id
+          and isinstance(unwrapped_val, z3.AstRef)
       ):
         self._operand_member_by_expr_id[unwrapped_val.get_id()] = (
             self._operand_member_by_expr_id[base_val.get_id()]
@@ -1567,6 +1865,10 @@ class Z3InputGenerator:
         raise ValueError(
             f'Cannot resolve struct type for Any sort: {sort_name}'
         )
+    elif isinstance(parsed_base_type, types_mod.RuntimeType):
+      base_val, refd_type = self._unwrap_runtime_member_base(
+          base_val, member_name
+      )
     else:
       raise ValueError(
           f'Unsupported base type for get_instance_member: {parsed_base_type}'
@@ -1578,22 +1880,38 @@ class Z3InputGenerator:
 
     if (
         member_name == 'type'
-        and refd_type.mnemonic() == 'tensor'
-        and 'type' not in refd_type.members
+        and types_mod.is_shaped_struct(refd_type)
+        and not refd_type.has_member('type')
     ):
-      # `t.type` (a tensor's full MLIR type) is derived from the tensor, so it
-      # is modeled as an uninterpreted function of the tensor value.
-      tensor_sort = base_val.sort()
-      if tensor_sort not in self.tensor_type_fns:
-        self.tensor_type_fns[tensor_sort] = z3.Function(
+      # `t.type` (a shaped value's full MLIR type) is derived from the value.
+      # Canonicalize `tensor` through `shaped` when `shaped` is registered so
+      # `t.type == as_shaped(t).type` holds identically in Z3 while distinct
+      # subtags (`tensor` vs non-tensor `shaped`) remain distinguishable.
+      type_fn_val = base_val
+      shaped_candidate = self.name_to_clover_type.get('shaped')
+      if (
+          isinstance(shaped_candidate, types_mod.StructType)
+          and refd_type.is_subtype_of(shaped_candidate)
+          and refd_type != shaped_candidate
+      ):
+        src_sort = domain.get_or_create_sort_for_type(self, refd_type)
+        shaped_sort = domain.get_or_create_sort_for_type(self, shaped_candidate)
+        type_fn_val = domain.cast_struct_value(
+            base_val, refd_type, src_sort, shaped_candidate, shaped_sort
+        )
+      canonical_sort = type_fn_val.sort()
+      if canonical_sort not in self.tensor_type_fns:
+        self.tensor_type_fns[canonical_sort] = z3.Function(
             f'tensor_type_{len(self.tensor_type_fns)}',
-            tensor_sort,
+            canonical_sort,
             z3_types.TypeMetaSort,
         )
-      self.value_map[op.result] = self.tensor_type_fns[tensor_sort](base_val)
+      self.value_map[op.result] = self.tensor_type_fns[canonical_sort](
+          type_fn_val
+      )
       return
 
-    declared_member_type = refd_type.members[member_name]
+    declared_member_type = refd_type.get_member(member_name)
     expected_result_type = types_mod.parse_clover_type(str(op.result.type))
 
     member_val = getattr(base_val.members, member_name)
@@ -1605,19 +1923,9 @@ class Z3InputGenerator:
       member_val = opt_sort.val(member_val)
       declared_member_type = declared_member_type.inner_type
 
-    # Check if we need to unwrap RuntimeType -> StructType:
-    if isinstance(declared_member_type, types_mod.RuntimeType) and isinstance(
-        expected_result_type, types_mod.TypeRef
-    ):
-      target_struct_name = expected_result_type.name_val
-      target_clover_type = self.name_to_clover_type.get(target_struct_name)
-      if target_clover_type:
-        target_sort = self.clover_to_z3_sort[target_clover_type]
-        member_val = target_sort.unwrap_fn(member_val)
-      else:
-        raise ValueError(
-            f'Unknown struct type for unwrapping: {target_struct_name}'
-        )
+    member_val = self._coerce_value_to_type(
+        member_val, declared_member_type, expected_result_type
+    )
 
     self.value_map[op.result] = member_val
     if (

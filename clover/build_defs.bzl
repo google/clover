@@ -222,6 +222,8 @@ def _clover_verifier_gen_impl(ctx):
     )
 
     cpp_emit_args = ctx.actions.args()
+    if ctx.attr.emit_assert_notes:
+        cpp_emit_args.add("--emit_assert_notes")
     if ctx.attr.emit_mutation_hooks:
         cpp_emit_args.add("--emit_mutation_hooks")
     cpp_emit_args.add("--emit_source_locations")
@@ -297,6 +299,13 @@ _clover_verifier_gen = rule(
             doc = "Transitive clover_library targets containing imported modules.",
             providers = [CloverLibraryInfo],
         ),
+        "emit_assert_notes": attr.bool(
+            doc = (
+                "Whether to attach a diagnostic note (FileLineColLoc + assert" +
+                " snippet) to emitted emitOpError diagnostics."
+            ),
+            default = False,
+        ),
         "emit_mutation_hooks": attr.bool(
             doc = "Whether to emit CLOVER_SKIP_ASSERT hooks for mutation testing.",
             default = False,
@@ -357,6 +366,7 @@ def clover_verifier_library(
         snapshot_src = None,
         td_deps = None,
         td_file = None,
+        emit_assert_notes = False,
         emit_mutation_hooks = False,
         build_cc = True,
         **kwargs):
@@ -395,6 +405,10 @@ def clover_verifier_library(
         td_file: Optional label (`//...`, `@...`, `:...`) or workspace-relative
             path of the MLIR TableGen `.td` file for the dialect's ops. See
             `gentbl_json_library`.
+        emit_assert_notes: Whether to attach a diagnostic note
+            (`mlir::FileLineColLoc` + Clover assert statement snippet) via
+            `InFlightDiagnostic::attachNote` to emitted `emitOpError`
+            diagnostics.
         emit_mutation_hooks: Whether to emit `CLOVER_SKIP_ASSERT` hooks and
             define `CLOVER_MUTABLE_VERIFIERS` for mutation testing.
         build_cc: Whether to emit the `cc_library` target `<name>`. Set to
@@ -469,6 +483,7 @@ def clover_verifier_library(
         cc_out = cc_out,
         clover_src = clover_src,
         deps = deps or [],
+        emit_assert_notes = emit_assert_notes,
         emit_mutation_hooks = emit_mutation_hooks,
         hdr_out = hdr_out,
         header_guard = header_guard or "",

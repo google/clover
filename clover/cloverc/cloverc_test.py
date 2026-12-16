@@ -2522,14 +2522,29 @@ def foo(t: tensor) -> bool:
   def test_short_circuit_or_fallible_operand(self):
     """Verifies that non-fallible prefix uses binop and fallible operand is wrapped in scf.if."""
     self._compile_code("""
-def foo(t: tensor) -> bool:
-  return t.shape is None or len(t.shape) == 0 or t.shape[0] == 3
+def foo(xs: list[int], n: int) -> bool:
+  return n < 0 or len(xs) == 0 or xs[0] == 3
 """)
     self.assertTrue(self.mlir_module.operation.verify())
     module_ir = str(self.mlir_module)
     self.assertIn('clover.binop', module_ir)
     self.assertIn('scf.if', module_ir)
     self.assertIn('clover.get_element', module_ir)
+
+    # Unwrapping an optional member (e.g. `t.shape`) is also fallible and
+    # must be short-circuited via `scf.if`.
+    self.mlir_module = ir.Module.create()
+    self.enter_context(ir.InsertionPoint(self.mlir_module.body))
+    self.ctx.module = self.mlir_module
+    self.converter = cloverc_lib.CloverConverter(ctx=self.ctx)
+    self._compile_code("""
+def bar(t: tensor) -> bool:
+  return t.shape is None or len(t.shape) == 0
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    bar_ir = str(self.mlir_module)
+    self.assertIn('scf.if', bar_ir)
+    self.assertNotIn('clover.binop', bar_ir)
 
   def test_short_circuit_runtime_reduction_fallible_predicate(self):
     """Verifies that runtime all/any wraps fallible predicate in scf.if, but keeps flat binop for non-fallible."""
@@ -4344,6 +4359,124 @@ class MockOp(clover.Verifier, test.MockOp):
       )
       self.assertIn('assert "Yolo", "Hooray"', formatted)
       self.assertIn('^', formatted)
+
+  def test_shaped_rejects_unnarrowed_pass_to_tensor(self):
+    """Passing a `shaped` value to a `tensor` parameter without narrowing fails."""
+    with self.assertRaisesRegex(
+        ValueError, r'requires matching operand types.*shaped.*tensor'
+    ):
+      self._compile_code("""
+def needs_tensor(t: tensor) -> bool:
+  return t.shape is not None
+
+def bad(s: shaped) -> bool:
+  return needs_tensor(s)
+""")
+
+  def test_shaped_builtin_and_tensor_subtyping(self):
+    """Verifies `shaped` builtin, `tensor <: shaped` upcast, and narrowing."""
+    runtime_t = types_mod.RuntimeType()
+    tensor_t = self.root_scope.get_type('tensor')
+    struct_type = types_mod.StructType(
+        'test.ShapedOp',
+        {'input': runtime_t, 'output': tensor_t},
+    )
+    self.root_scope.add_type('test.ShapedOp', struct_type)
+    self.root_scope.add_symbol(
+        'test.ShapedOp',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.TypeMetaType(struct_type),
+        ),
+    )
+    self._compile_code("""
+def check_shaped(s: shaped) -> bool:
+  return s.shape is not None
+
+class ShapedOp(clover.Verifier, test.ShapedOp):
+  def verify(self):
+    if isinstance(self.input, shaped):
+      assert check_shaped(self.input), 'input must be ranked'
+      assert check_shaped(self.output), 'output must be ranked'
+      assert isinstance(self.input, tensor), 'must be plain tensor'
+      assert self.input.type == self.output.type, 'types match'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    module_ir = str(self.mlir_module)
+    self.assertIn('sym_name = "shaped"', module_ir)
+    self.assertIn('parent = "shaped"', module_ir)
+    self.assertIn(
+        '(!clover.typeref<tensor>) -> !clover.typeref<shaped>', module_ir
+    )
+
+  def test_tensor_narrowed_runtime_local_upcasts_via_tensor_for_shaped_helper(
+      self,
+  ):
+    """A tensor-narrowed runtime local casts through `tensor`, not `shaped`."""
+    runtime_t = types_mod.RuntimeType()
+    struct_type = types_mod.StructType(
+        'test.VariadicRuntimeOp',
+        {'inputs': types_mod.ListType(runtime_t)},
+    )
+    self.root_scope.add_type('test.VariadicRuntimeOp', struct_type)
+    self.root_scope.add_symbol(
+        'test.VariadicRuntimeOp',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.TypeMetaType(struct_type),
+        ),
+    )
+    self._compile_code("""
+def check_shaped(s: shaped) -> bool:
+  return s.shape is not None
+
+class VariadicRuntimeOp(clover.Verifier, test.VariadicRuntimeOp):
+  def verify(self):
+    for i in range(len(self.inputs)):
+      inp = self.inputs[i]
+      if isinstance(inp, tensor) and check_shaped(inp):
+        assert len(inp.shape) >= 0, 'ok'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    module_ir = str(self.mlir_module)
+    self.assertNotIn(
+        '(!clover.runtime_type) -> !clover.typeref<shaped>', module_ir
+    )
+    self.assertIn(
+        '(!clover.runtime_type) -> !clover.typeref<tensor>', module_ir
+    )
+    self.assertIn(
+        '(!clover.typeref<tensor>) -> !clover.typeref<shaped>', module_ir
+    )
+
+  def test_shaped_container_invariance_and_reassignment_clears_narrowing(self):
+    """Rejects covariant `list`/`optional` struct passes and stale narrowings."""
+    with self.assertRaisesRegex(ValueError, 'requires matching operand types'):
+      self._compile_code("""
+def check_all(xs: list[shaped]) -> int:
+  return len(xs)
+
+def bad_list(ts: list[tensor]) -> int:
+  return check_all(ts)
+""")
+    with self.assertRaisesRegex(ValueError, 'requires matching operand types'):
+      self._compile_code("""
+def check_opt(x: optional[shaped]) -> bool:
+  return x is not None
+
+def bad_opt(t: optional[tensor]) -> bool:
+  return check_opt(t)
+""")
+    # Reassigning an unranked tensor onto a variable whose `.shape` was
+    # previously narrowed must NOT keep the stale non-optional `shape` type.
+    with self.assertRaisesRegex(ValueError, 'OptionalType|has no len|list'):
+      self._compile_code("""
+def stale_narrow(t1: tensor, t2: tensor) -> int:
+  s = t1
+  assert s.shape is not None, 'ranked'
+  s = t2
+  return len(s.shape)
+""")
 
 
 if __name__ == '__main__':

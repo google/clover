@@ -701,6 +701,92 @@ class Z3EmitterInputBoundsTest(z3_emitter_test_lib.Z3EmitterTestBase):
         z3.unsat,
     )
 
+  def test_runtime_type_list_rank_and_max_bounds_emit_ground_clauses(self):
+    """`len(values.shape)` and `max(values.shape)` bound `list<runtime_type>` without quantifiers."""
+    opt_shape = '!clover.optional<!clover.list<si64>>'
+    mlir_text = f"""
+    module {{
+      "clover.declare_builtin_type"() {{sym_name = "type_meta"}} : () -> ()
+      "clover.declare_struct"() {{
+        sym_name = "tensor",
+        members = [
+          {{name = "shape", type = {opt_shape}}},
+          {{name = "element_type", type = !clover.clover_type<TYPE_META>}}
+        ]
+      }} : () -> ()
+      "clover.declare_struct"() {{
+        sym_name = "test.RuntimeListOp",
+        members = [
+          {{name = "values", type = !clover.list<!clover.runtime_type>}}
+        ]
+      }} : () -> ()
+      func.func @verify_test.RuntimeListOp(%arg0: !clover.typeref<test.RuntimeListOp>) attributes {{clover_base_op = "test.RuntimeListOp"}} {{
+        func.return
+      }}
+    }}
+    """
+    module = ir.Module.parse(mlir_text, context=self.ctx)
+    generator = z3_emitter_lib.Z3InputGenerator(
+        module,
+        'test.RuntimeListOp',
+        bounds={
+            'len(values)': 2,
+            'len(values.shape)': 3,
+            'max(values.shape)': 8,
+        },
+    )
+    for assertion in generator.solver.assertions():
+      self.assertFalse(self._contains_forall(assertion))
+
+    values = generator.inputs[0].expr.members.values
+    tensor_sort = generator.clover_to_z3_sort[
+        generator.name_to_clover_type['tensor']
+    ]
+    opt_shape_sort = domain.get_or_create_sort(generator, opt_shape)
+    v0_rt = values[0]
+    v0_shape_opt = tensor_sort.unwrap_fn(v0_rt).members.shape
+    v0_shape = opt_shape_sort.val(v0_shape_opt)
+    self._assert_admits(
+        generator,
+        z3.And(
+            z3.Length(values) == 2,
+            tensor_sort.is_fn(v0_rt),
+            opt_shape_sort.is_some(v0_shape_opt),
+            z3.Length(v0_shape) == 3,
+            v0_shape[0] == 8,
+        ),
+        z3.sat,
+    )
+    self._assert_admits(
+        generator,
+        z3.And(
+            z3.Length(values) == 2,
+            tensor_sort.is_fn(v0_rt),
+            opt_shape_sort.is_some(v0_shape_opt),
+            z3.Length(v0_shape) == 4,
+        ),
+        z3.unsat,
+    )
+    self._assert_admits(
+        generator,
+        z3.And(
+            z3.Length(values) == 2,
+            tensor_sort.is_fn(v0_rt),
+            opt_shape_sort.is_some(v0_shape_opt),
+            z3.Length(v0_shape) >= 1,
+            v0_shape[0] == 9,
+        ),
+        z3.unsat,
+    )
+    self._assert_admits(
+        generator,
+        z3.And(
+            z3.Length(values) == 2,
+            z3.Not(tensor_sort.is_fn(v0_rt)),
+        ),
+        z3.sat,
+    )
+
   def test_analyze_verifier_inputs_single_walk_and_interleaved_constants(self):
     """`analyze_verifier_inputs` returns loop bounds and constant sources in one walk."""
     mlir_text = """

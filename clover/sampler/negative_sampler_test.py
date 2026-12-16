@@ -909,6 +909,64 @@ class NegativeSamplerTest(z3_emitter_test_lib.Z3EmitterTestBase):
         {0: 'x must be positive', 1: 'expected y matching x, got'},
     )
 
+  def test_num_assertions_and_unblocked_duplicate_sampling(self):
+    """Tests `num_assertions`, `block_in_solver=False`, `allow_duplicate`."""
+    no_assert_mod = ir.Module.parse(_NO_ASSERTIONS_IR, context=self.ctx)
+    no_assert_gen = z3_emitter_lib.Z3InputGenerator(
+        no_assert_mod, 'test.NoAssertOp', assert_verifier=False
+    )
+    self.assertEqual(
+        negative_sampler.NegativeSampler(no_assert_gen).num_assertions, 0
+    )
+
+    needle_mod = ir.Module.parse(_NEEDLE_VIOLATION_IR, context=self.ctx)
+    needle_gen = z3_emitter_lib.Z3InputGenerator(
+        needle_mod, 'test.NeedleOp', assert_verifier=False
+    )
+    ns = negative_sampler.NegativeSampler(needle_gen)
+    self.assertEqual(ns.num_assertions, 1)
+
+    first = ns.sample_invalid_for_assertion(
+        0, block_in_solver=False, allow_duplicate=False
+    )
+    self.assertIsNotNone(first)
+    self.assertEqual(first.flat_assignment, {'x': 42})
+
+    # Duplicate rejected when `allow_duplicate=False`, without exhausting k=0.
+    self.assertIsNone(
+        ns.sample_invalid_for_assertion(
+            0, block_in_solver=False, allow_duplicate=False
+        )
+    )
+    self.assertNotIn(0, ns._exhausted_assertions)
+    self.assertNotIn(0, ns._infeasible_assertions)
+
+    # Repeating with `allow_duplicate=True` continues to succeed.
+    second = ns.sample_invalid_for_assertion(
+        0, block_in_solver=False, allow_duplicate=True
+    )
+    self.assertIsNotNone(second)
+    self.assertEqual(second.flat_assignment, {'x': 42})
+
+    # Infeasible assertion still records `_infeasible_assertions` cleanly.
+    finite_mod = ir.Module.parse(_FINITE_VIOLATION_IR, context=self.ctx)
+    finite_gen = z3_emitter_lib.Z3InputGenerator(
+        finite_mod, 'test.FiniteViolationOp', assert_verifier=False
+    )
+    finite_ns = negative_sampler.NegativeSampler(finite_gen)
+    self.assertEqual(finite_ns.num_assertions, 3)
+    self.assertIsNone(
+        finite_ns.sample_invalid_for_assertion(
+            1, block_in_solver=False, allow_duplicate=False
+        )
+    )
+    self.assertIn(1, finite_ns._infeasible_assertions)
+    self.assertIsNotNone(
+        finite_ns.sample_invalid_for_assertion(
+            2, block_in_solver=False, allow_duplicate=True
+        )
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

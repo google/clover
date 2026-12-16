@@ -310,6 +310,7 @@ py_library(
         ":verbatim",
         "//clover:floating_point",
         "//clover:types",
+        "//clover:utils",
         "//deps/mlir:ir",
     ],
 )

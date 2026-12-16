@@ -517,12 +517,12 @@ def bucket_variable_value(var: schema_lib.Variable, val: Any) -> Bucket:
         | schema_lib.VariableKind.TENSOR_IS_RANKED
     ):
       return Bucket(var.kind, bool(val))
-    case (
-        schema_lib.VariableKind.ENUM
-        | schema_lib.VariableKind.STRING
-        | schema_lib.VariableKind.TENSOR_ELEM_TYPE
-    ):
+    case schema_lib.VariableKind.ENUM | schema_lib.VariableKind.STRING:
       return Bucket(var.kind, str(val))
+    case schema_lib.VariableKind.TENSOR_ELEM_TYPE:
+      return Bucket(
+          var.kind, schema_lib.canonicalize_element_type_str(str(val))
+      )
     case schema_lib.VariableKind.FLOAT:
       return Bucket(var.kind, bucket_float(val))
     case schema_lib.VariableKind.INTEGER:

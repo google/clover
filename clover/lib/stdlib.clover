@@ -82,7 +82,7 @@ def dims_equal_if_static(d1: int, d2: int) -> bool:
   return d1 == DYNAMIC_DIM or d2 == DYNAMIC_DIM or d1 == d2
 
 
-def has_static_shape(t: tensor) -> bool:
+def has_static_shape(t: shaped) -> bool:
   """Returns true if `t` is ranked and has no dynamic dimensions."""
   # Inlines `is_ranked(t)`: helpers must be defined before use, and this file
   # is kept alphabetized.
@@ -114,8 +114,8 @@ def is_quantized_type(elem_type: type_meta) -> bool:
   return isinstance(elem_type, quantized)
 
 
-def is_ranked(t: tensor) -> bool:
-  """Returns true if `t` is a ranked tensor (`t.shape is not None`)."""
+def is_ranked(t: shaped) -> bool:
+  """Returns true if `t` is a ranked shaped value (`t.shape is not None`)."""
   return t.shape is not None
 
 
@@ -151,7 +151,7 @@ def permuted_shapes_compatible(
   )
 
 
-def ranks_match_or_unranked(a: tensor, b: tensor) -> bool:
+def ranks_match_or_unranked(a: shaped, b: shaped) -> bool:
   """Returns true if `a` or `b` is unranked or their ranks match (`AllRanksMatchOrUnranked`)."""
   return a.shape is None or b.shape is None or len(a.shape) == len(b.shape)
 
@@ -180,7 +180,7 @@ def shapes_compatible(a: list[int], b: list[int]) -> bool:
   )
 
 
-def tensor_has_rank_or_is_unranked(t: tensor, min_rank: int) -> bool:
+def tensor_has_rank_or_is_unranked(t: shaped, min_rank: int) -> bool:
   """Returns true if `t` is unranked or has rank at least `min_rank`."""
   return t.shape is None or len(t.shape) >= min_rank
 

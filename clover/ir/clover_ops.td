@@ -245,15 +245,24 @@ def Clover_DeclareStructOp : CloverSymbolOp<"declare_struct"> {
     differential test harness (the MLIR bridge used by corpus generation)
     consumes it to build upstream IR for the modeled op. It is absent on helper
     structs that do not model an op (e.g. `tensor`).
+
+    `parent` (`StringAttr`, optional): Symbol name of the parent struct in a
+    built-in single-inheritance hierarchy (e.g. `"shaped"` on `tensor`). Stored
+    as a plain `StringAttr` rather than a symbol reference so `symbol-dce` can
+    still eliminate unused parent struct declarations (such as `@shaped` in
+    specs that only use `tensor`) while downstream emitters reconstruct the
+    hierarchy whenever both structs are present.
   }];
   let arguments = (ins
     SymbolNameAttr:$sym_name,
     ArrayAttr:$members,
-    OptionalAttr<StrAttr>:$mlir_op_name
+    OptionalAttr<StrAttr>:$mlir_op_name,
+    OptionalAttr<StrAttr>:$parent
   );
   let results = (outs);
   let assemblyFormat = [{
-    $sym_name `(` $members `)` (`mlir_op_name` $mlir_op_name^)? attr-dict
+    $sym_name `(` $members `)` (`mlir_op_name` $mlir_op_name^)?
+    (`parent` $parent^)? attr-dict
   }];
 }
 

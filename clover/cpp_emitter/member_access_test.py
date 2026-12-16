@@ -107,14 +107,36 @@ class MemberAccessTest(absltest.TestCase):
     self.assertFalse(member_access.is_opaque_type(val_t, 'mlir::Type'))
 
   def test_special_member_accessors(self):
-    self.assertIn(
-        '!clover.typeref<tensor>', member_access.SPECIAL_MEMBER_ACCESSORS
+    for type_key in ('!clover.typeref<shaped>', '!clover.typeref<tensor>'):
+      self.assertIn(type_key, member_access.SPECIAL_MEMBER_ACCESSORS)
+      accessors = member_access.SPECIAL_MEMBER_ACCESSORS[type_key]
+      self.assertIn('element_type', accessors)
+      self.assertIn('shape', accessors)
+      self.assertIn('type', accessors)
+
+  def test_emit_get_instance_member_inherits_shaped_accessors(self):
+    class FakeMeta:
+
+      def __init__(self, parent: str | None = None):
+        self.parent = parent
+
+    mod = ir.Module.parse(
+        """
+        module {
+          func.func @test(%arg0: !clover.typeref<custom_shaped>) {
+            %0 = "clover.get_instance_member"(%arg0) {member_name = "element_type"} : (!clover.typeref<custom_shaped>) -> !clover.clover_type<TYPE_META>
+            return
+          }
+        }
+        """,
+        self.ctx,
     )
-    accessors = member_access.SPECIAL_MEMBER_ACCESSORS[
-        '!clover.typeref<tensor>'
-    ]
-    self.assertIn('element_type', accessors)
-    self.assertIn('shape', accessors)
+    block = mod.body.operations[0].operation.regions[0].blocks[0]
+    op = block.operations[0]
+    self.emitter.struct_metadata = {'custom_shaped': FakeMeta(parent='shaped')}
+    with ir.InsertionPoint(op):
+      member_access.emit_get_instance_member(self.emitter, op)
+    self.assertIn(op.result, self.emitter.value_map)
 
   def test_to_title_case(self):
     self.assertEqual(member_access.to_title_case('stride'), 'Stride')
@@ -309,6 +331,66 @@ class MemberAccessVerbatimSnippetsTest(absltest.TestCase):
     self._verify_module()
     self.assertIn('isIntOrIndex()', str(self.module))
     self.assertIn('foo must hold integers.', str(self.module))
+
+  def test_emit_int_array_attr_extraction_scalar(self):
+    emitter = DummyMemberEmitter()
+    dst = self._make_val()
+    attr = self._make_val()
+    with ir.InsertionPoint(self.block):
+      member_access._emit_int_array_attr_extraction(
+          emitter,
+          dst,
+          attr,
+          elem_cpp_type='int64_t',
+          ext_fn='getSExtValue',
+          is_optional=False,
+      )
+    self._verify_module()
+    mod_str = str(self.module)
+    self.assertIn('llvm::cast<mlir::IntegerAttr>(element)', mod_str)
+    self.assertIn('int_element.getValue().getSExtValue()', mod_str)
+    self.assertNotIn('has_value()', mod_str)
+
+  def test_emit_int_array_attr_extraction_optional(self):
+    emitter = DummyMemberEmitter()
+    dst = self._make_val()
+    attr = self._make_val()
+    with ir.InsertionPoint(self.block):
+      member_access._emit_int_array_attr_extraction(
+          emitter,
+          dst,
+          attr,
+          elem_cpp_type='int32_t',
+          ext_fn='getZExtValue',
+          is_optional=True,
+      )
+    self._verify_module()
+    mod_str = str(self.module)
+    self.assertIn('.has_value() && *', mod_str)
+    self.assertIn('std::vector<int32_t> elements;', mod_str)
+    self.assertIn('int_element.getValue().getZExtValue()', mod_str)
+    self.assertIn('std::move(elements)', mod_str)
+
+  def test_emit_int_array_attr_extraction_with_guard(self):
+    emitter = DummyMemberEmitter()
+    dst = self._make_val()
+    attr = self._make_val()
+    op = self._make_val()
+    with ir.InsertionPoint(self.block):
+      member_access._emit_int_array_attr_extraction(
+          emitter,
+          dst,
+          attr,
+          elem_cpp_type='int64_t',
+          ext_fn='getSExtValue',
+          is_optional=False,
+          op_val=op,
+          member_name='perm',
+      )
+    self._verify_module()
+    mod_str = str(self.module)
+    self.assertIn('llvm::dyn_cast<mlir::IntegerAttr>(element)', mod_str)
+    self.assertIn('perm must hold integers.', mod_str)
 
   def test_emit_optional_unwrap_or_default(self):
     dst = self._make_val()

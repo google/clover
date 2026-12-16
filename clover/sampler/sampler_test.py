@@ -17,9 +17,11 @@
 
 import collections
 import json
+from typing import Any, cast
 import unittest.mock
 
 from absl.testing import absltest
+from clover import types as clover_types
 from clover import utils as clover_utils
 from clover.sampler import buckets
 from clover.sampler import metrics
@@ -184,6 +186,34 @@ class SamplerTest(z3_emitter_test_lib.Z3EmitterTestBase):
   def test_config_and_num_samples_validation(self):
     """Verifies SamplerConfig and num_samples reject invalid parameters."""
     invalid_cases = (
+        (
+            'allowed_elem_types=()',
+            lambda: sampler.SamplerConfig(allowed_elem_types=()),
+        ),
+        (
+            'allowed_elem_types=wildcard_int',
+            lambda: sampler.SamplerConfig(
+                allowed_elem_types=(clover_types.IntegerType(),)
+            ),
+        ),
+        (
+            'allowed_elem_types=wildcard_float',
+            lambda: sampler.SamplerConfig(
+                allowed_elem_types=(clover_types.FloatType(None),)
+            ),
+        ),
+        (
+            'allowed_elem_types=non_element_type',
+            lambda: sampler.SamplerConfig(
+                allowed_elem_types=(cast(Any, clover_types.StringType()),)
+            ),
+        ),
+        (
+            'allowed_elem_types=raw_str',
+            lambda: sampler.SamplerConfig(
+                allowed_elem_types=(cast(Any, 'f32'),)
+            ),
+        ),
         (
             'guard_check_rlimit<0',
             lambda: sampler.SamplerConfig(guard_check_rlimit=-1),
@@ -827,6 +857,49 @@ class SamplerTest(z3_emitter_test_lib.Z3EmitterTestBase):
         [r.sample for r in suite2.results],
     )
 
+  def test_64bit_seed_is_accepted_and_preserves_high_bits(self):
+    """Verifies DiverseSampler accepts 64-bit seeds and keeps upper entropy."""
+    bounds = {'len(x.shape)': 5, 'max(x.shape)': 64}
+    wide_seed_a = (1 << 62) + 12345
+    wide_seed_b = (2 << 62) + 12345
+
+    def _make_sampler(seed: int) -> sampler.DiverseSampler:
+      module = ir.Module.parse(
+          sampler_test_lib.COUPLED_DIMS_IR, context=self.ctx
+      )
+      gen = z3_emitter_lib.Z3InputGenerator(
+          module, 'test.CoupledDimsOp', bounds=bounds
+      )
+      cfg = sampler.SamplerConfig(
+          max_dim=64,
+          max_rank=5,
+          min_dim=17,
+          seed=seed,
+          static_shapes_only=True,
+      )
+      return sampler.DiverseSampler(gen, config=cfg)
+
+    with unittest.mock.patch.object(
+        z3_utils, 'set_random_seed', wraps=z3_utils.set_random_seed
+    ) as spy_set_random_seed:
+      ds_a1 = _make_sampler(wide_seed_a)
+      ds_a2 = _make_sampler(wide_seed_a)
+      ds_b = _make_sampler(wide_seed_b)
+
+    self.assertEqual(
+        [call.args[1] for call in spy_set_random_seed.call_args_list],
+        [wide_seed_a, wide_seed_a, wide_seed_b],
+    )
+
+    # Full 64-bit seed drives the sampler PRNG without 32-bit truncation.
+    draws_a1 = [ds_a1._engine._rng.random() for _ in range(4)]
+    draws_a2 = [ds_a2._engine._rng.random() for _ in range(4)]
+    draws_b = [ds_b._engine._rng.random() for _ in range(4)]
+    self.assertEqual(draws_a1, draws_a2)
+    self.assertNotEqual(draws_a1, draws_b)
+    suite = ds_a1.sample_suite(2)
+    self.assertLen(suite.results, 2)
+
   def test_set_rlimit_disables_nra_under_production_defaults(self):
     """Verifies all SamplingEngine rlimit updates use z3_utils.set_rlimit."""
     # Restore production default (Z3EmitterTestBase sets global nra=False).
@@ -1037,6 +1110,371 @@ class SamplerTest(z3_emitter_test_lib.Z3EmitterTestBase):
     self.assertEqual(suite.results[0].flat_assignment, {})
     self.assertEqual(suite.results[0].sample, {})
     self.assertEqual(suite.num_attempted, 2)
+
+  def test_sample_one_pinned_matches_and_preserves_unpinned_diversity(self):
+    """Verifies pinned sampling enforces pins, including undeclared dtypes."""
+    cfg = sampler.SamplerConfig(
+        allowed_elem_types=(
+            clover_types.FloatType(clover_types.FloatFormat.BF16),
+            clover_types.FloatType(clover_types.FloatFormat.F16),
+            clover_types.FloatType(clover_types.FloatFormat.F32),
+            clover_types.IntegerType(32),
+            clover_types.IntegerType(8, signed=False),
+        ),
+        max_dim=64,
+        max_rank=3,
+        max_seq_len=3,
+        min_dim=2,
+        seed=7,
+        static_shapes_only=True,
+    )
+    ds = sampler.DiverseSampler(self._make_gen(), config=cfg)
+    pins = {
+        'lhs.is_ranked': True,
+        'len(lhs.shape)': 2,
+        'lhs.shape[0]': 12,
+        'lhs.shape[1]': 8,
+        'lhs.element_type': 'bf16',
+    }
+    results = []
+    for _ in range(12):
+      res = ds.sample_one(
+          pinned=pins, block_in_solver=False, allow_duplicate=True
+      )
+      self.assertIsNotNone(res)
+      results.append(res)
+
+    for res in results:
+      flat = res.flat_assignment
+      self.assertTrue(flat['lhs.is_ranked'])
+      self.assertEqual(flat['len(lhs.shape)'], 2)
+      self.assertEqual(flat['lhs.shape[0]'], 12)
+      self.assertEqual(flat['lhs.shape[1]'], 8)
+      self.assertEqual(flat['lhs.element_type'], 'bf16')
+      self.assertEqual(flat['rhs.element_type'], 'bf16')
+      self.assertEqual(flat['output.element_type'], 'bf16')
+      self.assertEqual(flat['output.shape[0]'], 12 // flat['stride'])
+      self.assertNotEqual(flat['pad'], 'INVALID_MODE')
+
+    self.assertGreater(
+        len({
+            (r.flat_assignment['pad'], r.flat_assignment['stride'])
+            for r in results
+        }),
+        1,
+    )
+
+  def test_sample_one_unsat_and_out_of_bounds_pins_preserve_state(self):
+    """Unsat or out-of-bounds pins return None without pruning buckets."""
+    cfg = sampler.SamplerConfig(
+        allowed_elem_types=(
+            clover_types.BoolType(),
+            clover_types.FloatType(clover_types.FloatFormat.BF16),
+            clover_types.FloatType(clover_types.FloatFormat.F32),
+        ),
+        max_dim=16,
+        max_rank=2,
+        max_seq_len=2,
+        min_dim=2,
+        seed=5,
+        static_shapes_only=True,
+    )
+    ds = sampler.DiverseSampler(self._make_gen(), config=cfg)
+    buckets_before = {
+        k: list(v) for k, v in ds._engine._feasible_buckets.items()
+    }
+
+    # Verifier-unsatisfiable pins leave solver and buckets intact.
+    self.assertIsNone(ds.sample_one(pinned={'pad': 'INVALID_MODE'}))
+    self.assertIsNone(
+        ds.sample_one(
+            pinned={
+                'lhs.is_ranked': True,
+                'len(lhs.shape)': 2,
+                'lhs.shape[0]': 10,
+                'stride': 2,
+                'output.shape[0]': 3,
+            }
+        )
+    )
+    self.assertEqual(ds._engine._feasible_buckets, buckets_before)
+
+    # Out-of-schema-bounds pins fail cleanly with None.
+    oob_pins = (
+        ('unknown_path', {'does_not_exist': 1}),
+        ('rank_exceeds_max', {'lhs.is_ranked': True, 'len(lhs.shape)': 3}),
+        (
+            'dim_exceeds_max',
+            {'lhs.is_ranked': True, 'len(lhs.shape)': 1, 'lhs.shape[0]': 17},
+        ),
+        (
+            'dim_below_min',
+            {'lhs.is_ranked': True, 'len(lhs.shape)': 1, 'lhs.shape[0]': 1},
+        ),
+        (
+            'dynamic_when_static',
+            {
+                'lhs.is_ranked': True,
+                'len(lhs.shape)': 1,
+                'lhs.shape[0]': clover_utils.DYNAMIC_DIM_MARKER,
+            },
+        ),
+        ('disallowed_dtype', {'lhs.element_type': 'f64'}),
+    )
+    for case_name, bad_pin in oob_pins:
+      with self.subTest(case=case_name):
+        self.assertIsNone(ds.sample_one(pinned=bad_pin))
+    self.assertEqual(ds._engine._feasible_buckets, buckets_before)
+
+    # `bool`/`i1` alias resolves cleanly and subsequent unpinned sampling works.
+    bool_res = ds.sample_one(
+        pinned={'lhs.element_type': 'bool'}, block_in_solver=False
+    )
+    self.assertIsNotNone(bool_res)
+    self.assertEqual(bool_res.flat_assignment['lhs.element_type'], 'bool')
+    self.assertIsNotNone(ds.sample_one())
+    self.assertLen(ds.sample_suite(3).results, 3)
+
+  def test_sample_one_dedup_and_blocking_semantics(self):
+    """Checks `allow_duplicate` and persistent `block_in_solver`."""
+    module_a = ir.Module.parse(_SINGLE_BOOL_IR, context=self.ctx)
+    ds_unblocked = sampler.DiverseSampler(
+        z3_emitter_lib.Z3InputGenerator(module_a, 'test.SingleBoolOp')
+    )
+    first = ds_unblocked.sample_one(
+        pinned={'flag': True}, block_in_solver=False, allow_duplicate=False
+    )
+    self.assertIsNotNone(first)
+    self.assertTrue(first.flat_assignment['flag'])
+    self.assertIsNone(
+        ds_unblocked.sample_one(
+            pinned={'flag': True}, block_in_solver=False, allow_duplicate=False
+        )
+    )
+    dup = ds_unblocked.sample_one(
+        pinned={'flag': True}, block_in_solver=False, allow_duplicate=True
+    )
+    self.assertIsNotNone(dup)
+    self.assertTrue(dup.flat_assignment['flag'])
+
+    module_b = ir.Module.parse(_SINGLE_BOOL_IR, context=self.ctx)
+    ds_blocked = sampler.DiverseSampler(
+        z3_emitter_lib.Z3InputGenerator(module_b, 'test.SingleBoolOp')
+    )
+    b1 = ds_blocked.sample_one(
+        pinned={'flag': True}, block_in_solver=True, allow_duplicate=False
+    )
+    self.assertIsNotNone(b1)
+    # Persistent block prevents repeats even with `allow_duplicate=True`,
+    # while other values remain satisfiable.
+    self.assertIsNone(
+        ds_blocked.sample_one(
+            pinned={'flag': True}, block_in_solver=True, allow_duplicate=True
+        )
+    )
+    b2 = ds_blocked.sample_one(
+        pinned={'flag': False}, block_in_solver=True, allow_duplicate=False
+    )
+    self.assertIsNotNone(b2)
+    self.assertFalse(b2.flat_assignment['flag'])
+
+    # Blocking persists across repeated pinned calls beyond attempt multiplier.
+    cfg = sampler.SamplerConfig(max_attempts_multiplier=2, seed=13)
+    ds_multi = sampler.DiverseSampler(self._make_gen(), config=cfg)
+    pin_multi = {
+        'lhs.is_ranked': True,
+        'len(lhs.shape)': 2,
+        'lhs.shape[0]': 4,
+        'lhs.shape[1]': 4,
+        'lhs.element_type': 'f32',
+    }
+    seen_keys = set()
+    for _ in range(5):
+      rec = ds_multi.sample_one(
+          pinned=pin_multi, block_in_solver=True, allow_duplicate=False
+      )
+      self.assertIsNotNone(rec)
+      assert rec is not None
+      key = tuple(
+          sorted(
+              (k, v) for k, v in rec.flat_assignment.items() if v is not None
+          )
+      )
+      self.assertNotIn(key, seen_keys)
+      seen_keys.add(key)
+
+  def test_sample_one_rejects_out_of_domain_constrained_string_pin(self):
+    """Constrained string pins outside `allowed_values` fail upfront."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "str"} : () -> ()
+      "clover.declare_struct"() {sym_name = "test.ModeOp", members = [
+        {allowed_values = ["FAST", "ACCURATE"], name = "mode", type = !clover.string}
+      ]} : () -> ()
+      func.func @verify_test.ModeOp(%arg0: !clover.typeref<test.ModeOp>)
+          attributes {clover_base_op = "test.ModeOp"} {
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(ir_text, context=self.ctx)
+    ds = sampler.DiverseSampler(
+        z3_emitter_lib.Z3InputGenerator(module, 'test.ModeOp')
+    )
+    self.assertIsNone(ds.sample_one(pinned={'mode': 'SLOW'}))
+    ok = ds.sample_one(pinned={'mode': 'FAST'}, block_in_solver=False)
+    self.assertIsNotNone(ok)
+    assert ok is not None
+    self.assertEqual(ok.flat_assignment['mode'], 'FAST')
+
+  def test_sample_one_gated_child_pin_enforces_omitted_parent_gates(self):
+    """Pinning a gated child without parent gates forces those gates active."""
+    # (a) Optional-gated tensor child pinned without `mask.is_some`.
+    opt_shape = '!clover.optional<!clover.list<si64>>'
+    opt_tensor = '!clover.optional<!clover.typeref<tensor>>'
+    mask_ir = f"""
+    module {{
+      "clover.declare_builtin_type"() {{sym_name = "bool"}} : () -> ()
+      "clover.declare_builtin_type"() {{sym_name = "f32"}} : () -> ()
+      "clover.declare_builtin_type"() {{sym_name = "type_meta"}} : () -> ()
+      "clover.declare_struct"() {{
+        sym_name = "tensor",
+        members = [
+          {{name = "shape", type = {opt_shape}}},
+          {{name = "element_type", type = !clover.clover_type<TYPE_META>}}
+        ]
+      }} : () -> ()
+      "clover.declare_struct"() {{
+        sym_name = "test.OptMaskOp",
+        members = [
+          {{name = "input", type = !clover.typeref<tensor>}},
+          {{name = "mask", type = {opt_tensor}}}
+        ]
+      }} : () -> ()
+      func.func @verify_test.OptMaskOp(%arg0: !clover.typeref<test.OptMaskOp>)
+          attributes {{clover_base_op = "test.OptMaskOp"}} {{
+        func.return
+      }}
+    }}
+    """
+    mask_mod = ir.Module.parse(mask_ir, context=self.ctx)
+    mask_ds = sampler.DiverseSampler(
+        z3_emitter_lib.Z3InputGenerator(mask_mod, 'test.OptMaskOp'),
+        config=sampler.SamplerConfig(
+            allowed_elem_types=(
+                clover_types.BoolType(),
+                clover_types.FloatType(clover_types.FloatFormat.F32),
+            ),
+            max_dim=8,
+            max_rank=2,
+            seed=17,
+        ),
+    )
+    for _ in range(8):
+      prefix = mask_ds._engine.propose_prefix(
+          pinned={'mask.element_type': 'i1'}
+      )
+      # Omitted `mask.is_some` is implied True, so it must never be proposed.
+      self.assertNotIn('mask.is_some', [v.path for v, _, _ in prefix])
+      res = mask_ds.sample_one(
+          pinned={'mask.element_type': 'i1'},
+          block_in_solver=False,
+          allow_duplicate=True,
+      )
+      self.assertIsNotNone(res)
+      assert res is not None
+      self.assertTrue(res.flat_assignment['mask.is_some'])
+      self.assertEqual(res.flat_assignment['mask.element_type'], 'bool')
+
+    # Explicitly pinning the enclosing gate False still deactivates the child.
+    off = mask_ds.sample_one(
+        pinned={'mask.is_some': False, 'mask.element_type': 'f32'},
+        block_in_solver=False,
+        allow_duplicate=True,
+    )
+    self.assertIsNotNone(off)
+    assert off is not None
+    self.assertFalse(off.flat_assignment['mask.is_some'])
+    self.assertIsNone(off.flat_assignment['mask.element_type'])
+
+    # (b) Rank/ranked-gated shape dim pinned without `is_ranked` or `len(...)`.
+    dim_ds = sampler.DiverseSampler(
+        self._make_gen(),
+        config=sampler.SamplerConfig(
+            max_dim=16,
+            max_rank=2,
+            max_seq_len=2,
+            min_dim=2,
+            seed=23,
+            static_shapes_only=False,
+        ),
+    )
+    for _ in range(8):
+      prefix = dim_ds._engine.propose_prefix(pinned={'lhs.shape[1]': 8})
+      proposed_by_path = {v.path: val for v, _, val in prefix}
+      self.assertNotIn('lhs.is_ranked', proposed_by_path)
+      if 'len(lhs.shape)' in proposed_by_path:
+        self.assertGreater(proposed_by_path['len(lhs.shape)'], 1)
+      res = dim_ds.sample_one(
+          pinned={'lhs.shape[1]': 8},
+          block_in_solver=False,
+          allow_duplicate=True,
+      )
+      self.assertIsNotNone(res)
+      assert res is not None
+      self.assertTrue(res.flat_assignment['lhs.is_ranked'])
+      self.assertGreaterEqual(res.flat_assignment['len(lhs.shape)'], 2)
+      self.assertEqual(res.flat_assignment['lhs.shape[1]'], 8)
+
+    # Pinning a dim index exceeding `max_rank - 1` fails upfront (`None`).
+    self.assertIsNone(dim_ds._engine.build_pin_constraints({'lhs.shape[2]': 8}))
+    # Explicitly pinning `is_ranked=False` still deactivates `lhs.shape[1]`.
+    unranked = dim_ds.sample_one(
+        pinned={'lhs.is_ranked': False, 'lhs.shape[1]': 8},
+        block_in_solver=False,
+        allow_duplicate=True,
+    )
+    self.assertIsNotNone(unranked)
+    assert unranked is not None
+    self.assertFalse(unranked.flat_assignment['lhs.is_ranked'])
+    self.assertIsNone(unranked.flat_assignment['lhs.shape[1]'])
+
+  def test_bucket_variable_value_canonicalizes_i1_to_bool(self):
+    """Pinning `'i1'` buckets as `'bool'` so coverage tracking stays aligned."""
+    ds = sampler.DiverseSampler(
+        self._make_gen(),
+        config=sampler.SamplerConfig(
+            allowed_elem_types=(
+                clover_types.IntegerType(1),
+                clover_types.FloatType(clover_types.FloatFormat.F32),
+            ),
+            max_dim=8,
+            max_rank=2,
+            seed=31,
+            static_shapes_only=True,
+        ),
+    )
+    elem_var = ds.schema.by_path['lhs.element_type']
+    self.assertEqual(elem_var.enum_values, ('bool', 'f32'))
+    self.assertEqual(
+        buckets.bucket_variable_value(elem_var, 'i1'),
+        buckets.Bucket(schema_lib.VariableKind.TENSOR_ELEM_TYPE, 'bool'),
+    )
+    res = ds.sample_one(
+        pinned={'lhs.element_type': 'i1'},
+        block_in_solver=False,
+        allow_duplicate=True,
+    )
+    self.assertIsNotNone(res)
+    assert res is not None
+    self.assertEqual(res.flat_assignment['lhs.element_type'], 'bool')
+    self.assertGreaterEqual(
+        ds._engine._realized_counts[(
+            'lhs.element_type',
+            buckets.Bucket(schema_lib.VariableKind.TENSOR_ELEM_TYPE, 'bool'),
+        )],
+        1,
+    )
 
 
 if __name__ == '__main__':

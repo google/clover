@@ -29,6 +29,7 @@ from typing import Any
 
 from clover import clover_dialect
 from clover import symbols
+from clover.cpp_emitter import namespaces
 from clover.z3_emitter import z3_emitter_lib
 from mlir import ir
 from mlir.dialects import func
@@ -255,19 +256,18 @@ def find_all_op_names(module: ir.Module) -> list[str]:
         )
       verifier_funcs.add(op.name.value)
 
+  struct_parents = namespaces.collect_struct_parents(module)
   op_names: list[str] = []
-  for op in module.body.operations:
-    if op.operation.name == 'clover.declare_struct':
-      sym_name = ir.StringAttr(op.attributes['sym_name']).value
-      if sym_name == 'tensor':
-        continue
-      expected_func = f"verify_{sym_name.replace('.', '_')}"
-      if (
-          sym_name in verified_base_ops
-          or expected_func in verifier_funcs
-          or f'verify_{sym_name}' in verifier_funcs
-      ):
-        op_names.append(sym_name)
+  for sym_name in struct_parents:
+    if namespaces.is_value_struct_name(struct_parents, sym_name):
+      continue
+    expected_func = f"verify_{sym_name.replace('.', '_')}"
+    if (
+        sym_name in verified_base_ops
+        or expected_func in verifier_funcs
+        or f'verify_{sym_name}' in verifier_funcs
+    ):
+      op_names.append(sym_name)
   return op_names
 
 

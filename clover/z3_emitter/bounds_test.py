@@ -21,6 +21,7 @@ from unittest import mock
 from absl.testing import absltest
 from clover import types as types_mod
 from clover.z3_emitter import bounds as z3_bounds
+from clover.z3_emitter import proxies
 from clover.z3_emitter import types as z3_types
 from clover.z3_emitter import utils as z3_utils
 from mlir import ir
@@ -441,6 +442,133 @@ class BoundsTest(absltest.TestCase):
           resolver.input_bound_implies_trip_count(linear_source, x - 1)
       )
       fake_solver.check.assert_called_once()
+
+  def test_extract_bound_targets_for_shaped_and_list_shaped(self):
+    """Extracts rank/max targets for `shaped`, `list[shaped]`, and active `RuntimeType`."""
+    shape_type = types_mod.OptionalType(
+        types_mod.ListType(types_mod.IntegerType(64, signed=True))
+    )
+    opt_dt = z3.Datatype('OptShapeTest')
+    opt_dt.declare('none')
+    opt_dt.declare('some', ('val', z3.SeqSort(z3.IntSort())))
+    opt_sort = opt_dt.create()
+
+    shaped_dt = z3.Datatype('ShapedBoundsTest')
+    shaped_dt.declare('mk_shaped', ('member_shape', opt_sort))
+    shaped_sort = shaped_dt.create()
+    proxies.register_sort_members(
+        shaped_sort, {'shape': shaped_sort.member_shape}
+    )
+    shaped_type = types_mod.StructType('shaped', {'shape': shape_type})
+
+    opaque_sort = z3.DeclareSort('OpaqueBoundsTest')
+    tag_fn = z3.Function('tag_bounds_test', opaque_sort, z3.IntSort())
+    unwrap_fn = z3.Function('unwrap_bounds_test', opaque_sort, shaped_sort)
+    shaped_sort.is_fn = lambda v: z3.Or(tag_fn(v) == 1, tag_fn(v) == 2)
+    shaped_sort.unwrap_fn = unwrap_fn
+
+    def get_sort(t: types_mod.Type):
+      if t == shape_type:
+        return opt_sort
+      if t == shaped_type:
+        return shaped_sort
+      if isinstance(t, types_mod.ListType):
+        return z3.SeqSort(shaped_sort)
+      raise AssertionError(f'Unexpected type: {t}')
+
+    s_expr = z3.Const('s', shaped_sort)
+    direct = z3_bounds.extract_bound_target(
+        's',
+        s_expr,
+        types_mod.TypeRef('shaped'),
+        get_or_create_sort_for_type=get_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: (
+            shaped_type
+            if isinstance(t, types_mod.TypeRef) and t.name_val == 'shaped'
+            else t
+        ),
+    )
+    self.assertEqual(direct.kind, 'rank')
+    self.assertEqual(direct.key, 'len(s.shape)')
+    self.assertEqual(direct.max_key, 'max(s.shape)')
+
+    list_expr = z3.Const('vs', z3.SeqSort(shaped_sort))
+    list_target = z3_bounds.extract_tensor_list_rank_target(
+        'vs',
+        list_expr,
+        types_mod.ListType(types_mod.TypeRef('shaped')),
+        get_or_create_sort_for_type=get_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: (
+            shaped_type
+            if isinstance(t, types_mod.TypeRef) and t.name_val == 'shaped'
+            else t
+        ),
+    )
+    self.assertIsNotNone(list_target)
+    assert list_target is not None
+    self.assertEqual(list_target.kind, 'tensor_list_rank')
+    self.assertEqual(list_target.key, 'len(vs.shape)')
+
+    rt_expr = z3.Const('rt', opaque_sort)
+    rt_target = z3_bounds.extract_bound_target(
+        'rt',
+        rt_expr,
+        types_mod.RuntimeType(),
+        get_or_create_sort_for_type=get_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: t,
+        runtime_supertype_targets=frozenset({'shaped'}),
+    )
+    self.assertEqual(rt_target.kind, 'rank')
+    self.assertEqual(rt_target.key, 'len(rt.shape)')
+    self.assertLen(rt_target.guards, 2)
+
+    # With both `shaped` and subtype `tensor` registered, `RuntimeType` selects
+    # the active supertype (`shaped`) when targeted, and falls back to the leaf
+    # subtype (`tensor`) when `shaped` is inactive.
+    tensor_dt = z3.Datatype('TensorBoundsTest')
+    tensor_dt.declare('mk_tensor', ('member_shape', opt_sort))
+    tensor_sort = tensor_dt.create()
+    proxies.register_sort_members(
+        tensor_sort, {'shape': tensor_sort.member_shape}
+    )
+    tensor_sort.is_fn = lambda v: tag_fn(v) == 2
+    tensor_sort.unwrap_fn = z3.Function(
+        'unwrap_tensor_bounds_test', opaque_sort, tensor_sort
+    )
+    tensor_type = types_mod.StructType('tensor', {}, parent=shaped_type)
+    hierarchy_types = {'shaped': shaped_type, 'tensor': tensor_type}
+
+    def get_hierarchy_sort(t: types_mod.Type):
+      if t == tensor_type:
+        return tensor_sort
+      return get_sort(t)
+
+    inactive_rt = z3_bounds.extract_bound_target(
+        'rt',
+        rt_expr,
+        types_mod.RuntimeType(),
+        get_or_create_sort_for_type=get_hierarchy_sort,
+        name_to_clover_type=hierarchy_types,
+        resolve_clover_type=lambda t: t,
+        runtime_supertype_targets=frozenset(),
+    )
+    self.assertEqual(inactive_rt.guards[0], tag_fn(rt_expr) == 2)
+
+    active_rt = z3_bounds.extract_bound_target(
+        'rt',
+        rt_expr,
+        types_mod.RuntimeType(),
+        get_or_create_sort_for_type=get_hierarchy_sort,
+        name_to_clover_type=hierarchy_types,
+        resolve_clover_type=lambda t: t,
+        runtime_supertype_targets=frozenset({'shaped'}),
+    )
+    self.assertEqual(
+        active_rt.guards[0], z3.Or(tag_fn(rt_expr) == 1, tag_fn(rt_expr) == 2)
+    )
 
 
 if __name__ == '__main__':

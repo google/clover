@@ -25,6 +25,32 @@ INT32_MIN = -(2**31)
 # and generated op classes in `e2e_ops_stub.h` by `e2e_ops_cc_test.cc`.
 
 
+class ArrayAttrsOp(clover.Verifier, test.ArrayAttrsOp):
+
+  def verify(self):
+    # clover: stricter-than-upstream(FINDINGS_TEST #1)
+    assert len(self.perm) == 2, 'perm must have 2 elements'
+    for p in self.perm:
+      # clover: stricter-than-upstream(FINDINGS_TEST #1)
+      assert p >= 0, f'perm must be non-negative, got {p}'
+    # clover: stricter-than-upstream(FINDINGS_TEST #1)
+    assert len(self.strides) == len(self.perm), 'strides length mismatch'
+    # clover: stricter-than-upstream(FINDINGS_TEST #1)
+    assert self.strides[0] > 0, 'strides[0] must be positive'
+    # clover: stricter-than-upstream(FINDINGS_TEST #1)
+    assert len(self.flags) == len(self.perm), 'flags length mismatch'
+    # clover: stricter-than-upstream(FINDINGS_TEST #1)
+    assert len(self.scales) == len(self.perm), 'scales length mismatch'
+    if self.opt_perm is not None:
+      # clover: stricter-than-upstream(FINDINGS_TEST #1)
+      assert len(self.opt_perm) == len(self.perm), 'opt_perm length mismatch'
+    if self.opt_dilation is not None:
+      # clover: stricter-than-upstream(FINDINGS_TEST #1)
+      assert (
+          len(self.opt_dilation) == len(self.strides)
+      ), 'opt_dilation length mismatch'
+
+
 class ConfinedOp(clover.Verifier, test.ConfinedOp):
 
   def verify(self):
@@ -156,6 +182,12 @@ class ElementsOp(clover.Verifier, test.ElementsOp):
       assert len(self.opt_sizes) == len(self.sizes), 'opt_sizes length mismatch'
 
 
+def _check_mode_not_five(mode: int) -> int:
+  # clover: stricter-than-upstream(FINDINGS_TEST #1)
+  assert mode != 5, f'helper rejected mode {mode}'
+  return mode
+
+
 class MessagesOp(clover.Verifier, test.MessagesOp):
 
   def verify(self):
@@ -167,8 +199,9 @@ class MessagesOp(clover.Verifier, test.MessagesOp):
     assert (
         self.mode != 3
     ), f'runtime {{escaped}} {self.mode} {self.flag} {self.mode!s} }}'
+    checked = _check_mode_not_five(self.mode)
     if self.mode == 4:
-      msg = f'nested {self.mode}'
+      msg = f'nested {checked}'
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert msg != 'nested 4', msg
 

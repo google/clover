@@ -449,6 +449,150 @@ def test_fn(x: optional[int]) -> int:
       with control_flow.staging_block(self.loc) as block:
         raise DummyError('error in staging')
 
+  def test_block_has_fallible_op_optional_shaped_runtime_and_int_unwraps(self):
+    shaped_t = self.root_scope.get_type('shaped')
+    for inner_t in (
+        shaped_t,
+        types_mod.RuntimeType(),
+        types_mod.DEFAULT_INT_TYPE,
+    ):
+      opt_t = types_mod.OptionalType(inner_t)
+      with control_flow.staging_block(self.loc) as block:
+        with ir.InsertionPoint(block):
+          opt_val = clover_ops.call(
+              result=opt_t.to_mlir_type(),
+              callee='make_opt',
+              args=[],
+              loc=self.loc,
+          )
+          clover_ops.get_instance_member(
+              value=opt_val,
+              member_name=ir.StringAttr.get('value'),
+              result=inner_t.to_mlir_type(),
+              loc=self.loc,
+          )
+        self.assertTrue(
+            control_flow.block_has_fallible_op(block, self.root_scope)
+        )
+
+  def test_block_has_fallible_op_narrowed_runtime_type_optional_member(self):
+    list_int_t = types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    rt_mlir_t = types_mod.RuntimeType().to_mlir_type()
+    with control_flow.staging_block(self.loc) as block:
+      block.add_argument(rt_mlir_t, self.loc)
+      with ir.InsertionPoint(block):
+        clover_ops.get_instance_member(
+            value=block.arguments[0],
+            member_name=ir.StringAttr.get('shape'),
+            result=list_int_t.to_mlir_type(),
+            loc=self.loc,
+        )
+      self.assertTrue(
+          control_flow.block_has_fallible_op(block, self.module_scope)
+      )
+      self.assertFalse(control_flow.block_has_fallible_op(block))
+
+    # Non-optional member access on `RuntimeType` is not an optional unwrap.
+    with control_flow.staging_block(self.loc) as block:
+      block.add_argument(rt_mlir_t, self.loc)
+      with ir.InsertionPoint(block):
+        clover_ops.get_instance_member(
+            value=block.arguments[0],
+            member_name=ir.StringAttr.get('element_type'),
+            result=types_mod.TypeMetaType().to_mlir_type(),
+            loc=self.loc,
+        )
+      self.assertFalse(
+          control_flow.block_has_fallible_op(block, self.module_scope)
+      )
+
+  def test_bool_op_short_circuits_narrowed_runtime_type_shape(self):
+    code = """
+def check_rt(rt: Any) -> bool:
+  ok = False
+  if isinstance(rt, shaped):
+    ok = rt.shape is None or len(rt.shape) == 0
+  return ok
+"""
+    tree = ast.parse(code)
+    for stmt in tree.body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    ir_str = str(self.mlir_module)
+    # Outer `if isinstance(rt, shaped)` + inner short-circuit `scf.if` for `or`.
+    self.assertGreaterEqual(ir_str.count('"scf.if"'), 2)
+    self.assertNotIn('logical_or', ir_str)
+
+  def test_emit_if_exp_coerces_narrowed_shaped_and_runtime_type(self):
+    code = """
+def pick_from_shaped(x: shaped, fallback: tensor) -> tensor:
+  return x if isinstance(x, tensor) else fallback
+
+def pick_from_runtime(rt: Any, fallback: tensor) -> tensor:
+  return rt if isinstance(rt, tensor) else fallback
+"""
+    tree = ast.parse(code)
+    for stmt in tree.body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    ir_str = str(self.mlir_module)
+    self.assertIn(
+        '"clover.cast"(%arg0) : (!clover.typeref<shaped>) ->'
+        ' !clover.typeref<tensor>',
+        ir_str,
+    )
+    self.assertIn(
+        '"clover.cast"(%arg0) : (!clover.clover_type<ANY>) ->'
+        ' !clover.typeref<tensor>',
+        ir_str,
+    )
+
+  def test_emit_if_prepare_yields_coerces_narrowed_struct(self):
+    code = """
+def select_tensor(x: shaped, fallback: tensor) -> tensor:
+  if isinstance(x, tensor):
+    out = x
+  else:
+    out = fallback
+  return out
+"""
+    tree = ast.parse(code)
+    for stmt in tree.body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    self.assertIn(
+        '"clover.cast"(%arg0) : (!clover.typeref<shaped>) ->'
+        ' !clover.typeref<tensor>',
+        str(self.mlir_module),
+    )
+
+  def test_emit_runtime_for_coerces_narrowed_init_and_yield(self):
+    code = """
+def loop_narrowed_init(x: shaped, other: tensor, n: int) -> tensor:
+  assert isinstance(x, tensor), 'must be tensor'
+  for _ in range(n):
+    x = other
+  return x
+
+def loop_narrowed_yield(x: shaped, t: tensor, n: int) -> tensor:
+  acc = t
+  for _ in range(n):
+    assert isinstance(x, tensor), 'must be tensor'
+    acc = x
+  return acc
+"""
+    tree = ast.parse(code)
+    for stmt in tree.body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    self.assertEqual(
+        str(self.mlir_module).count(
+            '"clover.cast"(%arg0) : (!clover.typeref<shaped>) ->'
+            ' !clover.typeref<tensor>'
+        ),
+        2,
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -47,7 +47,7 @@ Example:
      `enum_values=('SAME', 'VALID')`
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 import enum
 import fractions
@@ -76,6 +76,128 @@ _COMPLEX_RENDERABLE_FLOAT_FORMATS = ('BF16', 'F16', 'F32', 'F64')
 # Signless integer bit widths `mlir_bridge` and C++ `APInt::getSExtValue()`
 # materialize faithfully on `arith.constant` operands.
 _CONSTANT_OPERAND_INT_WIDTHS = (2, 4, 8, 16, 32, 64)
+
+# Concrete Clover element-type AST classes accepted by `allowed_elem_types`.
+ElementType = (
+    types_mod.BoolType
+    | types_mod.ComplexType
+    | types_mod.FloatType
+    | types_mod.IntegerType
+    | types_mod.QuantizedType
+)
+
+
+def is_concrete_element_type(c_type: types_mod.Type) -> bool:
+  """Returns True if `c_type` is a concrete non-wildcard MLIR element type."""
+  match c_type:
+    case types_mod.BoolType():
+      return True
+    case types_mod.ComplexType():
+      return isinstance(
+          c_type.element_type, (types_mod.FloatType, types_mod.IntegerType)
+      ) and is_concrete_element_type(c_type.element_type)
+    case types_mod.FloatType():
+      return c_type.fmt is not None
+    case types_mod.IntegerType():
+      return c_type.width is not None and c_type.width > 0
+    case types_mod.QuantizedType():
+      return (
+          isinstance(c_type.storage_type, types_mod.IntegerType)
+          and isinstance(c_type.expressed_type, types_mod.FloatType)
+          and is_concrete_element_type(c_type.storage_type)
+          and is_concrete_element_type(c_type.expressed_type)
+      )
+    case _:
+      return False
+
+
+def _canonical_element_type_mnemonic(c_type: types_mod.Type) -> str:
+  """Returns the canonical `TypeMeta` deconstruction name for `c_type`."""
+  match c_type:
+    case types_mod.IntegerType() if c_type.width == 1 and c_type.is_signless:
+      return types_mod.BoolType().mnemonic()
+    case types_mod.ComplexType() if c_type.element_type is not None:
+      inner = _canonical_element_type_mnemonic(c_type.element_type)
+      return f'complex<{inner}>'
+    case types_mod.QuantizedType() if (
+        c_type.storage_type is not None and c_type.expressed_type is not None
+    ):
+      s = _canonical_element_type_mnemonic(c_type.storage_type)
+      e = _canonical_element_type_mnemonic(c_type.expressed_type)
+      return f'quantized<{s}, {e}>'
+    case _:
+      return c_type.mnemonic()
+
+
+def canonicalize_element_type_str(type_str: str) -> str:
+  """Canonicalizes an element-type mnemonic string to its `TypeMeta` form.
+
+  Maps aliases accepted by `type_meta_str_to_z3` (such as `'i1'` -> `'bool'`,
+  `'float'` -> `'f32'`, `'int'` -> `'i64'`, including inside `complex<...>` and
+  `quantized<..., ...>`) to the canonical string produced by
+  `extract_flat_assignment`, keeping bucket lookup and coverage tracking
+  aligned.
+  """
+  stripped = type_str.strip()
+  if stripped == 'quantized':
+    return 'quantized'
+  if stripped.startswith('!quant.uniform<') and stripped.endswith('>'):
+    # Parse MLIR `!quant.uniform<storage:expressed, ...>` back into Clover's
+    # canonical `quantized<storage, expressed>` mnemonic. MLIR quant uses
+    # `u<N>` for unsigned (`ui<N>`) and `i<N>` for signed (`si<N>`).
+    header = stripped[len('!quant.uniform<') : -1].split(',', 1)[0].strip()
+    if ':' in header:
+      raw_storage, raw_expressed = (
+          part.strip() for part in header.split(':', 1)
+      )
+      if raw_storage.startswith('u') and raw_storage[1:].isdigit():
+        raw_storage = f'ui{raw_storage[1:]}'
+      elif raw_storage.startswith('i') and raw_storage[1:].isdigit():
+        raw_storage = f'si{raw_storage[1:]}'
+      storage = canonicalize_element_type_str(raw_storage)
+      expressed = canonicalize_element_type_str(raw_expressed)
+      return f'quantized<{storage}, {expressed}>'
+    return 'quantized'
+  if stripped.startswith('complex<') and stripped.endswith('>'):
+    inner = canonicalize_element_type_str(stripped[8:-1])
+    return f'complex<{inner}>'
+  if stripped.startswith('quantized<') and stripped.endswith('>'):
+    inner = stripped[10:-1]
+    depth = 0
+    for idx, ch in enumerate(inner):
+      if ch == '<':
+        depth += 1
+      elif ch == '>':
+        depth -= 1
+      elif ch == ',' and depth == 0:
+        s = canonicalize_element_type_str(inner[:idx])
+        e = canonicalize_element_type_str(inner[idx + 1 :])
+        return f'quantized<{s}, {e}>'
+    return stripped
+  try:
+    parsed = types_mod.parse_clover_type(stripped)
+  except ValueError:
+    return stripped
+  return _canonical_element_type_mnemonic(parsed)
+
+
+def resolve_element_type_str(
+    type_str: str, enum_values: Collection[str] | None = None
+) -> str:
+  """Canonicalizes `type_str`, resolving MLIR `!quant.uniform` signedness."""
+  canonical = canonicalize_element_type_str(type_str)
+  if enum_values is None or canonical in enum_values:
+    return canonical
+  # MLIR `!quant.uniform<iN:...>` represents signed storage (`siN`), which is
+  # also the MLIR spelling used for signless `quantized<iN, ...>`.
+  if (
+      type_str.strip().startswith('!quant.uniform<')
+      and canonical.startswith('quantized<si')
+  ):
+    signless = f'quantized<i{canonical[len("quantized<si"):]}'
+    if signless in enum_values:
+      return signless
+  return canonical
 
 
 class VariableKind(enum.Enum):
@@ -148,11 +270,15 @@ class OpSchema:
       inserted before the child variables it gates).
     runtime_tag_axioms: Guarded Z3 clauses constraining `!clover.runtime_type`
       expressions to registered runtime value structs (such as `tensor`).
+    shaped_axioms: Guarded Z3 clauses enforcing renderability invariants on
+      non-tensor `shaped` values (for example, excluding `Quantized` element
+      types on `memref<...>`).
   """
 
   op_name: str
   by_path: Mapping[str, Variable]
   runtime_tag_axioms: tuple[z3.BoolRef, ...] = ()
+  shaped_axioms: tuple[z3.BoolRef, ...] = ()
 
   def __post_init__(self) -> None:
     """Freezes `by_path` into an immutable `MappingProxyType`."""
@@ -215,6 +341,8 @@ class _SchemaBuilder:
       gen: z3_emitter_lib.Z3InputGenerator,
       max_rank: int,
       max_seq_len: int,
+      *,
+      allowed_elem_types: Sequence[ElementType] | None = None,
   ) -> None:
     """Initializes the schema builder for `gen`."""
     self.gen = gen
@@ -222,13 +350,36 @@ class _SchemaBuilder:
     self.max_seq_len = max_seq_len
     self.by_path: dict[str, Variable] = {}
     self._runtime_tag_axioms: list[z3.BoolRef] = []
-    names = [
-        _resolve_type(gen, v).mnemonic()
-        for v in gen.name_to_clover_type.values()
-        if _is_concrete_element_type(gen, v)
-    ]
-    self._dtypes = (
-        tuple(sorted(set(names))) if names else ('f32', 'i32', 'i64', 'i1')
+    self._shaped_axioms: list[z3.BoolRef] = []
+    if allowed_elem_types is not None:
+      for elem_type in allowed_elem_types:
+        if not is_concrete_element_type(elem_type):
+          raise ValueError(
+              'allowed_elem_types must contain concrete Clover element types,'
+              f' got {elem_type!r}.'
+          )
+      dtypes = tuple(
+          sorted(
+              {_canonical_element_type_mnemonic(t) for t in allowed_elem_types}
+          )
+      )
+      if not dtypes:
+        raise ValueError('allowed_elem_types must be non-empty when specified.')
+      self._dtypes = dtypes
+    else:
+      names = [
+          _canonical_element_type_mnemonic(_resolve_type(gen, v))
+          for v in gen.name_to_clover_type.values()
+          if _is_concrete_element_type(gen, v)
+      ]
+      self._dtypes = (
+          tuple(sorted(set(names))) if names else ('bool', 'f32', 'i32', 'i64')
+      )
+    self._non_quantized_dtypes = tuple(
+        d
+        for d in self._dtypes
+        if _type_str_to_z3(self.gen, d).decl()
+        != z3_types.TypeMetaSort.Quantized
     )
 
   def _emit(
@@ -288,6 +439,8 @@ class _SchemaBuilder:
       guards: tuple[z3.BoolRef, ...],
       gate_conditions: tuple[tuple[str, bool | int], ...],
       enclosing_structs: frozenset[str],
+      *,
+      from_runtime_variant: bool = False,
   ) -> None:
     """Recursively visits a Clover value and emits its flattened `Variable`s."""
 
@@ -313,13 +466,20 @@ class _SchemaBuilder:
         )
       case types_mod.StructType():
         struct_name = resolved.mnemonic()
-        if struct_name == 'tensor':
-          self._visit_tensor(name, expr, resolved, guards, gate_conditions)
+        if types_mod.is_shaped_struct(resolved):
+          self._visit_tensor(
+              name,
+              expr,
+              resolved,
+              guards,
+              gate_conditions,
+              emit_subtag=not from_runtime_variant,
+          )
           return
         if struct_name in enclosing_structs:
           return
         next_enclosing = enclosing_structs | {struct_name}
-        for m_name, m_type in resolved.members.items():
+        for m_name, m_type in resolved.transitive_members().items():
           m_expr = getattr(expr.members, m_name)
           self._visit(
               f'{name}.{m_name}',
@@ -430,37 +590,21 @@ class _SchemaBuilder:
       enclosing_structs: frozenset[str],
   ) -> None:
     """Emits tag axioms/gates and visits unwrapped `RuntimeType` candidates."""
-    value_structs: list[tuple[types_mod.StructType, Any]] = []
-    for cand_name in sorted(self.gen.name_to_clover_type):
-      cand = self.gen.name_to_clover_type[cand_name]
-      if not (
-          isinstance(cand, types_mod.StructType)
-          and domain.is_value_struct(cand)
-      ):
-        continue
-      r_sort = self.gen.clover_to_z3_sort.get(cand)
-      if (
-          r_sort is not None
-          and hasattr(r_sort, 'is_fn')
-          and hasattr(r_sort, 'unwrap_fn')
-      ):
-        value_structs.append((cand, r_sort))
-    if not value_structs:
+    variants = domain.runtime_value_variants(self.gen)
+    if not variants:
       raise ValueError(
           f'Cannot build schema for RuntimeType {name!r}: no runtime value'
           ' structs are registered in generator.'
       )
-    tag_disjunction = z3.Or(
-        *(r_sort.is_fn(expr) for _, r_sort in value_structs)
-    )
+    tag_disjunction = z3.Or(*(variant.is_fn(expr) for variant in variants))
     self._runtime_tag_axioms.append(_guard_and(guards, tag_disjunction))
-    has_multiple = len(value_structs) > 1
-    for cand, r_sort in value_structs:
-      is_tag = r_sort.is_fn(expr)
+    has_multiple = len(variants) > 1
+    for variant in variants:
+      is_tag = variant.is_fn(expr)
       child_name = name
       child_gates = gate_conditions
       if has_multiple:
-        mnemonic = cand.mnemonic()
+        mnemonic = variant.struct_type.mnemonic()
         tag_path = f'{name}.is_{mnemonic}'
         self._emit(
             tag_path,
@@ -473,11 +617,12 @@ class _SchemaBuilder:
         child_gates = (*gate_conditions, (tag_path, True))
       self._visit(
           child_name,
-          r_sort.unwrap_fn(expr),
-          cand,
+          variant.unwrap_fn(expr),
+          variant.struct_type,
           (*guards, is_tag),
           child_gates,
           enclosing_structs,
+          from_runtime_variant=True,
       )
 
   def _visit_tensor(
@@ -487,9 +632,31 @@ class _SchemaBuilder:
       t_type: types_mod.StructType,
       guards: tuple[z3.BoolRef, ...],
       gate_conditions: tuple[tuple[str, bool | int], ...],
+      *,
+      emit_subtag: bool = True,
   ) -> None:
-    """Emits causal tensor variables: `is_ranked`, `rank`, `dim[i]`, `dtype`."""
-    shape_type = t_type.members.get('shape')
+    """Emits causal shaped/tensor variables: `is_ranked`, `rank`, `dim[i]`, `dtype`."""
+    t_sort = self.gen.clover_to_z3_sort.get(t_type)
+    is_supertype = getattr(t_sort, 'is_supertype', False)
+    if emit_subtag and is_supertype:
+      for child_sort in getattr(t_sort, 'child_sorts', ()):
+        if not z3_utils.subtree_type_ids(child_sort):
+          continue
+        child_struct = getattr(child_sort, 'clover_type', None)
+        child_name = (
+            child_struct.mnemonic()
+            if isinstance(child_struct, types_mod.StructType)
+            else str(child_sort.name())
+        )
+        is_child = z3_utils.subtag_matches_sort(t_sort, expr, child_sort)
+        self._emit(
+            f'{name}.is_{child_name}',
+            VariableKind.BOOL,
+            is_child,
+            guards,
+            gate_conditions=gate_conditions,
+        )
+    shape_type = t_type.transitive_members().get('shape')
     if shape_type is not None:
       shape_member = getattr(expr.members, 'shape')
       if isinstance(shape_type, types_mod.OptionalType):
@@ -513,11 +680,22 @@ class _SchemaBuilder:
             gate_conditions,
         )
       base_name = name.split('[', 1)[0]
-      rank_path = f'len({name}.shape)'
-      rank_bound = self.gen.bounds.get(
-          rank_path,
-          self.gen.bounds.get(f'len({base_name}.shape)', self.max_rank),
+      variant_suffix = f'.{t_type.mnemonic()}'
+      unqualified_base = (
+          base_name.removesuffix(variant_suffix)
+          if base_name.endswith(variant_suffix)
+          else base_name
       )
+
+      def _lookup_shape_bound(prefix: str, default: int) -> int:
+        for candidate in (name, base_name, unqualified_base):
+          bound = self.gen.bounds.get(f'{prefix}({candidate}.shape)')
+          if bound is not None:
+            return bound
+        return default
+
+      rank_path = f'len({name}.shape)'
+      rank_bound = _lookup_shape_bound('len', self.max_rank)
       rank_expr = z3.Length(shape_seq)
       rank_bounds = (0, rank_bound)
       self._emit(
@@ -529,12 +707,7 @@ class _SchemaBuilder:
           rank_bounds,
           rank_gates,
       )
-      dim_max = self.gen.bounds.get(
-          f'max({name}.shape)',
-          self.gen.bounds.get(
-              f'max({base_name}.shape)', clover_utils.INT64_MAX
-          ),
-      )
+      dim_max = _lookup_shape_bound('max', clover_utils.INT64_MAX)
       dim_bounds = (0, dim_max)
       for i in range(rank_bound):
         dim_expr = z3_utils.seq_nth(shape_seq, i)
@@ -548,14 +721,39 @@ class _SchemaBuilder:
             dim_bounds,
             (*rank_gates, (rank_path, i)),
         )
-    if 'element_type' in t_type.members:
+    if t_type.has_member('element_type'):
       elem_type_expr = getattr(expr.members, 'element_type')
+      elem_dtypes = self._dtypes
+      exclude_quantized = (
+          is_supertype and t_sort is not None
+      ) or t_type.mnemonic() == 'shaped'
+      if exclude_quantized:
+        # `mlir_bridge` renders non-tensor `shaped` values as `memref<...>`,
+        # which rejects MLIR `QuantizedType` (`MemRefElementTypeInterface`).
+        # Exclude `Quantized` on non-tensor `shaped` under both positive and
+        # negative sampling (`restrict_elem_types_to_declared=False`).
+        has_subtag = is_supertype and emit_subtag and t_sort is not None
+        if has_subtag:
+          non_tensor_guards = (
+              *guards,
+              z3_utils.get_subtag(t_sort, expr) == t_sort.direct_type_id,
+          )
+        else:
+          non_tensor_guards = guards
+        self._shaped_axioms.append(
+            _guard_and(
+                non_tensor_guards,
+                z3.Not(z3_types.TypeMetaSort.is_Quantized(elem_type_expr)),
+            )
+        )
+        if not has_subtag and self._non_quantized_dtypes:
+          elem_dtypes = self._non_quantized_dtypes
       self._emit(
           f'{name}.element_type',
           VariableKind.TENSOR_ELEM_TYPE,
           elem_type_expr,
           guards,
-          self._dtypes,
+          elem_dtypes,
           gate_conditions=gate_conditions,
       )
 
@@ -568,12 +766,12 @@ class _SchemaBuilder:
       if (
           idx == 0
           and isinstance(resolved, types_mod.StructType)
-          and resolved.mnemonic() != 'tensor'
+          and not domain.is_value_struct(resolved)
       ):
         if not op_name:
           op_name = resolved.mnemonic()
         enclosing = frozenset({resolved.mnemonic()})
-        for m_name, m_type in resolved.members.items():
+        for m_name, m_type in resolved.transitive_members().items():
           self._visit(
               m_name,
               getattr(arg.expr.members, m_name),
@@ -588,6 +786,7 @@ class _SchemaBuilder:
         op_name=op_name,
         by_path=self.by_path,
         runtime_tag_axioms=tuple(self._runtime_tag_axioms),
+        shaped_axioms=tuple(self._shaped_axioms),
     )
 
 
@@ -630,10 +829,10 @@ def _collect_attr_type_metadata(
       )
     case types_mod.StructType():
       struct_name = resolved.mnemonic()
-      if struct_name == 'tensor' or struct_name in enclosing_structs:
+      if domain.is_value_struct(resolved) or struct_name in enclosing_structs:
         return
       next_enclosing = enclosing_structs | {struct_name}
-      for m_name, m_type in resolved.members.items():
+      for m_name, m_type in resolved.transitive_members().items():
         _collect_attr_type_metadata(
             gen,
             model,
@@ -711,28 +910,8 @@ def _guard_and(guards: tuple[z3.BoolRef, ...], body: Any) -> z3.BoolRef:
 def _is_concrete_element_type(
     gen: z3_emitter_lib.Z3InputGenerator, c_type: types_mod.Type
 ) -> bool:
-  """Returns True if `c_type` is a concrete non-wildcard MLIR element type."""
-  resolved = _resolve_type(gen, c_type)
-  match resolved:
-    case types_mod.BoolType():
-      return True
-    case types_mod.ComplexType():
-      return resolved.element_type is not None and _is_concrete_element_type(
-          gen, resolved.element_type
-      )
-    case types_mod.FloatType():
-      return resolved.fmt is not None
-    case types_mod.IntegerType():
-      return resolved.width is not None
-    case types_mod.QuantizedType():
-      return (
-          resolved.storage_type is not None
-          and resolved.expressed_type is not None
-          and _is_concrete_element_type(gen, resolved.storage_type)
-          and _is_concrete_element_type(gen, resolved.expressed_type)
-      )
-    case _:
-      return False
+  """Returns True if `c_type` resolves to a concrete MLIR element type."""
+  return is_concrete_element_type(_resolve_type(gen, c_type))
 
 
 def _resolve_type(
@@ -824,6 +1003,8 @@ def add_domain_axioms(
   """
   if schema.runtime_tag_axioms:
     gen.solver.add(*schema.runtime_tag_axioms)
+  if schema.shaped_axioms:
+    gen.solver.add(*schema.shaped_axioms)
   dyn_val = z3.IntVal(clover_utils.DYNAMIC_DIM)
   dyn_unit = z3.Unit(dyn_val)
 
@@ -1044,8 +1225,10 @@ def _add_constant_shape_axioms(
     is_some_expr: Any,
     member_name: str,
     dyn_val: z3.ArithRef,
+    tensor_prefix: str | None = None,
 ) -> tuple[Any, int] | None:
   """Constrains an active constant's member tensor to be present, ranked, static."""
+  prefix = tensor_prefix if tensor_prefix is not None else member_name
   member_is_some_path = f'{member_name}.is_some'
   if member_is_some_path in schema.by_path:
     gen.solver.add(
@@ -1055,7 +1238,7 @@ def _add_constant_shape_axioms(
         )
     )
 
-  is_ranked_path = f'{member_name}.is_ranked'
+  is_ranked_path = f'{prefix}.is_ranked'
   if is_ranked_path in schema.by_path:
     gen.solver.add(
         z3.Implies(
@@ -1064,7 +1247,7 @@ def _add_constant_shape_axioms(
         )
     )
 
-  rank_path = f'len({member_name}.shape)'
+  rank_path = f'len({prefix}.shape)'
   if rank_path not in schema.by_path:
     return None
   rank_var = schema.by_path[rank_path]
@@ -1077,7 +1260,7 @@ def _add_constant_shape_axioms(
       )
   )
   for i in range(rank_max):
-    dim_path = f'{member_name}.shape[{i}]'
+    dim_path = f'{prefix}.shape[{i}]'
     if dim_path in schema.by_path:
       dim_expr = schema.by_path[dim_path].z3_expr
       gen.solver.add(
@@ -1245,12 +1428,23 @@ def _add_constant_operand_axioms(
     if is_some_path not in schema.by_path:
       continue
     is_some_expr = schema.by_path[is_some_path].z3_expr
+    tensor_prefix = member_name
+    tensor_gate = schema.by_path.get(f'{member_name}.is_tensor')
+    if tensor_gate is not None:
+      gen.solver.add(
+          z3.Implies(is_some_expr, tensor_gate.z3_expr == z3.BoolVal(True))
+      )
+      if f'{member_name}.tensor.element_type' in schema.by_path or (
+          f'{member_name}.tensor.is_ranked' in schema.by_path
+      ):
+        tensor_prefix = f'{member_name}.tensor'
     rank_info = _add_constant_shape_axioms(
         gen,
         schema,
         is_some_expr=is_some_expr,
         member_name=member_name,
         dyn_val=dyn_val,
+        tensor_prefix=tensor_prefix,
     )
     if rank_info is not None:
       rank_expr, rank_max = rank_info
@@ -1260,7 +1454,7 @@ def _add_constant_operand_axioms(
           const_var_name=const_var_name,
           source=source,
           is_some_expr=is_some_expr,
-          member_name=member_name,
+          member_name=tensor_prefix,
           rank_expr=rank_expr,
           rank_max=rank_max,
           enforce_constant_element_count=enforce_constant_element_count,
@@ -1271,7 +1465,7 @@ def _add_constant_operand_axioms(
         const_var_name=const_var_name,
         source=source,
         is_some_expr=is_some_expr,
-        member_name=member_name,
+        member_name=tensor_prefix,
     )
 
 
@@ -1296,11 +1490,30 @@ def assignment_to_z3_constraints(
 def build_schema(
     gen: z3_emitter_lib.Z3InputGenerator,
     *,
+    allowed_elem_types: Sequence[ElementType] | None = None,
     max_rank: int = DEFAULT_MAX_RANK,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
 ) -> OpSchema:
-  """Builds the causal `OpSchema` for `gen`."""
-  return _SchemaBuilder(gen, max_rank=max_rank, max_seq_len=max_seq_len).build()
+  """Builds the causal `OpSchema` for `gen`.
+
+  Args:
+    gen: The Z3 input generator whose inputs define the schema.
+    allowed_elem_types: Optional sequence of concrete Clover element types
+      (`BoolType`, `FloatType`, `IntegerType`, `ComplexType`, `QuantizedType`)
+      overriding the default element-type domain discovered from `gen`. When
+      `None`, uses the concrete element types registered on `gen`.
+    max_rank: Upper bound on tensor ranks represented in the schema.
+    max_seq_len: Upper bound on sequence lengths represented in the schema.
+
+  Returns:
+    The constructed `OpSchema` with variables in causal topological order.
+  """
+  return _SchemaBuilder(
+      gen,
+      max_rank=max_rank,
+      max_seq_len=max_seq_len,
+      allowed_elem_types=allowed_elem_types,
+  ).build()
 
 
 def extract_flat_assignment(
@@ -1343,10 +1556,10 @@ def sample_to_dict(
     if (
         idx == 0
         and isinstance(resolved, types_mod.StructType)
-        and resolved.mnemonic() != 'tensor'
+        and not domain.is_value_struct(resolved)
     ):
       enclosing = frozenset({resolved.mnemonic()})
-      for m_name, m_type in resolved.members.items():
+      for m_name, m_type in resolved.transitive_members().items():
         m_expr = getattr(arg.expr.members, m_name)
         sample[m_name] = z3_utils.deconstruct_val(
             m_expr, model, gen.opaque_runtime_sort, sorts
@@ -1395,12 +1608,13 @@ def variable_value_to_z3(
       is_dyn = py_val == clover_utils.DYNAMIC_DIM_MARKER
       dim_val = clover_utils.DYNAMIC_DIM if is_dyn else int(py_val)
       eq = var.z3_expr == z3.IntVal(dim_val)
-    case (
-        VariableKind.ENUM
-        | VariableKind.FLOAT
-        | VariableKind.STRING
-        | VariableKind.TENSOR_ELEM_TYPE
-    ):
+    case VariableKind.TENSOR_ELEM_TYPE:
+      eq = _val_to_z3_eq(
+          gen,
+          var.z3_expr,
+          resolve_element_type_str(str(py_val), var.enum_values),
+      )
+    case VariableKind.ENUM | VariableKind.FLOAT | VariableKind.STRING:
       eq = _val_to_z3_eq(gen, var.z3_expr, py_val)
     case _:
       raise ValueError(f'Unhandled VariableKind: {var.kind}')

@@ -242,6 +242,74 @@ class NamespacesTest(absltest.TestCase):
     self.assertEqual(default_ns, 'test_ns')
     self.assertEqual(target_ns, 'test_ns')
 
+  def test_struct_ancestors_and_shaped_hierarchy_mapping(self):
+    class FakeMeta:
+
+      def __init__(self, parent: str | None = None):
+        self.parent = parent
+
+    class FakeEmitter:
+
+      def __init__(self):
+        self.target_namespace = ''
+        self.default_namespace = ''
+        self.dialect_to_namespace = {}
+        self.symbol_to_namespace = {}
+        self.struct_metadata = {
+            'custom_shaped': FakeMeta(parent='shaped'),
+            'shaped': FakeMeta(parent=None),
+            'tensor': FakeMeta(parent='shaped'),
+        }
+
+    emitter = FakeEmitter()
+    self.assertEqual(
+        namespaces.struct_ancestors(emitter, 'tensor'), ('tensor', 'shaped')
+    )
+    self.assertEqual(
+        namespaces.struct_ancestors(emitter, 'custom_shaped'),
+        ('custom_shaped', 'shaped'),
+    )
+    with self.ctx:
+      self.assertEqual(
+          str(namespaces.map_ast_type(emitter, types_mod.TypeRef('shaped'))),
+          '!emitc.opaque<"mlir::Value">',
+      )
+      self.assertEqual(
+          str(
+              namespaces.map_ast_type(
+                  emitter, types_mod.TypeRef('custom_shaped')
+              )
+          ),
+          '!emitc.opaque<"mlir::Value">',
+      )
+
+  def test_collect_struct_parents_and_is_value_struct_name(self):
+    module = ir.Module.parse(
+        """
+        module {
+          "clover.declare_struct"() {members = [], sym_name = "shaped"} : () -> ()
+          "clover.declare_struct"() {members = [], parent = "shaped", sym_name = "tensor"} : () -> ()
+          "clover.declare_struct"() {members = [], parent = "shaped", sym_name = "custom_shaped"} : () -> ()
+          "clover.declare_struct"() {members = [], sym_name = "test.MyOp"} : () -> ()
+        }
+        """,
+        self.ctx,
+    )
+    parents = namespaces.collect_struct_parents(module)
+    self.assertEqual(
+        parents,
+        {
+            'shaped': None,
+            'tensor': 'shaped',
+            'custom_shaped': 'shaped',
+            'test.MyOp': None,
+        },
+    )
+    self.assertTrue(namespaces.is_value_struct_name(parents, 'shaped'))
+    self.assertTrue(namespaces.is_value_struct_name(parents, 'tensor'))
+    self.assertTrue(namespaces.is_value_struct_name(parents, 'custom_shaped'))
+    self.assertFalse(namespaces.is_value_struct_name(parents, 'test.MyOp'))
+
 
 if __name__ == '__main__':
   absltest.main()

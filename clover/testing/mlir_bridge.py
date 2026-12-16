@@ -32,6 +32,7 @@ from typing import Any
 
 from clover import clover_dialect
 from clover import floating_point as fp
+from clover import types as clover_types
 from clover import utils as clover_utils
 from clover.sampler import negative_sampler
 from clover.sampler import sampler
@@ -71,6 +72,10 @@ class DialectBridgeConfig:
       string override.
     enum_attr_prefixes: Clover enum `sym_name` (or `<dialect>.<sym_name>`) ->
       MLIR attribute prefix, e.g. `{'Padding': '#test.pad'}`.
+    list_attr_max_lens: Per-`(op_name, attr_name)` override for list attribute
+      sequence-length bounds in `derive_sampler_bounds` (useful when one op's
+      attribute requires length `2 * rank` without inflating `max_seq_len`
+      globally).
     packed_output_rank_deltas: `op_name` -> extra output rank allowance on
       variadic ops in `derive_sampler_bounds`.
     pair_matrix_attrs: `(op_name, attr_name)` pairs whose flat integer list
@@ -84,6 +89,9 @@ class DialectBridgeConfig:
       default_factory=dict
   )
   enum_attr_prefixes: Mapping[str, str] = dataclasses.field(
+      default_factory=dict
+  )
+  list_attr_max_lens: Mapping[tuple[str, str], int] = dataclasses.field(
       default_factory=dict
   )
   packed_output_rank_deltas: Mapping[str, int] = dataclasses.field(
@@ -270,6 +278,53 @@ _QUANT_STORAGE_TYPES: Mapping[str, tuple[str, str]] = {
     'qui4': ('u4', 'ui4'),
     'qui8': ('u8', 'ui8'),
 }
+
+
+def format_quantized_element_type(
+    storage_mnemonic: str, expressed_mnemonic: str = 'f32'
+) -> str:
+  """Formats a Clover quantized element type as MLIR `!quant.uniform<...>`."""
+  quant_storage, _ = _parse_quant_storage(storage_mnemonic)
+  return (
+      f'!quant.uniform<{quant_storage}:{expressed_mnemonic},'
+      f' {_DEFAULT_QUANT_SCALE}>'
+  )
+
+
+def _parse_quant_storage(storage_mnemonic: str) -> tuple[str, str]:
+  """Maps a Clover integer storage mnemonic to `(quant_storage, mlir_int_attr)`."""
+  stripped = storage_mnemonic.strip()
+  if stripped.startswith('ui') and stripped[2:].isdigit():
+    return (f'u{stripped[2:]}', stripped)
+  if stripped.startswith('si') and stripped[2:].isdigit():
+    return (f'i{stripped[2:]}', f'i{stripped[2:]}')
+  if stripped.startswith('i') and stripped[1:].isdigit():
+    return (stripped, stripped)
+  return ('i8', 'i8')
+
+
+def _parse_parameterized_quant(raw_elem: str) -> tuple[str, str, str] | None:
+  """Parses `quantized<storage, expressed>` into `(q_store, int_attr, expr)`."""
+  if not (raw_elem.startswith('quantized<') and raw_elem.endswith('>')):
+    return None
+  try:
+    parsed = clover_types.QuantizedType.parse(raw_elem)
+  except ValueError:
+    return None
+  storage_mnemonic = (
+      parsed.storage_type.mnemonic()
+      if parsed.storage_type is not None
+      else 'i8'
+  )
+  quant_storage, mlir_int_attr = _parse_quant_storage(storage_mnemonic)
+  expressed = (
+      parsed.expressed_type.mnemonic()
+      if parsed.expressed_type is not None
+      else 'f32'
+  )
+  return (quant_storage, mlir_int_attr, expressed)
+
+
 _SIGNLESS_INT_RE = re.compile(r'^i([1-9][0-9]*)$')
 _UNREPRESENTABLE_ATTR_LITERAL = '"invalid"'
 _VARIADIC_MAX_RANK = 4
@@ -281,12 +336,16 @@ def _add_attr_bounds(
     max_int_attr: int,
     max_seq_len: int,
     req_keys: set[str] | None = None,
+    list_attr_max_lens: Mapping[tuple[str, str], int] | None = None,
 ) -> None:
   """Populates integer and list attribute bounds on `bounds`."""
+  overrides = list_attr_max_lens or {}
   for name, member in meta.attributes.items():
     inner = _unwrap_optional(member.type_str)
     if inner.startswith('!clover.list<'):
-      bounds[f'len({name})'] = max_seq_len
+      bounds[f'len({name})'] = overrides.get(
+          (meta.clover_op_name, name), max_seq_len
+      )
       elem_type = inner.removeprefix('!clover.list<').removesuffix('>').strip()
       if _is_non_i1_int_elem(elem_type):
         bounds[f'max({name})'] = max_int_attr
@@ -331,6 +390,8 @@ def _build_constant_operand(
       elems = [flat.get(f'{var_name}[{i}]') for i in range(int(n))]
       raw_val = None if any(v is None for v in elems) else elems
 
+  if _is_non_tensor_shaped_sample(raw_member):
+    return None
   raw_t = _unwrap_tensor_dict(raw_member)
   if raw_val is None or '*' in tensor_type or '?' in tensor_type or not raw_t:
     return None
@@ -414,18 +475,38 @@ def _format_attr_value(
 
   if inner.startswith('!clover.list<'):
     list_elem = inner.removeprefix('!clover.list<').removesuffix('>').strip()
+    spec = clover_utils.get_dense_array_attr_spec(cpp_type)
+    if spec is not None:
+      if spec.mlir_element_type == 'i1':
+        return _format_dense_array(
+            spec.mlir_element_type,
+            ['true' if bool(x) else 'false' for x in val],
+        )
+      if spec.is_float:
+        fmt = _MNEMONIC_TO_FLOAT_FORMAT[spec.mlir_element_type]
+        suffix = f' : {spec.mlir_element_type}'
+        return _format_dense_array(
+            spec.mlir_element_type,
+            [
+                _format_float_attr_literal(fmt, float(x)).removesuffix(suffix)
+                for x in val
+            ],
+        )
     if (int_bounds := _int_type_bounds(list_elem)) is None:
       raise ValueError(
           f'Unsupported list attribute element type for {attr_name}: {type_str}'
       )
     lo, hi = int_bounds
     int_vals = [max(lo, min(hi, int(x))) for x in val]
-    if cpp_type in ('::mlir::DenseI32ArrayAttr', '::mlir::DenseI64ArrayAttr'):
-      bits = 32 if 'I32' in cpp_type else 64
-      arr_lo, arr_hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    if spec is not None and spec.int_bit_width is not None:
+      arr_lo = -(1 << (spec.int_bit_width - 1))
+      arr_hi = (1 << (spec.int_bit_width - 1)) - 1
       return _format_dense_array(
-          f'i{bits}', [max(arr_lo, min(arr_hi, x)) for x in int_vals]
+          spec.mlir_element_type,
+          [max(arr_lo, min(arr_hi, x)) for x in int_vals],
       )
+    if cpp_type == '::mlir::ArrayAttr':
+      return f'[{", ".join(f"{x} : {list_elem}" for x in int_vals)}]'
     is_signed = cpp_type != '::mlir::DenseIntElementsAttr' and (
         list_elem.startswith('si')
     )
@@ -490,24 +571,7 @@ def _format_attr_value(
   if inner in ('!clover.string', 'str') or isinstance(val, str):
     return str(ir.StringAttr.get(str(val), context=_attr_context()))
   if (fmt := _MNEMONIC_TO_FLOAT_FORMAT.get(inner)) is not None:
-    fval = float(val)
-    has_inf, has_nan, has_sz, max_f, min_f = _FLOAT_FORMAT_DOMAINS[fmt]
-    props = fp.FLOAT_FORMAT_PROPERTIES[fmt]
-    if math.isnan(fval):
-      target = float('nan') if has_nan else 0.0
-    elif math.isinf(fval):
-      target = fval if has_inf else (max_f if fval > 0 else min_f)
-    elif fval == 0.0:
-      target = (
-          min_f
-          if fmt == fp.FloatFormat.F8_E8M0FNU
-          else (math.copysign(0.0, fval) if has_sz else 0.0)
-      )
-    else:
-      target = max(min_f, min(max_f, fval))
-    with _attr_context(), ir.Location.unknown():
-      assert props.mlir_getter is not None
-      return str(ir.FloatAttr.get(props.mlir_getter(), target))
+    return _format_float_attr_literal(fmt, float(val))
   if inner in ('bool', 'i1') or isinstance(val, bool):
     return 'true' if bool(val) else 'false'
   if (int_bounds := _int_type_bounds(inner)) is not None:
@@ -516,7 +580,28 @@ def _format_attr_value(
   raise ValueError(f'Unsupported attribute type for {attr_name}: {type_str}')
 
 
-def _format_dense_array(elem_type: str, vals: Sequence[int]) -> str:
+def _format_float_attr_literal(fmt: fp.FloatFormat, fval: float) -> str:
+  """Formats `fval` as an MLIR `FloatAttr` literal string for `fmt`."""
+  has_inf, has_nan, has_sz, max_f, min_f = _FLOAT_FORMAT_DOMAINS[fmt]
+  props = fp.FLOAT_FORMAT_PROPERTIES[fmt]
+  if math.isnan(fval):
+    target = float('nan') if has_nan else 0.0
+  elif math.isinf(fval):
+    target = fval if has_inf else (max_f if fval > 0 else min_f)
+  elif fval == 0.0:
+    target = (
+        min_f
+        if fmt == fp.FloatFormat.F8_E8M0FNU
+        else (math.copysign(0.0, fval) if has_sz else 0.0)
+    )
+  else:
+    target = max(min_f, min(max_f, fval))
+  with _attr_context(), ir.Location.unknown():
+    assert props.mlir_getter is not None
+    return str(ir.FloatAttr.get(props.mlir_getter(), target))
+
+
+def _format_dense_array(elem_type: str, vals: Sequence[int | str]) -> str:
   """Formats `vals` as an MLIR `DenseArrayAttr` (`array<T: ...>`)."""
   return (
       f'array<{elem_type}: {", ".join(map(str, vals))}>'
@@ -538,7 +623,11 @@ def _format_io_types(
   for m in members:
     raw = sample.get(m.name)
     is_absent = raw is None or (
-        isinstance(raw, Mapping) and 'tensor' in raw and raw['tensor'] is None
+        isinstance(raw, Mapping)
+        and (
+            ('tensor' in raw and raw['tensor'] is None)
+            or ('shaped' in raw and raw['shaped'] is None)
+        )
     )
     if m.is_variadic:
       tensors = raw if isinstance(raw, (list, tuple)) else []
@@ -587,6 +676,10 @@ def _format_mlir_elem_type(
     )
   if raw_elem == 'str':
     return 'i8'
+  if (parsed_q := _parse_parameterized_quant(raw_elem)) is not None:
+    return (
+        f'!quant.uniform<{parsed_q[0]}:{parsed_q[2]}, {_DEFAULT_QUANT_SCALE}>'
+    )
   if (q := _quant_storage_types(op_name, member, raw_elem, cfg)) is not None:
     return f'!quant.uniform<{q[0]}:f32, {_DEFAULT_QUANT_SCALE}>'
   return raw_elem
@@ -616,19 +709,26 @@ def _format_tensor_type(
     raw_member: Any,
     cfg: DialectBridgeConfig = DEFAULT_BRIDGE_CONFIG,
 ) -> str:
-  """Formats a sampled tensor dictionary into an MLIR `tensor<...>` type."""
+  """Formats a sampled tensor or shaped dictionary into an MLIR type."""
   t_val = _unwrap_tensor_dict(raw_member)
   if t_val is None or 'element_type' not in t_val:
     return 'none'
   elem = _format_mlir_elem_type(
       op_name, member, str(t_val['element_type']), cfg
   )
+  prefix = 'memref' if _is_non_tensor_shaped_sample(raw_member) else 'tensor'
+  if prefix == 'memref' and elem.startswith('!quant.'):
+    raise ValueError(
+        f'Cannot render quantized element type {t_val["element_type"]!r} of'
+        f' {op_name}.{member} as MLIR memref<...> (QuantizedType does not'
+        ' implement MemRefElementTypeInterface)'
+    )
   if (shape := t_val.get('shape')) is None:
-    return f'tensor<*x{elem}>'
+    return f'{prefix}<*x{elem}>'
   if not shape:
-    return f'tensor<{elem}>'
+    return f'{prefix}<{elem}>'
   dims = ['?' if d in _DYNAMIC_DIMS else str(int(d)) for d in shape]
-  return f"tensor<{'x'.join(dims)}x{elem}>"
+  return f"{prefix}<{'x'.join(dims)}x{elem}>"
 
 
 def _group_const_sources(
@@ -655,6 +755,16 @@ def _int_type_bounds(type_str: str) -> tuple[int, int] | None:
 def _is_non_i1_int_elem(type_str: str) -> bool:
   """Returns True if `type_str` is a concrete integer type other than `i1`."""
   return type_str != 'i1' and _int_type_bounds(type_str) is not None
+
+
+def _is_non_tensor_shaped_sample(raw_member: Any) -> bool:
+  """Returns True if `raw_member` represents a non-tensor `shaped` sample."""
+  return isinstance(raw_member, Mapping) and 'shaped' in raw_member
+
+
+def _is_shaped_type_str(type_str: str) -> bool:
+  """Returns True if `type_str` names a `tensor` or `shaped` Clover type."""
+  return any(tag in type_str for tag in ('<shaped>', '<tensor>', '<Tensor>'))
 
 
 def _parse_module(module: ir.Module | str) -> ir.Module:
@@ -685,6 +795,8 @@ def _quant_storage_types(
     q_store = override.removeprefix('!quant.uniform<').split(':', 1)[0].strip()
     is_u = q_store.startswith('u') and q_store[1:].isdigit()
     return (q_store, f'ui{q_store[1:]}' if is_u else q_store)
+  if (parsed_q := _parse_parameterized_quant(raw_elem)) is not None:
+    return (parsed_q[0], parsed_q[1])
   return _QUANT_STORAGE_TYPES.get(raw_elem, ('i8', 'i8'))
 
 
@@ -721,14 +833,15 @@ def _unwrap_optional(type_str: str) -> str:
 
 
 def _unwrap_tensor_dict(raw_member: Any) -> Mapping[str, Any] | None:
-  """Unwraps a sampled tensor mapping (or `{'tensor': ...}`), if present."""
+  """Unwraps a sampled tensor/shaped mapping (`{'tensor': ...}` or `{'shaped': ...}`)."""
   if raw_member is None or isinstance(raw_member, str):
     return None
-  t_val = (
-      raw_member['tensor']
-      if isinstance(raw_member, Mapping) and 'tensor' in raw_member
-      else raw_member
-  )
+  if isinstance(raw_member, Mapping) and 'tensor' in raw_member:
+    t_val = raw_member['tensor']
+  elif isinstance(raw_member, Mapping) and 'shaped' in raw_member:
+    t_val = raw_member['shaped']
+  else:
+    t_val = raw_member
   return t_val if isinstance(t_val, Mapping) else None
 
 
@@ -763,12 +876,12 @@ def default_bounds(
   for m in (*meta.operands, *meta.results):
     if m.is_variadic:
       bounds[f'len({m.name})'] = min(max_seq_len, _DEFAULT_MAX_VARIADIC_LEN)
-      if 'tensor' in m.type_str:
+      if _is_shaped_type_str(m.type_str):
         bounds[f'len({m.name}.shape)'] = min(
             max_rank, _DEFAULT_MAX_VARIADIC_RANK
         )
         bounds[f'max({m.name}.shape)'] = max_int_attr
-    elif 'tensor' in m.type_str:
+    elif _is_shaped_type_str(m.type_str):
       bounds[f'len({m.name}.shape)'] = max_rank
       bounds[f'max({m.name}.shape)'] = max_int_attr
     elif m.name in req_keys or m.type_str.startswith(('i', 'si', 'ui')):
@@ -834,7 +947,7 @@ def derive_sampler_bounds(
             bounds[f'max({var_name})'] = max_int_attr
           case _:
             raise ValueError(f'Unhandled ConstantOperandKind: {kind}')
-    elif m.is_variadic or 'tensor' in m.type_str:
+    elif m.is_variadic or _is_shaped_type_str(m.type_str):
       if m.is_variadic:
         bounds[f'len({m.name})'] = var_len_cap
       bounds[f'len({m.name}.shape)'] = in_rank_cap
@@ -843,13 +956,19 @@ def derive_sampler_bounds(
       bounds[m.name] = max_int_attr
 
   for m in meta.results:
-    if m.is_variadic or 'tensor' in m.type_str:
+    if m.is_variadic or _is_shaped_type_str(m.type_str):
       if m.is_variadic:
         bounds[f'len({m.name})'] = var_len_cap
       bounds[f'len({m.name}.shape)'] = out_rank_cap
       bounds[f'max({m.name}.shape)'] = max_dim
 
-  _add_attr_bounds(bounds, meta, max_int_attr, max_seq_len)
+  _add_attr_bounds(
+      bounds,
+      meta,
+      max_int_attr,
+      max_seq_len,
+      list_attr_max_lens=cfg.list_attr_max_lens,
+  )
   for req in required_bounds:
     bounds.setdefault(
         req.key, in_rank_cap if '.shape)' in req.key else max_seq_len

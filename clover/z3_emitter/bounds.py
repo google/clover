@@ -26,6 +26,7 @@ import re
 from typing import Any, cast
 
 from clover import types as types_mod
+from clover.z3_emitter import domain
 from clover.z3_emitter import types as z3_types
 from clover.z3_emitter import utils
 from mlir import ir
@@ -147,30 +148,42 @@ class LoopBoundResolver:
       domain_constraints: Callable[
           [z3.ExprRef, types_mod.Type], list[z3.BoolRef]
       ],
+      expr_axioms: Mapping[int, z3.BoolRef] | None = None,
+      expr_deps: Mapping[int, tuple[z3.ExprRef, ...]] | None = None,
       function_ops: Mapping[str, func.FuncOp],
       get_or_create_sort_for_type: Callable[[types_mod.Type], z3.SortRef],
       inputs: Sequence[z3_types.Input],
       name_to_clover_type: Mapping[str, types_mod.Type],
       resolve_clover_type: Callable[[types_mod.Type], types_mod.Type],
+      runtime_supertype_targets: frozenset[str] = frozenset(),
       target_op_name: str | None = None,
   ):
     """Initializes the loop bound resolver.
 
     Args:
       domain_constraints: Returns domain constraints for a Z3 expression.
+      expr_axioms: Optional mapping from synthetic Z3 AST IDs (such as guarded
+        quotient variables) to their defining Z3 axioms for bound proofs.
+      expr_deps: Optional mapping from synthetic Z3 AST IDs (such as guarded
+        quotient variables) to their operand Z3 expressions for bound tracing.
       function_ops: Mapping from function symbol names to `func.FuncOp`s.
       get_or_create_sort_for_type: Returns the Z3 sort for a Clover `Type`.
       inputs: The verifier's top-level `Input` descriptors.
       name_to_clover_type: Registered nominal Clover types by name.
       resolve_clover_type: Dereferences `TypeRef` to its registered `Type`.
+      runtime_supertype_targets: Supertype struct names actively targeted as
+        runtime values in the module.
       target_op_name: Optional target operation name for location keys.
     """
     self._domain_constraints = domain_constraints
+    self._expr_axioms = expr_axioms
+    self._expr_deps = expr_deps
     self._function_ops = function_ops
     self._get_or_create_sort_for_type = get_or_create_sort_for_type
     self._inputs = inputs
     self._name_to_clover_type = name_to_clover_type
     self._resolve_clover_type = resolve_clover_type
+    self._runtime_supertype_targets = runtime_supertype_targets
     self._target_op_name = target_op_name
 
     self.enclosing_loop_ivs: dict[int, EnclosingLoopIv] = {}
@@ -185,6 +198,35 @@ class LoopBoundResolver:
     ] = {}
     self._seen_required_bounds: set[tuple[str, str]] = set()
     self._unknown_loc_loop_ordinals: dict[ir.Operation, int] = {}
+
+  def _collect_referenced_axioms(self, *exprs: z3.AstRef) -> list[z3.BoolRef]:
+    """Collects defining axioms for synthetic AST IDs reachable from `exprs`."""
+    if not self._expr_axioms:
+      return []
+    axioms: list[z3.BoolRef] = []
+    visited: set[int] = set()
+
+    def walk(expr: z3.AstRef) -> None:
+      if not isinstance(expr, z3.ExprRef):
+        return
+      expr_id = expr.get_id()
+      if expr_id in visited:
+        return
+      visited.add(expr_id)
+      if expr_id in self._expr_axioms:
+        axiom = self._expr_axioms[expr_id]
+        axioms.append(axiom)
+        walk(axiom)
+      if self._expr_deps and expr_id in self._expr_deps:
+        for dep in self._expr_deps[expr_id]:
+          walk(dep)
+      if z3.is_app(expr):
+        for child in expr.children():
+          walk(child)
+
+    for expr in exprs:
+      walk(expr)
+    return axioms
 
   def _loop_source_identity(self, op: ir.Operation) -> tuple[str | None, str]:
     """Returns `(enclosing_module_name, raw_filename)` identifying a loop's source."""
@@ -260,7 +302,7 @@ class LoopBoundResolver:
             resolved := self._resolve_clover_type(arg.clover_type),
             types_mod.StructType,
         )
-        and resolved.mnemonic() != 'tensor'
+        and not domain.is_value_struct(resolved)
     }
 
     found: dict[str, BoundTarget] = {}
@@ -292,6 +334,10 @@ class LoopBoundResolver:
         enclosing_iv = self.enclosing_loop_ivs[expr_id]
         walk(enclosing_iv.lower_bound, under_seq_len=under_seq_len)
         walk(enclosing_iv.upper_bound, under_seq_len=under_seq_len)
+        return
+      if self._expr_deps and expr_id in self._expr_deps:
+        for dep in self._expr_deps[expr_id]:
+          walk(dep, under_seq_len=under_seq_len)
         return
       if expr_id in root_struct_ids:
         untraceable = True
@@ -478,11 +524,15 @@ class LoopBoundResolver:
     check_solver = z3.Solver()
     utils.set_rlimit(check_solver, _BOUND_CHECK_RLIMIT)
     check_solver.add(k_sym >= 0)
+    axiom_roots: list[z3.AstRef] = [trip_count]
     if self.enclosing_loop_ivs:
       for enc in self.enclosing_loop_ivs.values():
         check_solver.add(
             enc.lower_bound <= enc.iv_sym, enc.iv_sym < enc.upper_bound
         )
+        axiom_roots.extend((enc.lower_bound, enc.upper_bound))
+    for axiom in self._collect_referenced_axioms(*axiom_roots):
+      check_solver.add(axiom)
     for guard in source.guards:
       check_solver.add(guard)
     if source.is_sequence:
@@ -500,36 +550,43 @@ class LoopBoundResolver:
     call_site_key = (op, tuple(f.call_key for f in self.inline_frames))
     return call_site_key in self._resolved_loop_bounds
 
+  def _append_bound_targets(
+      self,
+      targets: list[BoundTarget],
+      name: str,
+      expr: Any,
+      clover_type: types_mod.Type,
+  ) -> None:
+    """Appends primary and optional element-rank `BoundTarget`s for `expr`."""
+    kwargs = dict(
+        get_or_create_sort_for_type=self._get_or_create_sort_for_type,
+        name_to_clover_type=self._name_to_clover_type,
+        resolve_clover_type=self._resolve_clover_type,
+        runtime_supertype_targets=self._runtime_supertype_targets,
+    )
+    targets.append(extract_bound_target(name, expr, clover_type, **kwargs))
+    rank_target = extract_tensor_list_rank_target(
+        name, expr, clover_type, **kwargs
+    )
+    if rank_target is not None:
+      targets.append(rank_target)
+
   def iter_verifier_input_targets(self) -> list[BoundTarget]:
     """Returns `BoundTarget` descriptors for every verifier input or member."""
     targets: list[BoundTarget] = []
     for i, arg in enumerate(self._inputs):
       resolved_arg_type = self._resolve_clover_type(arg.clover_type)
-      if (
-          isinstance(resolved_arg_type, types_mod.StructType)
-          and resolved_arg_type.mnemonic() != 'tensor'
-      ):
-        for member_name, member_type in resolved_arg_type.members.items():
+      if isinstance(
+          resolved_arg_type, types_mod.StructType
+      ) and not domain.is_value_struct(resolved_arg_type):
+        for (
+            member_name,
+            member_type,
+        ) in resolved_arg_type.transitive_members().items():
           member_expr = getattr(arg.expr.members, member_name)
-          targets.append(
-              extract_bound_target(
-                  member_name,
-                  member_expr,
-                  member_type,
-                  get_or_create_sort_for_type=self._get_or_create_sort_for_type,
-                  name_to_clover_type=self._name_to_clover_type,
-                  resolve_clover_type=self._resolve_clover_type,
-              )
+          self._append_bound_targets(
+              targets, member_name, member_expr, member_type
           )
-          rank_target = extract_tensor_list_rank_target(
-              member_name,
-              member_expr,
-              member_type,
-              get_or_create_sort_for_type=self._get_or_create_sort_for_type,
-              resolve_clover_type=self._resolve_clover_type,
-          )
-          if rank_target is not None:
-            targets.append(rank_target)
       else:
         input_name = str(arg.expr)
         legacy_name = f'arg{i}'
@@ -539,25 +596,9 @@ class LoopBoundResolver:
             else (input_name,)
         )
         for target_name in target_names:
-          targets.append(
-              extract_bound_target(
-                  target_name,
-                  arg.expr,
-                  arg.clover_type,
-                  get_or_create_sort_for_type=self._get_or_create_sort_for_type,
-                  name_to_clover_type=self._name_to_clover_type,
-                  resolve_clover_type=self._resolve_clover_type,
-              )
+          self._append_bound_targets(
+              targets, target_name, arg.expr, arg.clover_type
           )
-          rank_target = extract_tensor_list_rank_target(
-              target_name,
-              arg.expr,
-              arg.clover_type,
-              get_or_create_sort_for_type=self._get_or_create_sort_for_type,
-              resolve_clover_type=self._resolve_clover_type,
-          )
-          if rank_target is not None:
-            targets.append(rank_target)
     return targets
 
   def lookup_bound_limit(
@@ -789,9 +830,10 @@ def _bound_tensor_list_max(
   ):
     elem_constraints: list[z3.BoolRef] = []
     for k in range(list_bound):
-      shape_guards, shape_seq = tensor_element_shape(
+      shape_guards, shape_seq = struct_element_member(
           utils.seq_nth(seq, k),
           target.clover_type,
+          'shape',
           get_or_create_sort_for_type,
       )
       for j in range(rank_bound):
@@ -806,8 +848,8 @@ def _bound_tensor_list_max(
     return _conjunction(elem_constraints)
   idx = z3.FreshInt('tensor_idx')
   dim_idx = z3.FreshInt('dim_idx')
-  shape_guards, shape_seq = tensor_element_shape(
-      seq[idx], target.clover_type, get_or_create_sort_for_type
+  shape_guards, shape_seq = struct_element_member(
+      seq[idx], target.clover_type, 'shape', get_or_create_sort_for_type
   )
   in_bounds = z3.And(
       0 <= idx,
@@ -837,17 +879,18 @@ def _bound_tensor_list_rank(
   if list_bound is not None and list_bound <= _MAX_GROUND_ELEM_CLAUSES:
     elem_constraints: list[z3.BoolRef] = []
     for k in range(list_bound):
-      shape_guards, shape_seq = tensor_element_shape(
+      shape_guards, shape_seq = struct_element_member(
           utils.seq_nth(seq, k),
           target.clover_type,
+          'shape',
           get_or_create_sort_for_type,
       )
       cond = z3.And(z3.IntVal(k) < z3.Length(seq), *shape_guards)
       elem_constraints.append(z3.Implies(cond, z3.Length(shape_seq) <= limit))
     return _conjunction(elem_constraints)
   idx = z3.FreshInt('rank_idx')
-  shape_guards, shape_seq = tensor_element_shape(
-      seq[idx], target.clover_type, get_or_create_sort_for_type
+  shape_guards, shape_seq = struct_element_member(
+      seq[idx], target.clover_type, 'shape', get_or_create_sort_for_type
   )
   in_bounds = z3.And(0 <= idx, idx < z3.Length(seq), *shape_guards)
   return z3.ForAll([idx], z3.Implies(in_bounds, z3.Length(shape_seq) <= limit))
@@ -963,7 +1006,8 @@ def apply_input_bounds(
     all_targets: `BoundTarget` descriptors for all verifier inputs and members.
     bounds: Canonical bound key to non-negative integer limit mapping.
     get_or_create_sort_for_type: Optional callback returning the Z3 sort for a
-      Clover `Type`, used when bounding element ranks of `list<tensor>` inputs.
+      Clover `Type`, used when bounding element ranks of `list<tensor>` and
+      `list<runtime_type>` inputs.
     get_seq_bound: Optional callback returning the recorded sequence length
       bound for a Z3 sequence expression.
     parsed_bounds: Canonical bound key to `ParsedBoundKey` mapping.
@@ -1061,6 +1105,53 @@ def default_loc_stem(target_op_name: str | None) -> str:
   return 'loop'
 
 
+def _resolve_shaped_struct(
+    c_type: types_mod.Type,
+    name_to_clover_type: Mapping[str, types_mod.Type],
+    runtime_supertype_targets: frozenset[str] = frozenset(),
+) -> types_mod.StructType | None:
+  """Resolves a shaped struct or `RuntimeType` target with a `shape` member."""
+  if isinstance(c_type, types_mod.RuntimeType):
+    shaped_structs = [
+        t
+        for t in name_to_clover_type.values()
+        if isinstance(t, types_mod.StructType)
+        and types_mod.is_shaped_struct(t)
+        and t.has_member('shape')
+    ]
+    if not shaped_structs:
+      return None
+    active = [
+        s for s in shaped_structs if s.mnemonic() in runtime_supertype_targets
+    ]
+    if active:
+      # Prefer the highest active supertype so rank/max bound guards cover all
+      # concrete subtypes beneath it.
+      roots = [
+          s
+          for s in active
+          if not any(other != s and s.is_subtype_of(other) for other in active)
+      ]
+      return sorted(roots or active, key=lambda s: s.mnemonic())[0]
+    # Without an active supertype target, prefer a concrete leaf shaped struct
+    # (one with no declared subtypes in the module).
+    leaves = [
+        s
+        for s in shaped_structs
+        if not any(
+            other != s and other.is_subtype_of(s) for other in shaped_structs
+        )
+    ]
+    return sorted(leaves or shaped_structs, key=lambda s: s.mnemonic())[0]
+  if (
+      isinstance(c_type, types_mod.StructType)
+      and types_mod.is_shaped_struct(c_type)
+      and c_type.has_member('shape')
+  ):
+    return c_type
+  return None
+
+
 def extract_bound_target(
     name: str,
     expr: Any,
@@ -1069,6 +1160,7 @@ def extract_bound_target(
     get_or_create_sort_for_type: Callable[[types_mod.Type], Any],
     name_to_clover_type: Mapping[str, types_mod.Type],
     resolve_clover_type: Callable[[types_mod.Type], types_mod.Type],
+    runtime_supertype_targets: frozenset[str] = frozenset(),
 ) -> BoundTarget:
   """Builds a `BoundTarget` descriptor for a verifier input or member.
 
@@ -1079,12 +1171,14 @@ def extract_bound_target(
     get_or_create_sort_for_type: Returns the Z3 sort for a Clover `Type`.
     name_to_clover_type: Registered nominal Clover types by name.
     resolve_clover_type: Dereferences `TypeRef` to its registered `Type`.
+    runtime_supertype_targets: Supertype struct names actively targeted as
+      runtime values in the module.
 
   Returns:
     A `BoundTarget` with a non-None `key` and `bounded_expr` if `clover_type` is
-    a tensor, runtime value (when `tensor` is declared), sequence attribute, or
-    integer attribute; otherwise a `BoundTarget` with `key=None` and
-    `bounded_expr=None`.
+    a shaped/tensor type, runtime value (when `shaped` or `tensor` is declared),
+    sequence attribute, or integer attribute; otherwise a `BoundTarget` with
+    `key=None` and `bounded_expr=None`.
   """
   guards: list[z3.BoolRef] = []
   inner_expr = expr
@@ -1096,41 +1190,14 @@ def extract_bound_target(
     inner_type = clover_type.inner_type
 
   resolved_inner = resolve_clover_type(inner_type)
-  tensor_struct: types_mod.StructType | None = None
-  tensor_expr: Any | None = None
-  if (
-      isinstance(resolved_inner, types_mod.StructType)
-      and resolved_inner.mnemonic() == 'tensor'
-  ):
-    tensor_struct = resolved_inner
-    tensor_expr = inner_expr
-  elif (
-      isinstance(resolved_inner, types_mod.RuntimeType)
-      # `tensor` is a Clover builtin value struct (`types.TENSOR_TYPE`), not a
-      # dialect op struct, and is the only value struct whose members include
-      # a sequence (`shape`) whose length is a rank bound target.
-      and 'tensor' in name_to_clover_type
-  ):
-    tensor_candidate = name_to_clover_type['tensor']
-    if isinstance(tensor_candidate, types_mod.StructType):
-      tensor_struct = tensor_candidate
-      tensor_sort = get_or_create_sort_for_type(tensor_struct)
-      guards.append(tensor_sort.is_fn(inner_expr))
-      tensor_expr = tensor_sort.unwrap_fn(inner_expr)
-
-  if (
-      tensor_struct is not None
-      and tensor_expr is not None
-      and 'shape' in tensor_struct.members
-  ):
-    shape_expr = tensor_expr.members.shape
-    shape_type = tensor_struct.members['shape']
-    if isinstance(shape_type, types_mod.OptionalType):
-      shape_opt_sort = get_or_create_sort_for_type(shape_type)
-      guards.append(shape_opt_sort.is_some(shape_expr))
-      shape_seq = shape_opt_sort.val(shape_expr)
-    else:
-      shape_seq = shape_expr
+  shaped_struct = _resolve_shaped_struct(
+      resolved_inner, name_to_clover_type, runtime_supertype_targets
+  )
+  if shaped_struct is not None:
+    shape_guards, shape_seq = struct_element_member(
+        inner_expr, shaped_struct, 'shape', get_or_create_sort_for_type
+    )
+    guards.extend(shape_guards)
     path = f'{name}.shape'
     return BoundTarget(
         name=name,
@@ -1199,9 +1266,11 @@ def extract_tensor_list_rank_target(
     clover_type: types_mod.Type,
     *,
     get_or_create_sort_for_type: Callable[[types_mod.Type], Any],
+    name_to_clover_type: Mapping[str, types_mod.Type],
     resolve_clover_type: Callable[[types_mod.Type], types_mod.Type],
+    runtime_supertype_targets: frozenset[str] = frozenset(),
 ) -> BoundTarget | None:
-  """Builds a rank `BoundTarget` for elements of a `[optional<]list<tensor>[>]` input."""
+  """Builds a rank `BoundTarget` for elements of a shaped/runtime list input."""
   guards: list[z3.BoolRef] = []
   inner_expr = expr
   inner_type = clover_type
@@ -1214,18 +1283,17 @@ def extract_tensor_list_rank_target(
   if not isinstance(resolved_inner, types_mod.ListType):
     return None
   elem_type = resolve_clover_type(resolved_inner.element_type)
-  if (
-      not isinstance(elem_type, types_mod.StructType)
-      or elem_type.mnemonic() != 'tensor'
-      or 'shape' not in elem_type.members
-  ):
+  shaped_struct = _resolve_shaped_struct(
+      elem_type, name_to_clover_type, runtime_supertype_targets
+  )
+  if shaped_struct is None:
     return None
   path = f'{name}.shape'
   return BoundTarget(
       name=path,
       expr=expr,
       trace_expr=inner_expr,
-      clover_type=elem_type,
+      clover_type=shaped_struct,
       kind='tensor_list_rank',
       path=path,
       key=f'len({path})',
@@ -1412,7 +1480,7 @@ def record_tensor_list_rank_bounds(
     get_seq_bound: Callable[[Any], int | None],
     record_seq_bound: Callable[[Any, int], None],
 ) -> None:
-  """Records per-element shape sequence bounds for bounded `list<tensor>` inputs."""
+  """Records shape bounds for `list<tensor>` and `list<runtime_type>` inputs."""
   for target in all_targets:
     if target.kind == 'tensor_list_rank' and target.key in bounds:
       assert isinstance(target.clover_type, types_mod.StructType)
@@ -1420,23 +1488,32 @@ def record_tensor_list_rank_bounds(
       list_bound = _resolve_tensor_list_bound(target, bounds, get_seq_bound)
       if list_bound is not None and list_bound <= _MAX_GROUND_ELEM_CLAUSES:
         for k in range(list_bound):
-          _, shape_seq = tensor_element_shape(
+          _, shape_seq = struct_element_member(
               utils.seq_nth(target.trace_expr, k),
               target.clover_type,
+              'shape',
               get_or_create_sort_for_type,
           )
           record_seq_bound(shape_seq, rank_limit)
 
 
-def tensor_element_shape(
+def struct_element_member(
     elem: Any,
-    tensor_struct: types_mod.StructType,
+    struct_type: types_mod.StructType,
+    member_name: str,
     get_or_create_sort_for_type: Callable[[types_mod.Type], Any],
 ) -> tuple[tuple[z3.BoolRef, ...], Any]:
-  """Returns `(shape_guards, shape_seq)` for a `tensor` struct expression."""
-  shape_expr = elem.members.shape
-  shape_type = tensor_struct.members['shape']
-  if isinstance(shape_type, types_mod.OptionalType):
-    shape_opt_sort = get_or_create_sort_for_type(shape_type)
-    return (shape_opt_sort.is_some(shape_expr),), shape_opt_sort.val(shape_expr)
-  return (), shape_expr
+  """Returns `(guards, member_val)` for `member_name` on a struct or runtime elem."""
+  guards: list[z3.BoolRef] = []
+  struct_sort = get_or_create_sort_for_type(struct_type)
+  if elem.sort() != struct_sort and hasattr(struct_sort, 'unwrap_fn'):
+    guards.append(struct_sort.is_fn(elem))
+    elem = struct_sort.unwrap_fn(elem)
+  member_expr = getattr(elem.members, member_name)
+  member_type = struct_type.get_member(member_name)
+  assert member_type is not None
+  if isinstance(member_type, types_mod.OptionalType):
+    opt_sort = get_or_create_sort_for_type(member_type)
+    guards.append(opt_sort.is_some(member_expr))
+    return tuple(guards), opt_sort.val(member_expr)
+  return tuple(guards), member_expr

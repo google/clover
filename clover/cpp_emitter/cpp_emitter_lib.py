@@ -15,9 +15,8 @@
 
 """Emits C++ code from the Clover MLIR dialect."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import functools
-import os
 from typing import Any, Union, cast
 
 from absl import logging
@@ -49,42 +48,19 @@ def extract_source_location(
     loc: Any,
 ) -> tuple[str, int] | None:
   """Extracts the first (basename, start_line) FileLineCol location from `loc`."""
-  if loc is None:
-    return None
-  if isinstance(loc, ir.FileLineColLoc):
-    basename = os.path.basename(loc.filename)
-    line = loc.start_line
-    if line > 0 and basename not in ('', '-', '<unknown>', '<string>'):
-      return (basename, line)
-    return None
-  if isinstance(loc, ir.FusedLoc):
-    for sub in loc.locations:
-      res = extract_source_location(sub)
-      if res is not None:
-        return res
-    return None
-  if isinstance(loc, ir.NameLoc):
-    return extract_source_location(loc.child_loc)
-  if isinstance(loc, ir.CallSiteLoc):
-    return extract_source_location(loc.callee) or extract_source_location(
-        loc.caller
-    )
-  if hasattr(loc, 'filename') and hasattr(loc, 'start_line'):
-    basename = os.path.basename(loc.filename)
-    line = loc.start_line
-    if line > 0 and basename not in ('', '-', '<unknown>', '<string>'):
-      return (basename, line)
-  return None
+  info = formatting.extract_assert_note_info(loc)
+  return (info[0], info[1]) if info is not None else None
 
 
 def extract_source_snippet(loc: Any) -> str | None:
   """Extracts the first statement snippet attached to `loc`, if any.
 
   `cloverc` attaches the one-line source text of each statement as
-  `loc("<snippet>"(<FileLineColLoc>))`; this finds the first such `NameLoc`
-  (with a `FileLineColLoc` child) through `FusedLoc`s, `CallSiteLoc`s, and
-  enclosing `NameLoc`s. Plain `NameLoc`s without a file location (e.g. the
-  module-wide default location) are not snippets.
+  `loc("<snippet>"(<FileLineColLoc>))`; this delegates to
+  `formatting.extract_assert_note_info` so debug comments and assert notes
+  resolve `FusedLoc` / `CallSiteLoc` / `NameLoc` consistently. Plain `NameLoc`s
+  without a file location (e.g. the module-wide default location) are not
+  snippets.
 
   Args:
     loc: The location to inspect.
@@ -92,22 +68,8 @@ def extract_source_snippet(loc: Any) -> str | None:
   Returns:
     The snippet, or None if `loc` carries none.
   """
-  if isinstance(loc, ir.NameLoc):
-    child = loc.child_loc
-    if isinstance(child, ir.FileLineColLoc):
-      return loc.name_str or None
-    return extract_source_snippet(child)
-  if isinstance(loc, ir.FusedLoc):
-    for sub in loc.locations:
-      res = extract_source_snippet(sub)
-      if res is not None:
-        return res
-    return None
-  if isinstance(loc, ir.CallSiteLoc):
-    return extract_source_snippet(loc.callee) or extract_source_snippet(
-        loc.caller
-    )
-  return None
+  info = formatting.extract_assert_note_info(loc)
+  return info[3] if info is not None else None
 
 
 def format_source_snippet_comment(snippet: str, indent: int) -> str:
@@ -150,6 +112,8 @@ class CppEmitter:
     has_op_receiver: The `has_op_receiver` argument; read-only.
     func_name: The `func_name` argument; read-only.
     target_namespace: The normalized `target_namespace` argument; read-only.
+    emit_assert_notes: The `emit_assert_notes` argument; read-only, read by
+      `formatting.emit_assert`.
     emit_source_locations: The `emit_source_locations` argument; read-only.
     emit_mutation_hooks: The `emit_mutation_hooks` argument; read-only, read by
       `formatting.emit_assert`.
@@ -207,6 +171,7 @@ class CppEmitter:
       has_op_receiver: bool = False,
       func_name: str = '',
       target_namespace: str = '',
+      emit_assert_notes: bool = False,
       emit_source_locations: bool = False,
       emit_mutation_hooks: bool = False,
       fallible_helpers: set[str] | None = None,
@@ -239,6 +204,9 @@ class CppEmitter:
         in mutation-hook sites.
       target_namespace: C++ namespace the generated code lives in; qualified
         names inside it are shortened. Stored normalized.
+      emit_assert_notes: Whether to attach a `.clover` `FileLineColLoc` +
+        statement snippet diagnostic note via `InFlightDiagnostic::attachNote`
+        to each emitted `emitOpError` on `clover.assert_` ops.
       emit_source_locations: Whether to emit a `//` comment with the Clover
         source snippet before the C++ for each statement.
       emit_mutation_hooks: Whether to guard each assert with the
@@ -259,6 +227,7 @@ class CppEmitter:
     self.has_op_receiver = has_op_receiver
     self.func_name = func_name
     self.target_namespace = utils.normalize_cpp_namespace(target_namespace)
+    self.emit_assert_notes = emit_assert_notes
     self.emit_source_locations = emit_source_locations
     self.emit_mutation_hooks = emit_mutation_hooks
     self.fallible_helpers: set[str] = fallible_helpers or set()
@@ -648,8 +617,12 @@ class CppEmitter:
     """Emits an EmitC cast operation for a Clover cast."""
     logging.vlog(2, 'visit_cast: %s', op)
     source = self.get_value(self._get_emitc_value(op.operands[0]))
+    dest_type = namespaces.map_type(self, op.result.type)
+    if source.type == dest_type:
+      self.value_map[op.result] = source
+      return
     self.value_map[op.result] = emitc.CastOp(
-        dest=namespaces.map_type(self, op.result.type), source=source
+        dest=dest_type, source=source
     ).result
 
   @emitter_common.register_visitor('clover.compare')
@@ -873,6 +846,7 @@ class CppEmitter:
 def _analyze_fallible_helpers(
     helper_funcs: Sequence[func.FuncOp],
     verifier_funcs: Sequence[func.FuncOp],
+    struct_parents: Mapping[str, str | None] | None = None,
 ) -> tuple[set[str], set[str]]:
   """Classifies fallible helpers and those needing an implicit op receiver arg."""
   helper_map = {_clean_sym(f.name.value): f for f in helper_funcs}
@@ -904,14 +878,16 @@ def _analyze_fallible_helpers(
   module_has_verifier_with_op_receiver = any(
       symbols.is_verifier_func(f)
       and 'clover_base_op' in f.attributes
-      and _has_op_receiver_arg(f)
+      and _has_op_receiver_arg(f, struct_parents)
       for f in verifier_funcs
   )
 
   fallible_helpers_needing_op_arg: set[str] = set()
   if module_has_verifier_with_op_receiver:
     for name, f in helper_map.items():
-      if name in fallible_helpers and not _has_op_receiver_arg(f):
+      if name in fallible_helpers and not _has_op_receiver_arg(
+          f, struct_parents
+      ):
         clean = _clean_sym(f.name.value)
         fallible_helpers_needing_op_arg.update(
             (name, clean, symbols.unqualified_cpp_func_name(clean))
@@ -925,25 +901,16 @@ def _clean_sym(sym: str) -> str:
   return sym.lstrip('@').strip('"')
 
 
-def _emit_function(
-    module: ir.Module,
+def _classify_func_op_receiver(
     input_func: func.FuncOp,
     *,
-    cpp_func_name: str,
-    emit_mutation_hooks: bool,
-    emit_source_locations: bool,
+    is_verifier: bool,
     fallible_helpers: set[str],
     fallible_helpers_needing_op_arg: set[str],
-    is_verifier: bool,
-    logical_result_type: ir.Type,
-    resolved_default: str,
-    resolved_map: dict[str, str],
-    resolved_target: str,
-    symbol_map: dict[str, str],
-) -> None:
-  """Lowers a single Clover `func.FuncOp` (helper or verifier) to EmitC."""
-  clover_func_name = input_func.name.value
-  clean_func_name = _clean_sym(clover_func_name)
+    struct_parents: Mapping[str, str | None] | None = None,
+) -> tuple[bool, bool, bool]:
+  """Returns `(is_fallible, needs_op_arg, has_op_receiver)` for `input_func`."""
+  clean_func_name = _clean_sym(input_func.name.value)
   unqualified_name = symbols.unqualified_cpp_func_name(clean_func_name)
   is_fallible = (not is_verifier) and (
       clean_func_name in fallible_helpers
@@ -953,15 +920,46 @@ def _emit_function(
       clean_func_name in fallible_helpers_needing_op_arg
       or unqualified_name in fallible_helpers_needing_op_arg
   )
-
   if is_verifier:
     has_op_receiver = 'clover_base_op' in input_func.attributes and (
-        _has_op_receiver_arg(input_func)
+        _has_op_receiver_arg(input_func, struct_parents)
     )
   elif is_fallible:
-    has_op_receiver = needs_op_arg or _has_op_receiver_arg(input_func)
+    has_op_receiver = needs_op_arg or _has_op_receiver_arg(
+        input_func, struct_parents
+    )
   else:
     has_op_receiver = False
+  return is_fallible, needs_op_arg, has_op_receiver
+
+
+def _emit_function(
+    module: ir.Module,
+    input_func: func.FuncOp,
+    *,
+    cpp_func_name: str,
+    emit_assert_notes: bool,
+    emit_mutation_hooks: bool,
+    emit_source_locations: bool,
+    fallible_helpers: set[str],
+    fallible_helpers_needing_op_arg: set[str],
+    is_verifier: bool,
+    logical_result_type: ir.Type,
+    resolved_default: str,
+    resolved_map: dict[str, str],
+    resolved_target: str,
+    struct_parents: Mapping[str, str | None] | None = None,
+    symbol_map: dict[str, str],
+) -> None:
+  """Lowers a single Clover `func.FuncOp` (helper or verifier) to EmitC."""
+  clover_func_name = input_func.name.value
+  is_fallible, needs_op_arg, has_op_receiver = _classify_func_op_receiver(
+      input_func,
+      is_verifier=is_verifier,
+      fallible_helpers=fallible_helpers,
+      fallible_helpers_needing_op_arg=fallible_helpers_needing_op_arg,
+      struct_parents=struct_parents,
+  )
 
   clover_result_types = ir.FunctionType(input_func.type).results
   has_value_return = any(
@@ -979,6 +977,7 @@ def _emit_function(
       has_op_receiver=has_op_receiver,
       func_name=clover_func_name,
       target_namespace=resolved_target,
+      emit_assert_notes=emit_assert_notes,
       emit_source_locations=emit_source_locations,
       emit_mutation_hooks=emit_mutation_hooks,
       fallible_helpers=fallible_helpers,
@@ -1087,6 +1086,8 @@ def _emit_includes(
     headers: Sequence[str],
     banner_note: str | None,
     emit_mutation_hooks: bool,
+    emit_assert_notes: bool = False,
+    op_receiver_funcs: Sequence[func.FuncOp] = (),
 ) -> None:
   """Emits file banner lines and `#include` directives for `module`."""
   for line in namespaces.format_banner_lines(banner_note):
@@ -1111,9 +1112,27 @@ def _emit_includes(
       ),
       is_standard_include=False,
   )
+  has_assert_notes = False
   has_constant_int = False
   has_quantized = False
   has_standalone_format = False
+
+  if emit_assert_notes:
+
+    def scan_for_assert_notes(op: ir.Operation) -> ir.WalkResult:
+      nonlocal has_assert_notes
+      if (
+          op.name == 'clover.assert_'
+          and formatting.extract_assert_note_info(op.location) is not None
+      ):
+        has_assert_notes = True
+        return ir.WalkResult.INTERRUPT
+      return ir.WalkResult.ADVANCE
+
+    for func_op in op_receiver_funcs:
+      func_op.operation.walk(scan_for_assert_notes)
+      if has_assert_notes:
+        break
 
   def scan_for_includes(op: ir.Operation) -> ir.WalkResult:
     nonlocal has_constant_int, has_quantized, has_standalone_format
@@ -1158,6 +1177,17 @@ def _emit_includes(
         include=(
             'mlir/Dialect/Quant/IR/QuantTypes.h'
         ),
+        is_standard_include=False,
+    )
+  if has_assert_notes:
+    emitc.IncludeOp(
+        include=(
+            'mlir/IR/Diagnostics.h'
+        ),
+        is_standard_include=False,
+    )
+    emitc.IncludeOp(
+        include='mlir/IR/Location.h',
         is_standard_include=False,
     )
   if has_constant_int:
@@ -1213,11 +1243,17 @@ def _has_direct_assert(func_op: func.FuncOp) -> bool:
   return found
 
 
-def _has_op_receiver_arg(func_op: func.FuncOp) -> bool:
-  """Returns whether `func_op`'s first argument is a struct typeref or opaque op."""
+def _has_op_receiver_arg(
+    func_op: func.FuncOp,
+    struct_parents: Mapping[str, str | None] | None = None,
+) -> bool:
+  """Returns whether `func_op`'s first argument is an op receiver (not a value)."""
   if not func_op.entry_block.arguments:
     return False
   first_arg_type_str = str(func_op.entry_block.arguments[0].type)
+  if types_mod.TypeRef.matches(first_arg_type_str):
+    name = types_mod.TypeRef.parse(first_arg_type_str).name_val
+    return not namespaces.is_value_struct_name(struct_parents, name)
   return 'typeref' in first_arg_type_str or 'opaque' in first_arg_type_str
 
 
@@ -1230,6 +1266,7 @@ def emit_cpp(
     target_namespace: str | None = None,
     emit_source_locations: bool = False,
     emit_mutation_hooks: bool = False,
+    emit_assert_notes: bool = False,
 ):
   """Emits C++ code from the given IR code."""
   if not headers:
@@ -1244,7 +1281,51 @@ def emit_cpp(
           target_namespace=target_namespace,
       )
   )
-  _emit_includes(module, headers, banner_note, emit_mutation_hooks)
+  funcs = [op for op in module.body.operations if isinstance(op, func.FuncOp)]
+  if not funcs:
+    raise ValueError('No function found in input module')
+
+  helper_funcs = [
+      f
+      for f in funcs
+      if not symbols.is_verifier_func(f)
+      and not symbols.is_shadowed_symbol(f.name.value)
+  ]
+  struct_parents = namespaces.collect_struct_parents(module)
+  verifier_funcs = [f for f in funcs if symbols.is_verifier_func(f)]
+  fallible_helpers, fallible_helpers_needing_op_arg = _analyze_fallible_helpers(
+      helper_funcs, verifier_funcs, struct_parents
+  )
+  op_receiver_funcs = [
+      f
+      for f in helper_funcs
+      if _classify_func_op_receiver(
+          f,
+          is_verifier=False,
+          fallible_helpers=fallible_helpers,
+          fallible_helpers_needing_op_arg=fallible_helpers_needing_op_arg,
+          struct_parents=struct_parents,
+      )[2]
+  ] + [
+      f
+      for f in verifier_funcs
+      if _classify_func_op_receiver(
+          f,
+          is_verifier=True,
+          fallible_helpers=fallible_helpers,
+          fallible_helpers_needing_op_arg=fallible_helpers_needing_op_arg,
+          struct_parents=struct_parents,
+      )[2]
+  ]
+
+  _emit_includes(
+      module,
+      headers,
+      banner_note,
+      emit_mutation_hooks,
+      emit_assert_notes=emit_assert_notes,
+      op_receiver_funcs=op_receiver_funcs,
+  )
 
   verbatim.emit_raw_line()
   verbatim.emit_raw_line(f'namespace {resolved_target} {{')
@@ -1258,21 +1339,6 @@ def emit_cpp(
   )
   logical_result_type = ir.Type.parse(f'!emitc.opaque<"{logical_result_str}">')
 
-  funcs = [op for op in module.body.operations if isinstance(op, func.FuncOp)]
-  if not funcs:
-    raise ValueError('No function found in input module')
-
-  helper_funcs = [
-      f
-      for f in funcs
-      if not symbols.is_verifier_func(f)
-      and not symbols.is_shadowed_symbol(f.name.value)
-  ]
-  verifier_funcs = [f for f in funcs if symbols.is_verifier_func(f)]
-  fallible_helpers, fallible_helpers_needing_op_arg = _analyze_fallible_helpers(
-      helper_funcs, verifier_funcs
-  )
-
   def emit_fn(
       input_func: func.FuncOp, is_verifier: bool, cpp_func_name: str
   ) -> None:
@@ -1280,6 +1346,7 @@ def emit_cpp(
         module,
         input_func,
         cpp_func_name=cpp_func_name,
+        emit_assert_notes=emit_assert_notes,
         emit_mutation_hooks=emit_mutation_hooks,
         emit_source_locations=emit_source_locations,
         fallible_helpers=fallible_helpers,
@@ -1289,6 +1356,7 @@ def emit_cpp(
         resolved_default=resolved_default,
         resolved_map=resolved_map,
         resolved_target=resolved_target,
+        struct_parents=struct_parents,
         symbol_map=symbol_map,
     )
 
