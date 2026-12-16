@@ -1277,6 +1277,82 @@ class Z3EmitterTypesTest(z3_emitter_test_lib.Z3EmitterTestBase):
     solver.add(s[1])
     self.assertEqual(self._check(solver), z3.unsat)
 
+  def test_cast_runtime_type_to_tensor_struct(self):
+    """`clover.cast` unwraps `!clover.runtime_type` to `!clover.typeref<tensor>`."""
+    mlir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        members = [
+          {name = "shape", type = !clover.list<si64>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.CastOp",
+        members = [{name = "x", type = !clover.runtime_type}]
+      } : () -> ()
+      func.func @verify_test.CastOp(%arg0: !clover.typeref<test.CastOp>) attributes {clover_base_op = "test.CastOp"} {
+        %msg = "clover.literal"() {value = "ok"} : () -> !clover.string
+        %x = "clover.get_instance_member"(%arg0) {member_name = "x"} : (!clover.typeref<test.CastOp>) -> !clover.runtime_type
+        %t = clover.cast %x : !clover.runtime_type to !clover.typeref<tensor>
+        %t_same = clover.cast %t : !clover.typeref<tensor> to !clover.typeref<tensor>
+        %shape = "clover.get_instance_member"(%t_same) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+        %rank = "clover.call"(%shape) {callee = @len} : (!clover.list<si64>) -> si64
+        %c2 = "clover.literal"() {value = 2 : si64} : () -> si64
+        %ok = "clover.compare"(%rank, %c2) {pred = 0 : i32} : (si64, si64) -> i1
+        "clover.assert_"(%ok, %msg) : (i1, !clover.string) -> ()
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(mlir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(module, 'test.CastOp')
+    tensor_sort = gen.clover_to_z3_sort[gen.name_to_clover_type['tensor']]
+    x_shape = tensor_sort.unwrap_fn(gen.inputs[0].expr.members.x).members.shape
+    self._assert_admits(gen, z3.Length(x_shape) == 2, z3.sat)
+    self._assert_admits(gen, z3.Length(x_shape) == 3, z3.unsat)
+
+  def test_scf_if_bool_short_circuit_simplification(self):
+    """Boolean short-circuit `scf.if` simplifies to `And`/`Or` instead of `If`."""
+    mlir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.ShortCircuitOp",
+        members = [{name = "a", type = i1}, {name = "b", type = i1}]
+      } : () -> ()
+      func.func @verify_test.ShortCircuitOp(%arg0: !clover.typeref<test.ShortCircuitOp>) attributes {clover_base_op = "test.ShortCircuitOp"} {
+        %msg = "clover.literal"() {value = "ok"} : () -> !clover.string
+        %t = clover.literal true -> i1
+        %f = clover.literal false -> i1
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.ShortCircuitOp>) -> i1
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.ShortCircuitOp>) -> i1
+        %and_res = scf.if %a -> (i1) {
+          scf.yield %b : i1
+        } else {
+          scf.yield %f : i1
+        }
+        %or_res = scf.if %a -> (i1) {
+          scf.yield %t : i1
+        } else {
+          scf.yield %b : i1
+        }
+        clover.assert_ %and_res : i1, %msg
+        clover.assert_ %or_res : i1, %msg
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(mlir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        module, 'test.ShortCircuitOp', assert_verifier=False
+    )
+    a = gen.inputs[0].expr.members.a
+    b = gen.inputs[0].expr.members.b
+    self.assertEqual(gen.verifier_assertions[0], z3.And(a, b))
+    self.assertEqual(gen.verifier_assertions[1], z3.Or(a, b))
+
 
 if __name__ == '__main__':
   absltest.main()

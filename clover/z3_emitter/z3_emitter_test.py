@@ -435,6 +435,571 @@ class Z3EmitterTest(z3_emitter_test_lib.Z3EmitterTestBase):
     sample = generator.next()
     self.assertRegex(sample, r'^AssertOp\(lhs=Tensor\(val=\d+\)\)$')
 
+  def test_runtime_type_list_element_member_access_and_helper_call(self):
+    mlir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        members = [
+          {name = "shape", type = !clover.optional<!clover.list<si64>>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.ConcatOp",
+        members = [
+          {name = "inputs", type = !clover.list<!clover.runtime_type>},
+          {name = "output", type = !clover.runtime_type}
+        ]
+      } : () -> ()
+      func.func private @is_ranked(%t: !clover.typeref<tensor>) -> i1 {
+        %none = clover.literal unit -> !clover.optional<!clover.list<si64>>
+        %sh = "clover.get_instance_member"(%t) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.optional<!clover.list<si64>>
+        %ok = clover.compare %sh ne %none : !clover.optional<!clover.list<si64>>
+        func.return %ok : i1
+      }
+      func.func @verify_test.ConcatOp(%arg0: !clover.typeref<test.ConcatOp>) attributes {clover_base_op = "test.ConcatOp"} {
+        %c0 = clover.literal 0 : si64 -> si64
+        %c1 = clover.literal 1 : si64 -> si64
+        %c2 = clover.literal 2 : si64 -> si64
+        %inputs = "clover.get_instance_member"(%arg0) {member_name = "inputs"} : (!clover.typeref<test.ConcatOp>) -> !clover.list<!clover.runtime_type>
+        %n = "clover.call"(%inputs) {callee = @len} : (!clover.list<!clover.runtime_type>) -> si64
+        %ge2 = clover.compare %n ge %c2 : si64
+        %m1 = clover.literal "need 2 inputs" -> !clover.string
+        clover.assert_ %ge2 : i1, %m1
+        %tmeta = "clover.get_global_symbol"() {name = @tensor} : () -> !clover.clover_type<TYPE_META>
+        %out_rt = "clover.get_instance_member"(%arg0) {member_name = "output"} : (!clover.typeref<test.ConcatOp>) -> !clover.runtime_type
+        %out_is_t = "clover.call"(%out_rt, %tmeta) {callee = @isinstance} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+        %m2 = clover.literal "out must be tensor" -> !clover.string
+        clover.assert_ %out_is_t : i1, %m2
+        %out_ranked = "clover.call"(%out_rt) {callee = @is_ranked} : (!clover.runtime_type) -> i1
+        clover.assert_ %out_ranked : i1, %m2
+        %out_sh = "clover.get_instance_member"(%out_rt) {member_name = "shape"} : (!clover.runtime_type) -> !clover.list<si64>
+        %out_rank = "clover.call"(%out_sh) {callee = @len} : (!clover.list<si64>) -> si64
+        %out_et = "clover.get_instance_member"(%out_rt) {member_name = "element_type"} : (!clover.runtime_type) -> !clover.clover_type<TYPE_META>
+        %lb = clover.cast %c0 : si64 to i64
+        %ub = clover.cast %n : si64 to i64
+        %step = clover.cast %c1 : si64 to i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          %iv_s = clover.cast %iv : i64 to si64
+          %elem = "clover.get_element"(%inputs, %iv_s) : (!clover.list<!clover.runtime_type>, si64) -> !clover.runtime_type
+          %is_t = "clover.call"(%elem, %tmeta) {callee = @isinstance} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+          %is_r = "clover.call"(%elem) {callee = @is_ranked} : (!clover.runtime_type) -> i1
+          %both = clover.binop %is_t logical_and %is_r : i1
+          scf.if %both {
+            %et = "clover.get_instance_member"(%elem) {member_name = "element_type"} : (!clover.runtime_type) -> !clover.clover_type<TYPE_META>
+            %et_eq = clover.compare %et eq %out_et : !clover.clover_type<TYPE_META>
+            %m3 = clover.literal "dtype mismatch" -> !clover.string
+            clover.assert_ %et_eq : i1, %m3
+            %sh = "clover.get_instance_member"(%elem) {member_name = "shape"} : (!clover.runtime_type) -> !clover.list<si64>
+            %rk = "clover.call"(%sh) {callee = @len} : (!clover.list<si64>) -> si64
+            %rk_eq = clover.compare %rk eq %out_rank : si64
+            %m4 = clover.literal "rank mismatch" -> !clover.string
+            clover.assert_ %rk_eq : i1, %m4
+          }
+        }
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(mlir_text, context=self.ctx)
+    generator = z3_emitter_lib.Z3InputGenerator(
+        module,
+        'test.ConcatOp',
+        bounds={
+            'len(inputs)': 3,
+            'len(inputs.shape)': 2,
+            'len(output.shape)': 2,
+        },
+    )
+    inputs = generator.inputs[0].expr.members.inputs
+    output = generator.inputs[0].expr.members.output
+    tensor_sort = generator.clover_to_z3_sort[
+        generator.name_to_clover_type['tensor']
+    ]
+    elem0 = utils.seq_nth(inputs, 0)
+    elem1 = utils.seq_nth(inputs, 1)
+    opt_shape_sort = domain.get_or_create_sort(
+        generator, '!clover.optional<!clover.list<si64>>'
+    )
+    out_t = tensor_sort.unwrap_fn(output)
+    e0_t = tensor_sort.unwrap_fn(elem0)
+    generator.solver.push()
+    generator.solver.add(
+        tensor_sort.is_fn(elem0),
+        opt_shape_sort.is_some(e0_t.members.shape),
+        tensor_sort.is_fn(elem1),
+    )
+    self.assertEqual(generator.solver.check(), z3.sat)
+    model = generator.solver.model()
+    self.assertEqual(
+        model.eval(e0_t.members.element_type, model_completion=True),
+        model.eval(out_t.members.element_type, model_completion=True),
+    )
+    self.assertEqual(
+        generator.solver.check(
+            e0_t.members.element_type != out_t.members.element_type
+        ),
+        z3.unsat,
+    )
+    self.assertEqual(
+        generator.solver.check(
+            z3.Length(opt_shape_sort.val(e0_t.members.shape))
+            != z3.Length(opt_shape_sort.val(out_t.members.shape))
+        ),
+        z3.unsat,
+    )
+    generator.solver.pop()
+
+  def test_runtime_type_member_access_disambiguates_and_rejects_ambiguous(self):
+    narrowed_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "BoxA",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "BoxB",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.BoxOp",
+        members = [{name = "x", type = !clover.runtime_type}]
+      } : () -> ()
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {clover_base_op = "test.BoxOp"} {
+        %x = "clover.get_instance_member"(%arg0) {member_name = "x"} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %a_meta = "clover.get_global_symbol"() {name = @BoxA} : () -> !clover.clover_type<TYPE_META>
+        %is_a = "clover.call"(%x, %a_meta) {callee = @isinstance} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+        %c5 = clover.literal 5 : si64 -> si64
+        %msg = clover.literal "size must be 5" -> !clover.string
+        scf.if %is_a {
+          %sz = "clover.get_instance_member"(%x) {member_name = "size"} : (!clover.runtime_type) -> si64
+          %eq = clover.compare %sz eq %c5 : si64
+          clover.assert_ %eq : i1, %msg
+        }
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(narrowed_mlir, context=self.ctx)
+    generator = z3_emitter_lib.Z3InputGenerator(module, 'test.BoxOp')
+    box_a_sort = generator.clover_to_z3_sort[
+        generator.name_to_clover_type['BoxA']
+    ]
+    x_expr = generator.inputs[0].expr.members.x
+    generator.solver.push()
+    generator.solver.add(box_a_sort.is_fn(x_expr))
+    self.assertEqual(generator.solver.check(), z3.sat)
+    self.assertEqual(
+        generator.solver.model()
+        .eval(box_a_sort.unwrap_fn(x_expr).members.size, model_completion=True)
+        .as_long(),
+        5,
+    )
+    generator.solver.pop()
+
+    ambiguous_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "BoxA",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "BoxB",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.BoxOp",
+        members = [{name = "x", type = !clover.runtime_type}]
+      } : () -> ()
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {clover_base_op = "test.BoxOp"} {
+        %x = "clover.get_instance_member"(%arg0) {member_name = "x"} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %sz = "clover.get_instance_member"(%x) {member_name = "size"} : (!clover.runtime_type) -> si64
+        func.return
+      }
+    }
+    """
+    ambig_mod = ir.Module.parse(ambiguous_mlir, context=self.ctx)
+    with self.assertRaisesRegex(
+        (RuntimeError, ValueError), 'Ambiguous runtime_type member'
+    ):
+      z3_emitter_lib.Z3InputGenerator(ambig_mod, 'test.BoxOp')
+
+    missing_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "BoxA",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.BoxOp",
+        members = [{name = "x", type = !clover.runtime_type}]
+      } : () -> ()
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {clover_base_op = "test.BoxOp"} {
+        %x = "clover.get_instance_member"(%arg0) {member_name = "x"} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %sz = "clover.get_instance_member"(%x) {member_name = "missing"} : (!clover.runtime_type) -> si64
+        func.return
+      }
+    }
+    """
+    missing_mod = ir.Module.parse(missing_mlir, context=self.ctx)
+    with self.assertRaisesRegex(
+        (RuntimeError, ValueError), 'no registered value struct'
+    ):
+      z3_emitter_lib.Z3InputGenerator(missing_mod, 'test.BoxOp')
+
+  _AMBIGUOUS_BOX_DECLS = """
+      "clover.declare_struct"() {
+        sym_name = "BoxA",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "BoxB",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.BoxOp",
+        members = [
+          {name = "x", type = !clover.runtime_type},
+          {name = "flag", type = i1}
+        ]
+      } : () -> ()
+  """
+
+  def test_runtime_type_narrowing_negated_else(self):
+    """Covers `if not isinstance(x, BoxA): ... else: assert x.size == 5`."""
+    neg_else_mlir = f"""
+    module {{
+      {self._AMBIGUOUS_BOX_DECLS}
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {{clover_base_op = "test.BoxOp"}} {{
+        %x = "clover.get_instance_member"(%arg0) {{member_name = "x"}} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %a_meta = "clover.get_global_symbol"() {{name = @BoxA}} : () -> !clover.clover_type<TYPE_META>
+        %is_a = "clover.call"(%x, %a_meta) {{callee = @isinstance}} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+        %not_a = clover.unaryop not %is_a : i1
+        %c5 = clover.literal 5 : si64 -> si64
+        %msg = clover.literal "size must be 5" -> !clover.string
+        scf.if %not_a {{
+        }} else {{
+          %sz = "clover.get_instance_member"(%x) {{member_name = "size"}} : (!clover.runtime_type) -> si64
+          %eq = clover.compare %sz eq %c5 : si64
+          clover.assert_ %eq : i1, %msg
+        }}
+        func.return
+      }}
+    }}
+    """
+    neg_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(neg_else_mlir, context=self.ctx), 'test.BoxOp'
+    )
+    box_a_sort = neg_gen.clover_to_z3_sort[neg_gen.name_to_clover_type['BoxA']]
+    x_expr = neg_gen.inputs[0].expr.members.x
+    self.assertEqual(
+        neg_gen.solver.check(
+            box_a_sort.is_fn(x_expr),
+            box_a_sort.unwrap_fn(x_expr).members.size != 5,
+        ),
+        z3.unsat,
+    )
+
+  def test_runtime_type_narrowing_demorgan_else(self):
+    """Covers De Morgan `else`: `if (not isinstance(x, BoxA)) or flag:`."""
+    demorgan_mlir = f"""
+    module {{
+      {self._AMBIGUOUS_BOX_DECLS}
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {{clover_base_op = "test.BoxOp"}} {{
+        %x = "clover.get_instance_member"(%arg0) {{member_name = "x"}} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %flag = "clover.get_instance_member"(%arg0) {{member_name = "flag"}} : (!clover.typeref<test.BoxOp>) -> i1
+        %a_meta = "clover.get_global_symbol"() {{name = @BoxA}} : () -> !clover.clover_type<TYPE_META>
+        %is_a = "clover.call"(%x, %a_meta) {{callee = @isinstance}} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+        %not_a = clover.unaryop not %is_a : i1
+        %cond = clover.binop %not_a logical_or %flag : i1
+        %c7 = clover.literal 7 : si64 -> si64
+        %msg = clover.literal "size must be 7" -> !clover.string
+        scf.if %cond {{
+        }} else {{
+          %sz = "clover.get_instance_member"(%x) {{member_name = "size"}} : (!clover.runtime_type) -> si64
+          %eq = clover.compare %sz eq %c7 : si64
+          clover.assert_ %eq : i1, %msg
+        }}
+        func.return
+      }}
+    }}
+    """
+    dm_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(demorgan_mlir, context=self.ctx), 'test.BoxOp'
+    )
+    dm_a = dm_gen.clover_to_z3_sort[dm_gen.name_to_clover_type['BoxA']]
+    dm_x = dm_gen.inputs[0].expr.members.x
+    dm_flag = dm_gen.inputs[0].expr.members.flag
+    self.assertEqual(
+        dm_gen.solver.check(
+            dm_a.is_fn(dm_x),
+            z3.Not(dm_flag),
+            dm_a.unwrap_fn(dm_x).members.size != 7,
+        ),
+        z3.unsat,
+    )
+
+  def test_runtime_type_narrowing_post_assert(self):
+    """Covers post-`assert isinstance(...)` narrowing within the same block."""
+    post_assert_mlir = f"""
+    module {{
+      {self._AMBIGUOUS_BOX_DECLS}
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {{clover_base_op = "test.BoxOp"}} {{
+        %x = "clover.get_instance_member"(%arg0) {{member_name = "x"}} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %a_meta = "clover.get_global_symbol"() {{name = @BoxA}} : () -> !clover.clover_type<TYPE_META>
+        %is_a = "clover.call"(%x, %a_meta) {{callee = @isinstance}} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+        %c9 = clover.literal 9 : si64 -> si64
+        %msg = clover.literal "must be BoxA size 9" -> !clover.string
+        clover.assert_ %is_a : i1, %msg
+        %sz = "clover.get_instance_member"(%x) {{member_name = "size"}} : (!clover.runtime_type) -> si64
+        %eq = clover.compare %sz eq %c9 : si64
+        clover.assert_ %eq : i1, %msg
+        func.return
+      }}
+    }}
+    """
+    pa_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(post_assert_mlir, context=self.ctx), 'test.BoxOp'
+    )
+    pa_a = pa_gen.clover_to_z3_sort[pa_gen.name_to_clover_type['BoxA']]
+    pa_x = pa_gen.inputs[0].expr.members.x
+    self.assertEqual(
+        pa_gen.solver.check(pa_a.unwrap_fn(pa_x).members.size != 9),
+        z3.unsat,
+    )
+
+  def test_runtime_type_narrowing_assert_does_not_leak_from_branch(self):
+    """Ensures `assert isinstance(...)` inside an `scf.if` does not leak out."""
+    leaked_assert_mlir = f"""
+    module {{
+      {self._AMBIGUOUS_BOX_DECLS}
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {{clover_base_op = "test.BoxOp"}} {{
+        %x = "clover.get_instance_member"(%arg0) {{member_name = "x"}} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %flag = "clover.get_instance_member"(%arg0) {{member_name = "flag"}} : (!clover.typeref<test.BoxOp>) -> i1
+        %a_meta = "clover.get_global_symbol"() {{name = @BoxA}} : () -> !clover.clover_type<TYPE_META>
+        %is_a = "clover.call"(%x, %a_meta) {{callee = @isinstance}} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+        %msg = clover.literal "boxa in branch" -> !clover.string
+        scf.if %flag {{
+          clover.assert_ %is_a : i1, %msg
+        }}
+        %sz = "clover.get_instance_member"(%x) {{member_name = "size"}} : (!clover.runtime_type) -> si64
+        func.return
+      }}
+    }}
+    """
+    with self.assertRaisesRegex(
+        (RuntimeError, ValueError), 'Ambiguous runtime_type member'
+    ):
+      z3_emitter_lib.Z3InputGenerator(
+          ir.Module.parse(leaked_assert_mlir, context=self.ctx), 'test.BoxOp'
+      )
+
+  def test_runtime_type_narrowing_dag_guards(self):
+    """Ensures a shared 35-deep `logical_and` DAG terminates in linear time."""
+    dag_ops = '\n'.join(
+        f'        %d{i + 1} = clover.binop %d{i} logical_and %d{i} : i1'
+        for i in range(35)
+    )
+    dag_mlir = f"""
+    module {{
+      {self._AMBIGUOUS_BOX_DECLS}
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {{clover_base_op = "test.BoxOp"}} {{
+        %x = "clover.get_instance_member"(%arg0) {{member_name = "x"}} : (!clover.typeref<test.BoxOp>) -> !clover.runtime_type
+        %a_meta = "clover.get_global_symbol"() {{name = @BoxA}} : () -> !clover.clover_type<TYPE_META>
+        %d0 = "clover.call"(%x, %a_meta) {{callee = @isinstance}} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+{dag_ops}
+        %c5 = clover.literal 5 : si64 -> si64
+        %msg = clover.literal "dag ok" -> !clover.string
+        scf.if %d35 {{
+          %sz = "clover.get_instance_member"(%x) {{member_name = "size"}} : (!clover.runtime_type) -> si64
+          %eq = clover.compare %sz eq %c5 : si64
+          clover.assert_ %eq : i1, %msg
+        }}
+        func.return
+      }}
+    }}
+    """
+    dag_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(dag_mlir, context=self.ctx), 'test.BoxOp'
+    )
+    dag_a = dag_gen.clover_to_z3_sort[dag_gen.name_to_clover_type['BoxA']]
+    dag_x = dag_gen.inputs[0].expr.members.x
+    self.assertEqual(
+        dag_gen.solver.check(
+            dag_a.is_fn(dag_x), dag_a.unwrap_fn(dag_x).members.size != 5
+        ),
+        z3.unsat,
+    )
+
+  def test_runtime_type_narrowing_assert_inside_scf_for_loop_discovery(self):
+    """Covers `assert isinstance(...)` narrowing under suppressed loop discovery."""
+    loop_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "BoxA",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "BoxB",
+        members = [{name = "size", type = si64}]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.BoxListOp",
+        members = [
+          {name = "xs", type = !clover.list<!clover.runtime_type>}
+        ]
+      } : () -> ()
+      func.func @verify_test.BoxListOp(%arg0: !clover.typeref<test.BoxListOp>) attributes {clover_base_op = "test.BoxListOp"} {
+        %xs = "clover.get_instance_member"(%arg0) {member_name = "xs"} : (!clover.typeref<test.BoxListOp>) -> !clover.list<!clover.runtime_type>
+        %n = "clover.call"(%xs) {callee = @len} : (!clover.list<!clover.runtime_type>) -> si64
+        %c0 = clover.literal 0 : si64 -> si64
+        %c1 = clover.literal 1 : si64 -> si64
+        %c5 = clover.literal 5 : si64 -> si64
+        %a_meta = "clover.get_global_symbol"() {name = @BoxA} : () -> !clover.clover_type<TYPE_META>
+        %msg = clover.literal "each element must be BoxA with size 5" -> !clover.string
+        %lb = clover.cast %c0 : si64 to i64
+        %ub = clover.cast %n : si64 to i64
+        %step = clover.cast %c1 : si64 to i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          %iv_s = clover.cast %iv : i64 to si64
+          %x = "clover.get_element"(%xs, %iv_s) : (!clover.list<!clover.runtime_type>, si64) -> !clover.runtime_type
+          %is_a = "clover.call"(%x, %a_meta) {callee = @isinstance} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+          clover.assert_ %is_a : i1, %msg
+          %sz = "clover.get_instance_member"(%x) {member_name = "size"} : (!clover.runtime_type) -> si64
+          %eq = clover.compare %sz eq %c5 : si64
+          clover.assert_ %eq : i1, %msg
+        }
+        func.return
+      }
+    }
+    """
+    gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(loop_mlir, context=self.ctx),
+        'test.BoxListOp',
+        bounds={'len(xs)': 2},
+    )
+    box_a_sort = gen.clover_to_z3_sort[gen.name_to_clover_type['BoxA']]
+    xs_expr = gen.inputs[0].expr.members.xs
+    self.assertEqual(
+        gen.solver.check(
+            z3.Length(xs_expr) >= 1,
+            box_a_sort.unwrap_fn(xs_expr[0]).members.size != 5,
+        ),
+        z3.unsat,
+    )
+
+  def test_unwrap_runtime_member_base_pre_unwrapped_and_invalid_sort(self):
+    """Covers pre-unwrapped struct, unknown sort, and yield-less branch paths."""
+    mlir_text = f"""
+    module {{
+      {self._AMBIGUOUS_BOX_DECLS}
+      func.func @verify_test.BoxOp(%arg0: !clover.typeref<test.BoxOp>) attributes {{clover_base_op = "test.BoxOp"}} {{
+        func.return
+      }}
+    }}
+    """
+    mod = ir.Module.parse(mlir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(mod, 'test.BoxOp')
+    box_a_type = gen.name_to_clover_type['BoxA']
+    box_a_sort = gen.clover_to_z3_sort[box_a_type]
+    pre_unwrapped = z3.Const('box_a_val', box_a_sort)
+
+    unwrapped_val, resolved_type = gen._unwrap_runtime_member_base(
+        pre_unwrapped, 'size'
+    )
+    self.assertTrue(unwrapped_val.eq(pre_unwrapped))
+    self.assertEqual(resolved_type, box_a_type)
+
+    with self.assertRaisesRegex(
+        ValueError, 'Cannot resolve struct type for runtime_type sort: Int'
+    ):
+      gen._unwrap_runtime_member_base(z3.Int('not_a_struct'), 'size')
+
+    # `_traverse_branch` returns `[]` on a block without `scf.yield` and
+    # restores `_asserted_narrowing_guards`.
+    yieldless_mod = ir.Module.create()
+    with ir.InsertionPoint(yieldless_mod.body):
+      cond_op = ir.Operation.create(
+          'clover.literal',
+          results=[ir.IntegerType.get_signless(1)],
+          attributes={'value': ir.BoolAttr.get(True)},
+      )
+      msg_op = ir.Operation.create(
+          'clover.literal',
+          results=[ir.Type.parse('!clover.string')],
+          attributes={'value': ir.StringAttr.get('ok')},
+      )
+      ir.Operation.create(
+          'clover.assert_', operands=[cond_op.result, msg_op.result]
+      )
+    with gen._suppressing_assertions():
+      self.assertEqual(gen._traverse_branch(yieldless_mod.body), [])
+      self.assertEmpty(gen._asserted_narrowing_guards)
+
+  def test_runtime_type_helper_call_preserves_provenance_and_validates_target(
+      self,
+  ):
+    """Runtime arg unwrapping preserves provenance and rejects unknown types."""
+    mlir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        members = [
+          {name = "shape", type = !clover.optional<!clover.list<si64>>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.AxisOp",
+        members = [{name = "axis", type = !clover.runtime_type}]
+      } : () -> ()
+      func.func private @read_const(%t: !clover.typeref<tensor>) -> !clover.optional<si64> {
+        %c = "clover.call"(%t) {callee = @constant_int} : (!clover.typeref<tensor>) -> !clover.optional<si64>
+        func.return %c : !clover.optional<si64>
+      }
+      func.func @verify_test.AxisOp(%arg0: !clover.typeref<test.AxisOp>) attributes {clover_base_op = "test.AxisOp"} {
+        %axis = "clover.get_instance_member"(%arg0) {member_name = "axis"} : (!clover.typeref<test.AxisOp>) -> !clover.runtime_type
+        %c = "clover.call"(%axis) {callee = @read_const} : (!clover.runtime_type) -> !clover.optional<si64>
+        func.return
+      }
+    }
+    """
+    gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(mlir_text, context=self.ctx), 'test.AxisOp'
+    )
+    self.assertIn('constant_int_0', gen.constant_operand_sources)
+    self.assertEqual(
+        gen.constant_operand_sources['constant_int_0'].member_name, 'axis'
+    )
+
+    unknown_target_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.BadCallOp",
+        members = [{name = "x", type = !clover.runtime_type}]
+      } : () -> ()
+      func.func private @take_unknown(%t: !clover.typeref<NoSuchStruct>) -> i1 {
+        %ok = clover.literal true -> i1
+        func.return %ok : i1
+      }
+      func.func @verify_test.BadCallOp(%arg0: !clover.typeref<test.BadCallOp>) attributes {clover_base_op = "test.BadCallOp"} {
+        %x = "clover.get_instance_member"(%arg0) {member_name = "x"} : (!clover.typeref<test.BadCallOp>) -> !clover.runtime_type
+        %r = "clover.call"(%x) {callee = @take_unknown} : (!clover.runtime_type) -> i1
+        func.return
+      }
+    }
+    """
+    with self.assertRaisesRegex(
+        (RuntimeError, ValueError), 'Unknown type for unwrapping: NoSuchStruct'
+    ):
+      z3_emitter_lib.Z3InputGenerator(
+          ir.Module.parse(unknown_target_mlir, context=self.ctx),
+          'test.BadCallOp',
+      )
+
   def test_len_string(self):
     mlir_text = """
     module {
@@ -826,6 +1391,501 @@ class Z3EmitterTest(z3_emitter_test_lib.Z3EmitterTestBase):
         )
     )
     self.assertEqual(self._check(solver), z3.unsat)
+
+  def test_guarded_symbolic_floor_div_and_mod_semantics_and_loop_tracing(self):
+    """Guarded symbolic `//` and `%` match Python semantics and trace bounds."""
+    mlir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.DivOp",
+        members = [
+          {name = "flag", type = i1},
+          {name = "a", type = si64},
+          {name = "b", type = si64},
+          {name = "q", type = si64},
+          {name = "r", type = si64}
+        ]
+      } : () -> ()
+      func.func @verify_test.DivOp(%arg0: !clover.typeref<test.DivOp>) attributes {clover_base_op = "test.DivOp"} {
+        %flag = "clover.get_instance_member"(%arg0) {member_name = "flag"} : (!clover.typeref<test.DivOp>) -> i1
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.DivOp>) -> si64
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.DivOp>) -> si64
+        %q = "clover.get_instance_member"(%arg0) {member_name = "q"} : (!clover.typeref<test.DivOp>) -> si64
+        %r = "clover.get_instance_member"(%arg0) {member_name = "r"} : (!clover.typeref<test.DivOp>) -> si64
+        %c0 = clover.literal 0 : si64 -> si64
+        %msg = clover.literal "div mismatch" -> !clover.string
+        scf.if %flag {
+          %nz = clover.compare %b ne %c0 : si64
+          clover.assert_ %nz : i1, %msg
+          %fq = clover.binop %a floordiv %b : si64
+          %fr = clover.binop %a mod %b : si64
+          %q_ok = clover.compare %q eq %fq : si64
+          %r_ok = clover.compare %r eq %fr : si64
+          clover.assert_ %q_ok : i1, %msg
+          clover.assert_ %r_ok : i1, %msg
+        }
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(mlir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(module, 'test.DivOp')
+    # Both `floordiv` and `mod` share a single quotient variable.
+    self.assertLen(gen._floor_div_vars, 1)
+    m = gen.inputs[0].expr.members
+    for lhs, rhs in _SIGN_QUADRANT_CASES:
+      with self.subTest(lhs=lhs, rhs=rhs):
+        self.assertEqual(
+            self._check(
+                gen.solver,
+                m.flag == z3.BoolVal(True),
+                m.a == lhs,
+                m.b == rhs,
+                m.q == lhs // rhs,
+                m.r == lhs % rhs,
+            ),
+            z3.sat,
+        )
+        self.assertEqual(
+            self._check(
+                gen.solver,
+                m.flag == z3.BoolVal(True),
+                m.a == lhs,
+                m.b == rhs,
+                z3.Or(m.q != lhs // rhs, m.r != lhs % rhs),
+            ),
+            z3.unsat,
+        )
+    # Inactive branch leaves `b == 0` satisfiable.
+    self.assertEqual(
+        self._check(gen.solver, m.flag == z3.BoolVal(False), m.b == 0), z3.sat
+    )
+
+    # Negative-sampling mode (`assert_verifier=False`) still enforces quotient
+    # definitions on the solver so negating `q == a // b` rejects bogus `q`.
+    neg_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(mlir_text, context=self.ctx),
+        'test.DivOp',
+        assert_verifier=False,
+    )
+    nm = neg_gen.inputs[0].expr.members
+    q_assert = neg_gen.verifier_assertions[1]
+    self.assertEqual(
+        self._check(
+            neg_gen.solver,
+            nm.flag == z3.BoolVal(True),
+            nm.a == 7,
+            nm.b == -2,
+            z3.Not(q_assert),
+            nm.q == -4,
+        ),
+        z3.unsat,
+    )
+    self.assertEqual(
+        self._check(
+            neg_gen.solver,
+            nm.flag == z3.BoolVal(True),
+            nm.a == 7,
+            nm.b == -2,
+            z3.Not(q_assert),
+            nm.q == -3,
+        ),
+        z3.sat,
+    )
+
+    # Loop bound tracing resolves through symbolic `n // k` via `expr_deps`.
+    loop_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.DivLoopOp",
+        members = [
+          {name = "n", type = si64},
+          {name = "k", type = si64}
+        ]
+      } : () -> ()
+      func.func @verify_test.DivLoopOp(%arg0: !clover.typeref<test.DivLoopOp>) attributes {clover_base_op = "test.DivLoopOp"} {
+        %c0 = clover.literal 0 : si64 -> si64
+        %c1 = clover.literal 1 : si64 -> si64
+        %n = "clover.get_instance_member"(%arg0) {member_name = "n"} : (!clover.typeref<test.DivLoopOp>) -> si64
+        %k = "clover.get_instance_member"(%arg0) {member_name = "k"} : (!clover.typeref<test.DivLoopOp>) -> si64
+        %q = clover.binop %n floordiv %k : si64
+        %lb = clover.cast %c0 : si64 to i64
+        %ub = clover.cast %q : si64 to i64
+        %step = clover.cast %c1 : si64 to i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+        }
+        func.return
+      }
+    }
+    """
+    loop_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(loop_mlir, context=self.ctx),
+        'test.DivLoopOp',
+        default_bound=2,
+    )
+    q_expr = next(iter(loop_gen._floor_div_vars.values()))
+    sources, untraceable = loop_gen._loop_bounds.collect_loop_bound_sources(
+        z3.IntVal(0), q_expr
+    )
+    self.assertFalse(untraceable)
+    self.assertCountEqual(sources.keys(), ('n', 'k'))
+
+  def test_guarded_symbolic_floor_div_across_sibling_branches(self):
+    """Shared quotient variable is guarded independently per `scf.if` branch."""
+    mlir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.MultiBranchDivOp",
+        members = [
+          {name = "c1", type = i1},
+          {name = "c2", type = i1},
+          {name = "a", type = si64},
+          {name = "b", type = si64},
+          {name = "q", type = si64}
+        ]
+      } : () -> ()
+      func.func @verify_test.MultiBranchDivOp(%arg0: !clover.typeref<test.MultiBranchDivOp>) attributes {clover_base_op = "test.MultiBranchDivOp"} {
+        %c1 = "clover.get_instance_member"(%arg0) {member_name = "c1"} : (!clover.typeref<test.MultiBranchDivOp>) -> i1
+        %c2 = "clover.get_instance_member"(%arg0) {member_name = "c2"} : (!clover.typeref<test.MultiBranchDivOp>) -> i1
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.MultiBranchDivOp>) -> si64
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.MultiBranchDivOp>) -> si64
+        %q = "clover.get_instance_member"(%arg0) {member_name = "q"} : (!clover.typeref<test.MultiBranchDivOp>) -> si64
+        %c0 = clover.literal 0 : si64 -> si64
+        %msg = clover.literal "div mismatch" -> !clover.string
+        scf.if %c1 {
+          %nz1 = clover.compare %b ne %c0 : si64
+          clover.assert_ %nz1 : i1, %msg
+          %fq1 = clover.binop %a floordiv %b : si64
+          %q_ok1 = clover.compare %q eq %fq1 : si64
+          clover.assert_ %q_ok1 : i1, %msg
+        }
+        scf.if %c2 {
+          %nz2 = clover.compare %b ne %c0 : si64
+          clover.assert_ %nz2 : i1, %msg
+          %fq2 = clover.binop %a floordiv %b : si64
+          %q_ok2 = clover.compare %q eq %fq2 : si64
+          clover.assert_ %q_ok2 : i1, %msg
+        }
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(mlir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(module, 'test.MultiBranchDivOp')
+    # Both sibling branches reuse one quotient variable with two path guards.
+    self.assertLen(gen._floor_div_vars, 1)
+    self.assertLen(next(iter(gen._floor_div_guard_ids.values())), 2)
+    m = gen.inputs[0].expr.members
+
+    # Second branch alone still enforces the quotient axiom when `c1` is false.
+    self.assertEqual(
+        self._check(
+            gen.solver,
+            m.c1 == z3.BoolVal(False),
+            m.c2 == z3.BoolVal(True),
+            m.a == 7,
+            m.b == -2,
+            m.q == -4,
+        ),
+        z3.sat,
+    )
+    self.assertEqual(
+        self._check(
+            gen.solver,
+            m.c1 == z3.BoolVal(False),
+            m.c2 == z3.BoolVal(True),
+            m.a == 7,
+            m.b == -2,
+            m.q != -4,
+        ),
+        z3.unsat,
+    )
+
+    # First branch alone also enforces the quotient axiom when `c2` is false.
+    self.assertEqual(
+        self._check(
+            gen.solver,
+            m.c1 == z3.BoolVal(True),
+            m.c2 == z3.BoolVal(False),
+            m.a == -7,
+            m.b == 2,
+            m.q == -4,
+        ),
+        z3.sat,
+    )
+    self.assertEqual(
+        self._check(
+            gen.solver,
+            m.c1 == z3.BoolVal(True),
+            m.c2 == z3.BoolVal(False),
+            m.a == -7,
+            m.b == 2,
+            m.q != -4,
+        ),
+        z3.unsat,
+    )
+
+    # Neither branch active leaves `b == 0` satisfiable.
+    self.assertEqual(
+        self._check(
+            gen.solver,
+            m.c1 == z3.BoolVal(False),
+            m.c2 == z3.BoolVal(False),
+            m.b == 0,
+        ),
+        z3.sat,
+    )
+
+  def test_guarded_floor_div_and_mod_loop_bound_resolution(self):
+    """Single-input `n // d`, `n % d`, and nested IV loops resolve to input key."""
+    # `d = 2 if n > 4 else 3`: outer loop over `n // d` and inner loop over `iv`
+    # both prove `trip_count <= n` using `expr_axioms`, resolving to `n`.
+    div_loop_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.SingleInputDivLoopOp",
+        members = [
+          {name = "n", type = si64}
+        ]
+      } : () -> ()
+      func.func @verify_test.SingleInputDivLoopOp(%arg0: !clover.typeref<test.SingleInputDivLoopOp>) attributes {clover_base_op = "test.SingleInputDivLoopOp"} {
+        %c0 = clover.literal 0 : si64 -> si64
+        %c1 = clover.literal 1 : si64 -> si64
+        %c2 = clover.literal 2 : si64 -> si64
+        %c3 = clover.literal 3 : si64 -> si64
+        %c4 = clover.literal 4 : si64 -> si64
+        %n = "clover.get_instance_member"(%arg0) {member_name = "n"} : (!clover.typeref<test.SingleInputDivLoopOp>) -> si64
+        %gt4 = clover.compare %n gt %c4 : si64
+        %d = scf.if %gt4 -> (si64) {
+          scf.yield %c2 : si64
+        } else {
+          scf.yield %c3 : si64
+        }
+        %q = clover.binop %n floordiv %d : si64
+        %lb = clover.cast %c0 : si64 to i64
+        %ub = clover.cast %q : si64 to i64
+        %step = clover.cast %c1 : si64 to i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          scf.for %j = %lb to %iv step %step : i64 {
+          }
+        }
+        func.return
+      }
+    }
+    """
+    div_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(div_loop_mlir, context=self.ctx),
+        'test.SingleInputDivLoopOp',
+        bounds={'n': 4},
+    )
+    self.assertLen(div_gen._floor_div_vars, 1)
+    self.assertEqual([b.key for b in div_gen.required_bounds], ['n'])
+    self.assertTrue(
+        all(
+            is_input_keyed
+            for _, is_input_keyed in (
+                div_gen._loop_bounds._resolved_loop_bounds.values()
+            )
+        )
+    )
+    self.assertLen(div_gen._loop_bounds._resolved_loop_bounds, 2)
+
+    # Non-negative `n = len(xs)` with `d = 2 if n > 4 else 3`: loop over `n % d`
+    # lowers via `lhs - rhs * q` and resolves to `len(xs)`.
+    mod_loop_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.SingleInputModLoopOp",
+        members = [
+          {name = "xs", type = !clover.list<si64>}
+        ]
+      } : () -> ()
+      func.func @verify_test.SingleInputModLoopOp(%arg0: !clover.typeref<test.SingleInputModLoopOp>) attributes {clover_base_op = "test.SingleInputModLoopOp"} {
+        %c0 = clover.literal 0 : si64 -> si64
+        %c1 = clover.literal 1 : si64 -> si64
+        %c2 = clover.literal 2 : si64 -> si64
+        %c3 = clover.literal 3 : si64 -> si64
+        %c4 = clover.literal 4 : si64 -> si64
+        %xs = "clover.get_instance_member"(%arg0) {member_name = "xs"} : (!clover.typeref<test.SingleInputModLoopOp>) -> !clover.list<si64>
+        %n = "clover.call"(%xs) {callee = @len} : (!clover.list<si64>) -> si64
+        %gt4 = clover.compare %n gt %c4 : si64
+        %d = scf.if %gt4 -> (si64) {
+          scf.yield %c2 : si64
+        } else {
+          scf.yield %c3 : si64
+        }
+        %rem = clover.binop %n mod %d : si64
+        %lb = clover.cast %c0 : si64 to i64
+        %ub = clover.cast %rem : si64 to i64
+        %step = clover.cast %c1 : si64 to i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+        }
+        func.return
+      }
+    }
+    """
+    mod_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(mod_loop_mlir, context=self.ctx),
+        'test.SingleInputModLoopOp',
+        bounds={'len(xs)': 4},
+    )
+    self.assertLen(mod_gen._floor_div_vars, 1)
+    self.assertEqual([b.key for b in mod_gen.required_bounds], ['len(xs)'])
+    self.assertTrue(
+        all(
+            is_input_keyed
+            for _, is_input_keyed in (
+                mod_gen._loop_bounds._resolved_loop_bounds.values()
+            )
+        )
+    )
+
+  def test_can_guard_floor_div_fallback_cases(self):
+    """`_can_guard_floor_div` falls back on suppressed, constant, and float ops."""
+    # 1. Loop-invariant symbolic `a // b` inside a constant-trip `scf.for`:
+    # `_discover_inner_loop_bounds` runs first under `_suppressing_assertions`.
+    # Skipping guarding while suppressed ensures it does not poison
+    # `_floor_div_guard_ids` and leave `q` unconstrained during real unrolling.
+    loop_div_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.ConstTripDivOp",
+        members = [
+          {name = "a", type = si64},
+          {name = "b", type = si64},
+          {name = "q", type = si64}
+        ]
+      } : () -> ()
+      func.func @verify_test.ConstTripDivOp(%arg0: !clover.typeref<test.ConstTripDivOp>) attributes {clover_base_op = "test.ConstTripDivOp"} {
+        %c0 = clover.literal 0 : si64 -> si64
+        %c1 = clover.literal 1 : si64 -> si64
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.ConstTripDivOp>) -> si64
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.ConstTripDivOp>) -> si64
+        %q = "clover.get_instance_member"(%arg0) {member_name = "q"} : (!clover.typeref<test.ConstTripDivOp>) -> si64
+        %msg = clover.literal "div mismatch" -> !clover.string
+        %lb = clover.cast %c0 : si64 to i64
+        %ub = clover.cast %c1 : si64 to i64
+        %step = clover.cast %c1 : si64 to i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          %nz = clover.compare %b ne %c0 : si64
+          clover.assert_ %nz : i1, %msg
+          %fq = clover.binop %a floordiv %b : si64
+          %q_ok = clover.compare %q eq %fq : si64
+          clover.assert_ %q_ok : i1, %msg
+        }
+        func.return
+      }
+    }
+    """
+    loop_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(loop_div_mlir, context=self.ctx),
+        'test.ConstTripDivOp',
+        default_bound=2,
+    )
+    lm = loop_gen.inputs[0].expr.members
+    self.assertEqual(
+        self._check(loop_gen.solver, lm.a == 7, lm.b == -2, lm.q == -4), z3.sat
+    )
+    self.assertEqual(
+        self._check(loop_gen.solver, lm.a == 7, lm.b == -2, lm.q != -4),
+        z3.unsat,
+    )
+
+    # 2. Constant integer divisor uses direct Z3 linear division (no `fdiv_q`).
+    const_div_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.ConstDivisorOp",
+        members = [
+          {name = "a", type = si64},
+          {name = "q", type = si64},
+          {name = "r", type = si64}
+        ]
+      } : () -> ()
+      func.func @verify_test.ConstDivisorOp(%arg0: !clover.typeref<test.ConstDivisorOp>) attributes {clover_base_op = "test.ConstDivisorOp"} {
+        %c2 = clover.literal 2 : si64 -> si64
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.ConstDivisorOp>) -> si64
+        %q = "clover.get_instance_member"(%arg0) {member_name = "q"} : (!clover.typeref<test.ConstDivisorOp>) -> si64
+        %r = "clover.get_instance_member"(%arg0) {member_name = "r"} : (!clover.typeref<test.ConstDivisorOp>) -> si64
+        %msg = clover.literal "div mismatch" -> !clover.string
+        %fq = clover.binop %a floordiv %c2 : si64
+        %fr = clover.binop %a mod %c2 : si64
+        %q_ok = clover.compare %q eq %fq : si64
+        %r_ok = clover.compare %r eq %fr : si64
+        clover.assert_ %q_ok : i1, %msg
+        clover.assert_ %r_ok : i1, %msg
+        func.return
+      }
+    }
+    """
+    const_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(const_div_mlir, context=self.ctx),
+        'test.ConstDivisorOp',
+    )
+    self.assertEmpty(const_gen._floor_div_vars)
+    cm = const_gen.inputs[0].expr.members
+    self.assertEqual(
+        self._check(const_gen.solver, cm.a == -7, cm.q == -4, cm.r == 1),
+        z3.sat,
+    )
+    self.assertEqual(
+        self._check(const_gen.solver, cm.a == -7, z3.Or(cm.q != -4, cm.r != 1)),
+        z3.unsat,
+    )
+
+    # 3. Floating-point (`f64`) operands keep Real sort and skip `fdiv_q`.
+    float_div_mlir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.FloatDivOp",
+        members = [
+          {name = "a", type = f64},
+          {name = "b", type = f64},
+          {name = "q", type = f64},
+          {name = "r", type = f64}
+        ]
+      } : () -> ()
+      func.func @verify_test.FloatDivOp(%arg0: !clover.typeref<test.FloatDivOp>) attributes {clover_base_op = "test.FloatDivOp"} {
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.FloatDivOp>) -> f64
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.FloatDivOp>) -> f64
+        %q = "clover.get_instance_member"(%arg0) {member_name = "q"} : (!clover.typeref<test.FloatDivOp>) -> f64
+        %r = "clover.get_instance_member"(%arg0) {member_name = "r"} : (!clover.typeref<test.FloatDivOp>) -> f64
+        %msg = clover.literal "div mismatch" -> !clover.string
+        %fq = clover.binop %a floordiv %b : f64
+        %fr = clover.binop %a mod %b : f64
+        %q_ok = clover.compare %q eq %fq : f64
+        %r_ok = clover.compare %r eq %fr : f64
+        clover.assert_ %q_ok : i1, %msg
+        clover.assert_ %r_ok : i1, %msg
+        func.return
+      }
+    }
+    """
+    float_gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(float_div_mlir, context=self.ctx),
+        'test.FloatDivOp',
+    )
+    self.assertEmpty(float_gen._floor_div_vars)
+    fm = float_gen.inputs[0].expr.members
+    self.assertEqual(
+        self._check(
+            float_gen.solver,
+            fm.a == z3.RealVal('7.5'),
+            fm.b == z3.RealVal('2.0'),
+            fm.q == z3.RealVal('3.0'),
+            fm.r == z3.RealVal('1.5'),
+        ),
+        z3.sat,
+    )
+    self.assertEqual(
+        self._check(
+            float_gen.solver,
+            fm.a == z3.RealVal('7.5'),
+            fm.b == z3.RealVal('2.0'),
+            z3.Or(fm.q != z3.RealVal('3.0'), fm.r != z3.RealVal('1.5')),
+        ),
+        z3.unsat,
+    )
 
   def test_boolean_reduction_chains_lower(self):
     """Backend-parity guard for `all()` / `any()`.

@@ -79,18 +79,17 @@ To guarantee identical semantics across backends matching Python:
 
 ##### Behavioral Matrix Across Sign Quadrants
 
-| Dividend | Divisor | Python | C++ (`/`)    | SMT-LIB        | Clover `//` |
-: (`a`)    : (`b`)   : (`//`) :              : Euclidean      : (C++ & Z3)  :
-:          :         :        :              : (`div`)        :             :
-| :------- | :------ | :----- | :----------- | :------------- | :---------- |
-| `7`      | `2`     | `3`    | `3`          | `3`            | `3`         |
-| `-7`     | `2`     | `-4`   | `-3` (trunc) | `-4`           | `-4`        |
-| `7`      | `-2`    | `-4`   | `-3` (trunc) | `-3` (round    | `-4`        |
-:          :         :        :              : up)            :             :
-| `-7`     | `-2`    | `3`    | `3`          | `4` (round up) | `3`         |
-| `6`      | `-2`    | `-3`   | `-3`         | `-3`           | `-3`        |
-| `-6`     | `-2`    | `3`    | `3`          | `3`            | `3`         |
-| `-8`     | `2`     | `-4`   | `-4`         | `-4`           | `-4`        |
+<!-- mdformat off(reason: preserve standard GFM table rendering) -->
+| Dividend (`a`) | Divisor (`b`) | Python (`//`) | C++ (`/`) | SMT-LIB Euclidean (`div`) | Clover `//` (C++ & Z3) |
+| :------------- | :------------ | :------------ | :-------- | :------------------------ | :--------------------- |
+| `7`            | `2`           | `3`           | `3`       | `3`                       | `3`                    |
+| `-7`           | `2`           | `-4`          | `-3` (trunc) | `-4`                   | `-4`                   |
+| `7`            | `-2`          | `-4`          | `-3` (trunc) | `-3` (round up)        | `-4`                   |
+| `-7`           | `-2`          | `3`           | `3`       | `4` (round up)            | `3`                    |
+| `6`            | `-2`          | `-3`          | `-3`      | `-3`                      | `-3`                   |
+| `-6`           | `-2`          | `3`           | `3`       | `3`                       | `3`                    |
+| `-8`           | `2`           | `-4`          | `-4`      | `-4`                      | `-4`                   |
+<!-- mdformat on -->
 
 #### Modulo (`%`, `MOD`)
 
@@ -141,20 +140,19 @@ To ensure mathematical consistency across all backends:
 
 ##### Behavioral Matrix Across Sign Quadrants
 
-| Dividend | Divisor | Python | C++ (`%`) | SMT-LIB (`mod`) | Clover `%` (C++ |
-: (`a`)    : (`b`)   : (`%`)  :           :                 : & Z3)           :
-| :------- | :------ | :----- | :-------- | :-------------- | :-------------- |
-| `7`      | `2`     | `1`    | `1`       | `1`             | `1`             |
-| `-7`     | `2`     | `1`    | `-1` (div | `1`             | `1`             |
-:          :         :        : sign)     :                 :                 :
-| `7`      | `-2`    | `-1`   | `1` (div  | `1` (non-neg)   | `-1`            |
-:          :         :        : sign)     :                 :                 :
-| `-7`     | `-2`    | `-1`   | `-1`      | `1` (non-neg)   | `-1`            |
-| `6`      | `-2`    | `0`    | `0`       | `0`             | `0`             |
-| `-6`     | `-2`    | `0`    | `0`       | `0`             | `0`             |
-| `-8`     | `2`     | `0`    | `0`       | `0`             | `0`             |
+<!-- mdformat off(reason: preserve standard GFM table rendering) -->
+| Dividend (`a`) | Divisor (`b`) | Python (`%`) | C++ (`%`) | SMT-LIB (`mod`) | Clover `%` (C++ & Z3) |
+| :------------- | :------------ | :----------- | :-------- | :-------------- | :-------------------- |
+| `7`            | `2`           | `1`          | `1`       | `1`             | `1`                   |
+| `-7`           | `2`           | `1`          | `-1` (div sign) | `1`       | `1`                   |
+| `7`            | `-2`          | `-1`         | `1` (div sign) | `1` (non-neg) | `-1`               |
+| `-7`           | `-2`          | `-1`         | `-1`      | `1` (non-neg)   | `-1`                  |
+| `6`            | `-2`          | `0`          | `0`       | `0`             | `0`                   |
+| `-6`           | `-2`          | `0`          | `0`       | `0`             | `0`                   |
+| `-8`           | `2`           | `0`          | `0`       | `0`             | `0`                   |
+<!-- mdformat on -->
 
-#### Exponentiation (`**`)
+#### Exponentiation
 
 `**` requires a **non-negative, compile-time-constant exponent**. The base does
 not have to be constant: `a ** 3` is accepted for a runtime, symbolic `a`. Only
@@ -199,9 +197,9 @@ runtime exponent soundly
 ##### Why Negative Exponents Are Rejected
 
 Python's `**` changes the result *type* for a negative exponent: `2 ** -1` is
-the float `0.5`. Clover types the result of a binary operation as its operand
-type and has no float literals, so it has no way to represent that value here.
-Rather than quietly truncating it, `cloverc` rejects it with:
+the float `0.5`. Clover types binary operations on `int` operands uniformly as
+`si64` and cannot dynamically change the result type from `si64` to `f64` based
+on exponent sign. Rather than quietly truncating it, `cloverc` rejects it with:
 
 ```text
 Exponentiation with a negative exponent (-1) is not supported: Python returns a
@@ -224,7 +222,7 @@ talk to the Clover authors -- we would much rather hear what you are trying to
 express and revisit the handling than have you work around it. The invitation is
 a genuine one.
 
-#### Bitwise Operators (`&`, `|`, `^`, `<<`, `>>`)
+#### Bitwise Operators
 
 Bitwise AND (`&`, `BITAND`), OR (`|`, `BITOR`), and XOR (`^`, `BITXOR`) are
 supported on integer and boolean operands across both backends:
@@ -281,7 +279,7 @@ unconstrained solver term:
     index < Length(sequence)` to the solver (guarded by any active `scf.if` path
     conditions).
 
-#### List Slicing (`sequence[start:stop]`, `clover.slice`) and List Equality (`==` / `!=`)
+#### List Slicing and Equality
 
 Contiguous list slicing (`xs[start:stop]`, `t.shape[:-3]`, `xs[1:]`, `xs[:]`,
 with omitted `step` or `step == 1`) lowers to `clover.slice` with Python slice
@@ -319,7 +317,7 @@ time; otherwise `cloverc` emits `clover.binop` `ADD` on the list type, which the
 C++ emitter lowers to a copy of the left operand plus `std::vector::insert` of
 the right one, and the Z3 emitter to `z3.Concat`. Other arithmetic operators on
 lists are rejected at compile time. List comprehensions (e.g. `[d + 1 for d in
-xs]`) are not supported yet (see `LIMITATIONS.md`).
+xs]`) are not supported yet (see [LIMITATIONS.md](LIMITATIONS.md)).
 
 #### Sequence Membership (`in` / `not in`, `clover.contains`)
 
@@ -331,8 +329,8 @@ dispatching in `cloverc` based on whether the RHS sequence is a compile-time
     such as `x in [1, 2, 4]`, `x in (1, 2, 4)`, `x in {1, 2, 4}`, and symbols
     bound to a `clover.list`, such as `t.element_type in TRANSPOSE_TYPES`):
     Unrolled in `cloverc` into a chain of `clover.compare{EQ}` joined by
-    `clover.binop{OR}` (or `clover.compare{NE}` joined by `clover.binop{AND}`
-    for `not in`). This is required for heterogeneous or type-meta collections
+    `clover.binop{LOGICAL_OR}` (wrapped in `clover.unaryop{NOT}` for `not in`).
+    This is required for heterogeneous or type-meta collections
     (`TRANSPOSE_TYPES`), where each comparison lowers to a distinct C++
     type-checking predicate rather than a runtime container lookup.
 *   **Runtime sequences** (such as a tensor's `t.shape` or a function `list`
@@ -374,20 +372,40 @@ declared width in `clover.declare_struct` and `clover.get_instance_member`:
 *   **`ui64` is rejected at compile time** when widening is triggered, because
     values above `INT64_MAX` cannot be represented in `si64` without wrapping.
 
-### Schema-Derived Structural Types (`tensor`)
+### Schema-Derived Structural Types (`shaped` and `tensor`)
 
-When an op operand or result is constrained in TableGen by a tensor type
-constraint—any record with `'TensorOf'`, `'RankedTensorOf'`, or
-`'UnrankedTensorOf'` in `!superclasses` (such as `AnyTensor`, `TensorOf<...>`,
-`RankedTensorOf<...>`, `TFL_Tensor`) or whose `cppClassName` / `cppType` is
-`::mlir::TensorType`, `::mlir::RankedTensorType`, or
-`::mlir::UnrankedTensorType`—`json_extractor.py` resolves its structural type to
-`tensor` (`!clover.typeref<tensor>` in `clover.declare_struct`):
+Clover models MLIR shaped values with a built-in two-level type hierarchy:
+`shaped` (corresponding to `mlir::ShapedType`) is the supertype of `tensor`
+(corresponding to `mlir::TensorType`), i.e. `tensor <: shaped`. Both expose
+`.shape`, `.element_type`, and `.type`:
+
+*   **`tensor` constraints**: Any TableGen record with `'TensorOf'`,
+    `'RankedTensorOf'`, or `'UnrankedTensorOf'` in `!superclasses` (such as
+    `AnyTensor`, `TensorOf<...>`, `RankedTensorOf<...>`, `TFL_Tensor`) or whose
+    `cppClassName` / `cppType` is `::mlir::TensorType`,
+    `::mlir::RankedTensorType`, or `::mlir::UnrankedTensorType` resolves to
+    `tensor` (`!clover.typeref<tensor>` in `clover.declare_struct`).
+*   **`shaped` constraints**: Currently `json_extractor` only extracts `tensor`
+    constraints structurally; general `mlir::ShapedType` TableGen constraints
+    (such as `AnyShaped` or records with `cppClassName` / `cppType` equal to
+    `::mlir::ShapedType`) still fall back to `!clover.runtime_type` (`Any`) and
+    are narrowed in verifiers via `isinstance(..., shaped)` (direct schema-level
+    extraction to `shaped` is planned). Helper signatures and explicit
+    annotations can use `shaped` directly.
+*   **Subtyping, helpers, and narrowing**: Every `tensor` is a `shaped`, so a
+    `tensor` can be passed anywhere a `shaped` is expected—including widened
+    stdlib helpers `clover.is_ranked`, `clover.has_static_shape`,
+    `clover.ranks_match_or_unranked`, and
+    `clover.tensor_has_rank_or_is_unranked`. Conversely, `isinstance(x, shaped)`
+    matches both tensors and non-tensor `mlir::ShapedType` values (such as
+    `memref` or custom dialect shaped types), while `isinstance(x, tensor)`
+    narrows a `shaped` or `Any` value specifically to `tensor`.
+
+For `shaped`- or `tensor`-typed op members:
 
 *   **No manual `assert isinstance(self.x, tensor)` required**: Verifiers can
     access `self.x.shape` and `self.x.element_type` or pass `self.x` to
-    `tensor`-typed helpers (such as `clover.has_static_shape(self.x)` or
-    `clover.is_ranked(self.x)`) directly.
+    `shaped`-typed helpers directly.
 *   **Fallback for union or unconstrained types**: Union type constraints (such
     as `AnyTypeOf<[TFL_TensorOf<...>, NoneType]>`, e.g., `TFL_TensorOfOrNone` on
     optional mask operands) and unconstrained operands (`AnyType`) resolve to
@@ -442,6 +460,18 @@ constraint—any record with `'TensorOf'`, `'RankedTensorOf'`, or
     extended, so any integer element width is accepted; an attribute with
     non-integer (e.g. float) elements fails verification with
     `<member> must hold integers.`.
+*   **Array attributes (`list[T]`)**: `ArrayAttr`s of integer attributes
+    (`TypedArrayAttrBase` with a `::mlir::ArrayAttr` return type, e.g.
+    `I64ArrayAttr` -> `list[i64]`, `I32ArrayAttr` -> `list[i32]`) and MLIR's
+    built-in dense array attributes (`DenseBoolArrayAttr` -> `list[bool]`,
+    `DenseI8ArrayAttr` through `DenseI64ArrayAttr` -> `list[i8]` through
+    `list[i64]`, `DenseF32ArrayAttr` -> `list[f32]`, `DenseF64ArrayAttr` ->
+    `list[f64]`) also resolve to lists. The verifier prologue mirrors their
+    upstream storage constraints (every `ArrayAttr` element is an `IntegerAttr`
+    of the declared width and signedness; dense arrays are the declared
+    `Dense*ArrayAttr`). Typed arrays with a custom return type (e.g.
+    `I64SmallVectorArrayAttr`), non-built-in dense arrays, and other
+    `ArrayAttr`s remain opaque `!clover.attribute<...>`.
 *   **Backend enforcement**:
     *   **C++ Emitter (`cpp_emitter_lib.py` / `prologue.py`)**: Because
         generated C++ verifiers may be invoked on unverified IR before
@@ -456,17 +486,21 @@ constraint—any record with `'TensorOf'`, `'RankedTensorOf'`, or
         required segmented members (guarding against empty iterator
         dereferences). It then emits `if
         (!llvm::isa<mlir::TensorType>((*op.getODSOperands(i).begin()).getType()))
-        return op.emitOpError("<member> must be a tensor");` (or
-        `getODSResults(i)` for results, with `.empty()` checks for optional
-        members) for every `tensor`-typed member declared on the op struct
-        before any `llvm::cast<mlir::ShapedType>` can execute. Verifiers read
-        operands and results via untyped `getODSOperands(i)` /
-        `getODSResults(i)` rather than TableGen-generated typed getters
-        (`get<Member>()`), which execute unchecked `llvm::cast<TypedValue<T>>`
-        and abort on unverified IR with mismatched types.
+        return op.emitOpError("<member> must be a tensor");` for `tensor`
+        members and the analogous `llvm::isa<mlir::ShapedType>` check for
+        `shaped` members (or `getODSResults(i)` for results, with `.empty()`
+        checks for optional members) before any `llvm::cast<mlir::ShapedType>`
+        can execute. Verifiers read operands and results via untyped
+        `getODSOperands(i)` / `getODSResults(i)` rather than TableGen-generated
+        typed getters (`get<Member>()`), which execute unchecked
+        `llvm::cast<TypedValue<T>>` and abort on unverified IR with mismatched
+        types.
     *   **Z3 Emitter (`z3_emitter_lib.py`)**: Declares the op struct field with
-        `tensor` sort directly and enforces MLIR's `ShapedType` extent
-        invariants (`dim >= 0 || dim == kDynamic`) in `_domain_constraints`.
+        the `shaped` or `tensor` sort directly (with a runtime `__clover_subtag`
+        field on `shaped` distinguishing `tensor` from non-tensor shaped values)
+        and enforces MLIR's `ShapedType` extent invariants (`dim >= 0 || dim ==
+        kDynamic`) in `domain.domain_constraints`. See
+        [DESIGN.md § Struct Type Hierarchy and Built-in `shaped` Supertype](DESIGN.md#8-struct-type-hierarchy-and-built-in-shaped-supertype).
 
 ### Schema-Derived Integer Attribute Constraints (`ConfinedAttr`)
 
@@ -666,8 +700,10 @@ compile time so it can never shadow `self.<member>`.
 
 Clover lowers `for` loops in two ways depending on whether the iterable is known
 at compile time or is a runtime-valued sequence / `range(...)`. In both modes,
-`for ... else:` blocks, `break`, `continue`, and `return` statements inside a
-`for` loop body (including nested `if` blocks) are rejected at compile time.
+`break`, `continue`, and `return` statements inside a `for` loop body (including
+nested `if` blocks) are rejected at compile time (`for ... else:` is supported
+in both modes and unconditionally executes the `else` block after the loop
+finishes).
 
 #### Compile-Time Unrolling
 
@@ -797,7 +833,8 @@ over signless `i64` bounds `[lb, ub)` with step `step`:
     4 and not clover.is_dynamic_dim(d) for d in t.shape)`, `all(a.shape[i] ==
     b.shape[i] for i in range(len(a.shape)))`): Single-clause, unfiltered
     generator expressions over a runtime sequence or runtime `range(...)` lower
-    via `_emit_generator_reduction` into a structured `scf.for` loop with a
+    via `control_flow.emit_generator_reduction` into a structured `scf.for` loop
+    with a
     loop-carried boolean `iter_arg` initialized to the vacuous result (`True`
     for `all`, `False` for `any`) and combined with each iteration's predicate
     via `clover.binop{LOGICAL_AND}` or `clover.binop{LOGICAL_OR}`. Non-boolean
@@ -848,7 +885,8 @@ string expressions:
         `clover.format` strings (formatted via `llvm::raw_string_ostream`)
         format unquoted (`f32`). (`t.type` may also be compared; in Z3 it is an
         uninterpreted function of the tensor value.)
-*   **Runtime rejections** (source-located `ValueError`s; see `LIMITATIONS.md`):
+*   **Runtime rejections** (source-located `ValueError`s; see
+    [LIMITATIONS.md](LIMITATIONS.md)):
     *   Conversions other than the no-op `!s` (i.e. `!r`, `!a`).
     *   Format specifiers (`{x:02d}`).
     *   Unsupported types (e.g. `float`, non-`int` lists, or `tensor`).
@@ -1122,6 +1160,26 @@ any of these reserved names is rejected with a compile-time error in both
 
 ## Generated Code
 
+### Dialect Prefixes, C++ Namespaces, and Headers
+
+Using upstream MLIR's `tensor` dialect as an example:
+
+*   **Dialect prefix** (`cloverc --dialect_prefix`, usually auto-detected): This
+    is the MLIR dialect name. It prefixes Clover symbol names, so the TableGen
+    op `Tensor_ConcatOp` is written `tensor.ConcatOp` in `.clover` files.
+*   **C++ namespace**: This comes from TableGen's `cppNamespace` (here,
+    `::mlir::tensor`). It is never derived from the prefix, and no `mlir::` is
+    added implicitly. So `tensor.ConcatOp` becomes `mlir::tensor::ConcatOp` in
+    generated C++.
+    *   `cpp_emitter --default_namespace` sets the namespace for symbols that
+        have no dialect prefix and no declared `cpp_namespace`. It also sets the
+        namespace that wraps the generated verifiers.
+    *   `--target_namespace` overrides only the wrapping namespace.
+*   **Headers** (`cpp_emitter --headers`, required, repeatable): These are the
+    dialect's op headers (e.g., `mlir/Dialect/Tensor/IR/Tensor.h`). They are
+    `#include`d by the generated `.cc` and `.h` files, because the verifiers
+    name the dialect's op classes, attributes, and enums.
+
 ### Optimization Pipeline (`clover-opt`)
 
 `clover_verifier_library` runs `cloverc`'s output through
@@ -1152,6 +1210,21 @@ line within 80 columns. Because snippets carry no line numbers, editing a
 helpers from built-in modules get no comments at all. Literals (which
 canonicalization hoists and merges) and the implicit `return` of a function get
 no comment either.
+
+### Assert Source Notes (`--emit_assert_notes`)
+
+When `--emit_assert_notes` is passed to `cpp_emitter` (or
+`emit_assert_notes = True` is set on `clover_verifier_library`), each failing
+`assert` with a source file location attaches an MLIR diagnostic note to its
+`emitOpError` via `InFlightDiagnostic::attachNote`:
+
+*   The note's location is an `mlir::FileLineColLoc` carrying the source file
+    basename, 1-based line number, and 0-based column offset.
+*   When `cloverc` attached a statement snippet `NameLoc`, the snippet is
+    streamed as the note text (assertions from imported modules without a
+    snippet attach the `FileLineColLoc` note with an empty message).
+*   Assertions without a valid file location fall back to standard `emitOpError`
+    emission without a note.
 
 ## Directives and Divergence Annotations
 
@@ -1186,48 +1259,17 @@ where:
 
 ### Allowed Divergence Kinds
 
-| Kind                     | Meaning                 | Differential Harness    |
-:                          :                         : Expectation             :
-| :----------------------- | :---------------------- | :---------------------- |
-| `kernel-derived`         | Constraint originates   | Upstream verifier       |
-:                          : from downstream kernel  : accepts while Clover    :
-:                          : execution requirements  : rejects; checked        :
-:                          : rather than upstream    : against kernel/runtime  :
-:                          : TableGen verifiers.     : requirements.           :
-| `stricter-than-upstream` | Clover intentionally    | Upstream verifier       |
-:                          : enforces stricter       : accepts while Clover    :
-:                          : validation than         : rejects with matching   :
-:                          : upstream MLIR verifiers : diagnostic substring.   :
-:                          : (e.g. ranked tensor     :                         :
-:                          : requirements).          :                         :
-| `runtime-constraint`     | Constraint enforced at  | Rejected by either      |
-:                          : runtime that cannot be  : upstream static         :
-:                          : verified statically by  : verifier or dialect     :
-:                          : upstream MLIR           : runtime constraint      :
-:                          : verifiers.              : validator, and rejected :
-:                          :                         : by Clover.              :
-| `truncated-diagnostic`   | Clover diagnostic       | Upstream verifier and   |
-:                          : intentionally matches a : Clover both reject,     :
-:                          : prefix or canonical     : with Clover diagnostic  :
-:                          : substring of upstream   : matching upstream       :
-:                          : error text.             : substring.              :
-| `upstream-quirk`         | Workaround for upstream | Upstream exhibits known |
-:                          : verifier quirks or      : non-standard behavior;  :
-:                          : non-standard            : differential harness    :
-:                          : verification behaviors. : allows documented       :
-:                          :                         : divergence.             :
-| `upstream-crash`         | Upstream MLIR verifier  | Upstream verifier       |
-:                          : crashes on invalid      : crashes or aborts on    :
-:                          : inputs where Clover     : invalid input; Clover   :
-:                          : safely rejects with a   : safely rejects with     :
-:                          : diagnostic.             : diagnostic.             :
-| `sampler-unviolable`     | Constraint is           | Skipped in differential |
-:                          : structurally unviolable : corpus fault            :
-:                          : under the input         : generation; verified    :
-:                          : generator's schema or   : structurally or via     :
-:                          : domain axioms, but      : targeted unit tests.    :
-:                          : required for runtime or :                         :
-:                          : C++ safety.             :                         :
+<!-- mdformat off(reason: preserve standard GFM table rendering) -->
+| Kind | Meaning | Differential Harness Expectation |
+| :--- | :--- | :--- |
+| `kernel-derived` | Constraint originates from downstream kernel execution requirements rather than upstream TableGen verifiers. | Clover rejects; upstream may accept or reject. |
+| `stricter-than-upstream` | Clover intentionally enforces stricter validation than upstream MLIR verifiers (e.g. ranked tensor requirements). | Upstream verifier accepts while Clover rejects with matching diagnostic substring. |
+| `runtime-constraint` | Constraint enforced at runtime that cannot be verified statically by upstream MLIR verifiers. | Rejected by either upstream static verifier or dialect runtime constraint validator, and rejected by Clover. |
+| `truncated-diagnostic` | Clover diagnostic intentionally matches a prefix or canonical substring of upstream error text. | Upstream verifier and Clover both reject, with Clover diagnostic matching upstream substring. |
+| `upstream-quirk` | Workaround for upstream verifier quirks or non-standard verification behaviors. | Upstream exhibits known non-standard behavior; differential harness allows documented divergence. |
+| `upstream-crash` | Upstream MLIR verifier crashes on invalid inputs where Clover safely rejects with a diagnostic. | Harness skips invoking upstream verify and runtime constraints so the binary does not abort; checks only that Clover rejects with a diagnostic. |
+| `sampler-unviolable` | Constraint is structurally unviolable under the input generator's schema or domain axioms, but required for runtime or C++ safety. | Skipped in differential corpus fault generation; verified structurally or via targeted unit tests. |
+<!-- mdformat on -->
 
 ### Checking Markers Against Upstream
 
@@ -1271,15 +1313,12 @@ next to the dialect's `.clover` spec (for example
 }
 ```
 
-| Key                    | Meaning                                            |
-| :--------------------- | :------------------------------------------------- |
-| `bounds`               | Overrides for the Z3 input bounds of the op        |
-:                        : (`max_int_attr`, `max_rank`, `max_seq_len`).       :
-| `upstream_diagnostics` | Maps an exact Clover assert message to the         |
-:                        : diagnostic substring upstream reports for the same :
-:                        : violation (for example, ODS `1DTensorOf` reports   :
-:                        : `must be 1D tensor` for both unranked and          :
-:                        : wrong-rank tensors).                               :
+<!-- mdformat off(reason: preserve standard GFM table rendering) -->
+| Key | Meaning |
+| :--- | :--- |
+| `bounds` | Overrides for the Z3 input bounds of the op (`max_int_attr`, `max_rank`, `max_seq_len`). |
+| `upstream_diagnostics` | Maps an exact Clover assert message to the diagnostic substring upstream reports for the same violation (for example, ODS `1DTensorOf` reports `must be 1D tensor` for both unranked and wrong-rank tensors). |
+<!-- mdformat on -->
 
 The file is validated strictly: unknown keys, op names that match no op in the
 spec, and `upstream_diagnostics` messages that match no assert site all raise.

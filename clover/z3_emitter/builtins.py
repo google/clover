@@ -21,6 +21,7 @@ from typing import Any, cast
 
 from absl import logging
 from clover import types as types_mod
+from clover.z3_emitter import utils as z3_utils
 from mlir import ir
 import z3
 
@@ -64,6 +65,70 @@ def handle_constant_ints(
     raise ValueError('constant_ints is not supported in this context')
   operand = op.operands[0] if op is not None and op.operands else args[0]
   return goblin.get_or_create_constant_ints(operand)
+
+
+def _find_registered_sort(goblin: SortGoblin, target_sort: Any) -> Any | None:
+  """Returns the registered Z3 sort matching `target_sort` with Clover metadata.
+
+  Z3's `expr.sort()` returns a fresh wrapper object lacking Python attributes
+  (`type_id`, `clover_type`, `is_fn`, `subtag_accessor`) attached during sort
+  registration; this recovers the cached sort object from `goblin`.
+
+  Args:
+    goblin: The `SortGoblin` holding registered Clover-to-Z3 sort mappings.
+    target_sort: A Z3 sort (registered or freshly returned by `expr.sort()`).
+
+  Returns:
+    The registered sort carrying Clover metadata, or `None` if not found.
+  """
+  if (
+      hasattr(target_sort, 'type_id')
+      or hasattr(target_sort, 'clover_type')
+      or hasattr(target_sort, 'is_fn')
+  ):
+    return target_sort
+  for s in goblin.clover_to_z3_sort.values():
+    if s == target_sort and (
+        hasattr(s, 'type_id')
+        or hasattr(s, 'clover_type')
+        or hasattr(s, 'is_fn')
+    ):
+      return s
+  return None
+
+
+def _eval_struct_isinstance(
+    val: z3.ExprRef,
+    val_registered_sort: Any,
+    target_registered_sort: Any,
+) -> z3.ExprRef | None:
+  """Evaluates `isinstance(val, target)` across a `StructType` hierarchy.
+
+  Args:
+    val: The Z3 struct expression being tested.
+    val_registered_sort: Registered Z3 sort of `val` carrying Clover metadata.
+    target_registered_sort: Registered Z3 sort of the target type.
+
+  Returns:
+    A Z3 boolean expression if both sorts carry `StructType` metadata, or
+    `None` so callers can fall back to flat `type_id` equality.
+  """
+  val_struct = getattr(val_registered_sort, 'clover_type', None)
+  target_struct = getattr(target_registered_sort, 'clover_type', None)
+  if not (
+      isinstance(val_struct, types_mod.StructType)
+      and isinstance(target_struct, types_mod.StructType)
+  ):
+    return None
+  if val_struct.is_subtype_of(target_struct):
+    return z3.BoolVal(True)
+  if target_struct.is_subtype_of(val_struct) and hasattr(
+      val_registered_sort, 'subtag_accessor'
+  ):
+    return z3_utils.subtag_matches_sort(
+        val_registered_sort, val, target_registered_sort
+    )
+  return z3.BoolVal(False)
 
 
 # We could use a decorator here if the set of builtins grows, but it's fine
@@ -128,13 +193,23 @@ def handle_isinstance(
             return z3.BoolVal(False)
           nominal_id = target.children()[0].as_long()
 
-          val_type_id = getattr(val_sort, 'type_id', None)
-          if val_type_id is None:
-            for s in goblin.clover_to_z3_sort.values():
-              if s == val_sort:
-                val_type_id = getattr(s, 'type_id', None)
-                break
+          val_registered_sort = _find_registered_sort(goblin, val_sort)
+          target_registered_sort = None
+          for s in goblin.clover_to_z3_sort.values():
+            if getattr(s, 'type_id', None) == nominal_id:
+              target_registered_sort = s
+              break
+          if (
+              val_registered_sort is not None
+              and target_registered_sort is not None
+          ):
+            hierarchy_res = _eval_struct_isinstance(
+                val, val_registered_sort, target_registered_sort
+            )
+            if hierarchy_res is not None:
+              return hierarchy_res
 
+          val_type_id = getattr(val_registered_sort, 'type_id', None)
           return z3.BoolVal(val_type_id == nominal_id)
         else:
           return z3.BoolVal(False)
@@ -147,17 +222,21 @@ def handle_isinstance(
     return z3.BoolVal(True)
 
   if val_sort != goblin.opaque_runtime_sort:
+    if isinstance(val_sort, z3.DatatypeSortRef):
+      val_registered_sort = _find_registered_sort(goblin, val_sort)
+      target_registered_sort = _find_registered_sort(goblin, target_sort)
+      if val_registered_sort is not None and target_registered_sort is not None:
+        hierarchy_res = _eval_struct_isinstance(
+            val, val_registered_sort, target_registered_sort
+        )
+        if hierarchy_res is not None:
+          return hierarchy_res
     return z3.BoolVal(False)
 
   if not hasattr(target_sort, 'is_fn'):
-    rich_sort = None
-    for s in goblin.clover_to_z3_sort.values():
-      if s == target_sort:
-        if hasattr(s, 'is_fn'):
-          rich_sort = s
-          break
-    if rich_sort:
-      target_sort = rich_sort
+    registered_sort = _find_registered_sort(goblin, target_sort)
+    if registered_sort is not None and hasattr(registered_sort, 'is_fn'):
+      target_sort = registered_sort
     else:
       raise ValueError(f'Unknown sort (no is_fn): {target_sort}')
 

@@ -221,6 +221,7 @@ ISINSTANCE_TYPE_CLASSES = {
     'float': 'mlir::FloatType',
     'int': 'mlir::IntegerType',
     'quantized': 'mlir::quant::QuantizedType',
+    'shaped': 'mlir::ShapedType',
     'tensor': 'mlir::TensorType',
 }
 

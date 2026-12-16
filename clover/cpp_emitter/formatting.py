@@ -16,6 +16,7 @@
 """Format and assertion lowering helpers for the C++ emitter."""
 
 from collections.abc import Sequence
+import os
 from typing import Any
 
 from absl import logging
@@ -25,6 +26,128 @@ from clover.cpp_emitter import namespaces
 from clover.cpp_emitter import verbatim
 from mlir import ir
 from mlir.dialects import emitc
+
+_INVALID_FILENAMES = frozenset(('', '-', '<unknown>', '<string>'))
+
+
+def _extract_file_line_col(loc: Any) -> tuple[str, int, int] | None:
+  """Extracts `(basename, line, col)` from a `FileLineColLoc`, if valid."""
+  if isinstance(loc, ir.FileLineColLoc) or (
+      hasattr(loc, 'filename') and hasattr(loc, 'start_line')
+  ):
+    basename = os.path.basename(loc.filename)
+    line = loc.start_line
+    col = max(0, getattr(loc, 'start_col', 0))
+    if line > 0 and basename not in _INVALID_FILENAMES:
+      return (basename, line, col)
+  return None
+
+
+def extract_assert_note_info(
+    loc: Any,
+) -> tuple[str, int, int, str | None] | None:
+  """Extracts `(basename, line, col, snippet)` for an assert diagnostic note.
+
+  `cloverc` attaches statement snippets as `loc("<snippet>"(<FileLineColLoc>))`.
+  When `loc` carries such a `NameLoc` (directly or through `FusedLoc` /
+  `CallSiteLoc`), returns `(basename, line, col, snippet)`. For plain
+  `FileLineColLoc`s without a snippet (e.g. assertions in imported modules),
+  returns `(basename, line, col, None)`. Returns `None` if no valid file
+  location is found.
+
+  Args:
+    loc: The MLIR location attached to a `clover.assert_` op.
+
+  Returns:
+    `(basename, line, col, snippet)` or `None`.
+  """
+  if loc is None:
+    return None
+  if isinstance(loc, ir.NameLoc):
+    child = loc.child_loc
+    file_loc = _extract_file_line_col(child)
+    if file_loc is not None:
+      return (*file_loc, loc.name_str or None)
+    return extract_assert_note_info(child)
+  if isinstance(loc, ir.FusedLoc):
+    fallback: tuple[str, int, int, str | None] | None = None
+    for sub in loc.locations:
+      res = extract_assert_note_info(sub)
+      if res is not None:
+        if res[3] is not None:
+          return res
+        if fallback is None:
+          fallback = res
+    return fallback
+  if isinstance(loc, ir.CallSiteLoc):
+    return extract_assert_note_info(loc.callee) or extract_assert_note_info(
+        loc.caller
+    )
+  file_loc = _extract_file_line_col(loc)
+  if file_loc is not None:
+    return (*file_loc, None)
+  return None
+
+
+def _emit_op_error_with_note(
+    emitter: Any,
+    op_val: ir.Value,
+    note_info: tuple[str, int, int, str | None],
+    *,
+    msg_val: ir.Value | None = None,
+    returns_failure_or: bool = False,
+    stream_args: Sequence[ir.Value] = (),
+    stream_fmt: str = '',
+) -> None:
+  """Emits `emitOpError` with an attached `FileLineColLoc` note and returns.
+
+  Args:
+    emitter: The `CppEmitter` instance.
+    op_val: The MLIR operation `ir.Value` calling `emitOpError`.
+    note_info: `(basename, line, col, snippet)` extracted from the assert op's
+      location.
+    msg_val: Plain string message `ir.Value` passed directly to
+      `emitOpError(msg)`. When `None`, calls `emitOpError()` with no arguments
+      and streams `stream_fmt` / `stream_args` onto the diagnostic if non-empty.
+    returns_failure_or: Whether the enclosing function returns `FailureOr<T>`
+      (requiring `return failure();` instead of `return clover_diag;`).
+    stream_args: EmitC `ir.Value`s substituted into `stream_fmt` when
+      `msg_val` is `None`.
+    stream_fmt: Stream insertion format string appended to `clover_diag` when
+      `msg_val` is `None`.
+  """
+  diag_type = namespaces.qualify_cpp_name(emitter, 'mlir::InFlightDiagnostic')
+  if msg_val is not None:
+    verbatim.emit_via_format_string(
+        f'{diag_type} clover_diag = {{}}.emitOpError({{}});', [op_val, msg_val]
+    )
+  else:
+    verbatim.emit_via_format_string(
+        f'{diag_type} clover_diag = {{}}.emitOpError();', [op_val]
+    )
+    if stream_fmt:
+      verbatim.emit_via_format_string(f'clover_diag{stream_fmt};', stream_args)
+
+  filename, line, col, snippet = note_info
+  loc_type = namespaces.qualify_cpp_name(emitter, 'mlir::FileLineColLoc')
+  escaped_file = verbatim.escape_cpp_string(filename, for_verbatim=True)
+  note_call = (
+      f'clover_diag.attachNote({loc_type}::get({{}}->getContext(),'
+      f' {escaped_file}, {line}, {col}))'
+  )
+  if snippet:
+    escaped_snippet = verbatim.escape_cpp_string(snippet, for_verbatim=True)
+    verbatim.emit_via_format_string(
+        f'{note_call} << {escaped_snippet};', [op_val]
+    )
+  else:
+    verbatim.emit_via_format_string(f'{note_call};', [op_val])
+
+  if returns_failure_or:
+    fail_str = namespaces.qualify_cpp_name(emitter, 'mlir::failure') + '()'
+    verbatim.emit_via_format_string(f'return {fail_str};', [])
+  else:
+    verbatim.emit_via_format_string('return clover_diag;', [])
 
 
 def _emit_raw_string_ostream(
@@ -148,6 +271,12 @@ def emit_assert(emitter: Any, op: ir.Operation) -> None:
         else emitter.func_name
     )
 
+  note_info = (
+      extract_assert_note_info(op.location)
+      if getattr(emitter, 'emit_assert_notes', False)
+      else None
+  )
+
   msg_val = op.operands[1]
   msg_owner = msg_val.owner
   msg_op = (
@@ -169,6 +298,15 @@ def emit_assert(emitter: Any, op: ir.Operation) -> None:
       if not getattr(emitter, 'has_op_receiver', False):
         fail_str = namespaces.qualify_cpp_name(emitter, 'mlir::failure') + '()'
         verbatim.emit_via_format_string(f'return {fail_str};', [])
+      elif note_info is not None:
+        _emit_op_error_with_note(
+            emitter,
+            emitter.fn_args[0],
+            note_info,
+            returns_failure_or=getattr(emitter, 'returns_failure_or', False),
+            stream_args=stream_args,
+            stream_fmt=stream_suffix,
+        )
       elif getattr(emitter, 'returns_failure_or', False):
         fail_str = namespaces.qualify_cpp_name(emitter, 'mlir::failure') + '()'
         fmt = f'{{}}.emitOpError(){stream_suffix}; return {fail_str};'
@@ -191,6 +329,14 @@ def emit_assert(emitter: Any, op: ir.Operation) -> None:
     if not getattr(emitter, 'has_op_receiver', False):
       fail_str = namespaces.qualify_cpp_name(emitter, 'mlir::failure') + '()'
       verbatim.emit_via_format_string(f'return {fail_str};', [])
+    elif note_info is not None:
+      _emit_op_error_with_note(
+          emitter,
+          emitter.fn_args[0],
+          note_info,
+          msg_val=msg,
+          returns_failure_or=getattr(emitter, 'returns_failure_or', False),
+      )
     elif getattr(emitter, 'returns_failure_or', False):
       fail_str = namespaces.qualify_cpp_name(emitter, 'mlir::failure') + '()'
       verbatim.emit_via_format_string(

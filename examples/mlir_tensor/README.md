@@ -13,7 +13,8 @@ This directory showcases the complete Clover loop end-to-end on upstream MLIR's
     (`:fuzz`).
 5.  **Verify differential agreement against `mlir::verify`** across Z3-generated
     positive, single-fault, and dual-fault corpora (`tensor_ops_z3_test` and
-    `tensor_ops_diff_test`).
+    `tensor_ops_diff_test`), catching an upstream negative-`dim` crash in
+    `tensor.ConcatOp::verify()`.
 
 ## 1. Clover Verifier Specification (`tensor_ops.clover`)
 
@@ -118,48 +119,49 @@ four verified ops (`tensor.bitcast`, `tensor.cast`, `tensor.concat`, or
 `tensor.reshape`):
 
 ```bash
-bazel run //examples/mlir_tensor:fuzz -- --op=tensor.concat --seed=42
+bazel run //examples/mlir_tensor:fuzz -- \
+  --op=tensor.concat --num_valid=25 --num_invalid=20 --seed=42
 ```
 
 `--seed` fixes the sampler's choices within one run; Z3's internal
 tie-breaking can still vary between processes, so your samples may differ.
 
-Trimmed output:
+Trimmed output (selected valid and relational invalid samples):
 
 ```mlir
-// Valid sample 1/5 (tensor.concat)
-module {
-  func.func @main(%arg0: tensor<0xi64>) -> tensor<0xi64> {
-    %0 = "tensor.concat"(%arg0) <{dim = 0 : i64}> : (tensor<0xi64>) -> tensor<0xi64>
-    func.return %0 : tensor<0xi64>
-  }
-}
-
-// Valid sample 2/5 (tensor.concat)
+// Valid sample 2/25 (tensor.concat)
 module {
   func.func @main(%arg0: tensor<7x?xf32>) -> tensor<7x?xf32> {
     %0 = "tensor.concat"(%arg0) <{dim = 1 : i64}> : (tensor<7x?xf32>) -> tensor<7x?xf32>
     func.return %0 : tensor<7x?xf32>
   }
 }
-// ... (valid samples 3-5 omitted)
 
-// Invalid sample 1/5 (tensor.concat) -- violates constraint #0: must be variadic of ranked tensor
+// Valid sample 9/25 (tensor.concat)
 module {
-  func.func @main(%arg0: tensor<*xi64>) -> tensor<0xi64> {
-    %0 = "tensor.concat"(%arg0) <{dim = 1 : i64}> : (tensor<*xi64>) -> tensor<0xi64>
-    func.return %0 : tensor<0xi64>
+  func.func @main(%arg0: tensor<7xi1>, %arg1: tensor<1xi1>) -> tensor<?xi1> {
+    %0 = "tensor.concat"(%arg0, %arg1) <{dim = 0 : i64}> : (tensor<7xi1>, tensor<1xi1>) -> tensor<?xi1>
+    func.return %0 : tensor<?xi1>
+  }
+}
+// ... (remaining valid samples omitted)
+
+// Invalid sample 15/20 (tensor.concat) -- violates constraint #14: concatenation dim must be non-negative
+module {
+  func.func @main(%arg0: tensor<2x6xi64>, %arg1: tensor<?x7xi64>, %arg2: tensor<1x0xi64>, %arg3: tensor<1x5xi64>) -> tensor<0x0xi64> {
+    %0 = "tensor.concat"(%arg0, %arg1, %arg2, %arg3) <{dim = -3 : i64}> : (tensor<2x6xi64>, tensor<?x7xi64>, tensor<1x0xi64>, tensor<1x5xi64>) -> tensor<0x0xi64>
+    func.return %0 : tensor<0x0xi64>
   }
 }
 
-// Invalid sample 2/5 (tensor.concat) -- violates constraint #1: must be variadic of ranked tensor
+// Invalid sample 17/20 (tensor.concat) -- violates constraint #16: static concatenation size mismatch along non-concatenated dimension
 module {
-  func.func @main(%arg0: tensor<0x1x0xf32>, %arg1: tensor<*xf32>) -> tensor<*xf32> {
-    %0 = "tensor.concat"(%arg0, %arg1) <{dim = 5 : i64}> : (tensor<0x1x0xf32>, tensor<*xf32>) -> tensor<*xf32>
-    func.return %0 : tensor<*xf32>
+  func.func @main(%arg0: tensor<2x0x6xi1>, %arg1: tensor<1x1x5xi1>) -> tensor<?x1x5xi1> {
+    %0 = "tensor.concat"(%arg0, %arg1) <{dim = 2 : i64}> : (tensor<2x0x6xi1>, tensor<1x1x5xi1>) -> tensor<?x1x5xi1>
+    func.return %0 : tensor<?x1x5xi1>
   }
 }
-// ... (invalid samples 3-5 omitted)
+// ... (remaining invalid samples omitted)
 ```
 
 ## 4. Z3 Model Validation and Differential Check Against `mlir::verify`
@@ -188,11 +190,22 @@ bazel test \
 ```
 
 Clover agrees with `mlir::verify` on **113 / 114** generated cases (**100%** of
-non-crashing cases). The single intentional divergence (`FINDINGS_TENSOR.md`
-#1) is `tensor.concat` with `dim < 0`: upstream `ConcatOp::verify()` checks
-`dim >= resultRank` on signed `int64_t` without checking `dim < 0` and crashes
-out-of-bounds in `getDimSize(dim)`, whereas Clover rejects negative `dim`
-cleanly with `'concatenation dim must be non-negative'`.
+non-crashing cases).
+
+## Findings
+
+Differential verification and spec review documented two findings in
+[FINDINGS_TENSOR.md](FINDINGS_TENSOR.md):
+
+1.  **Upstream `tensor.concat` negative `dim` out-of-bounds crash
+    (`upstream-crash`)**: Upstream `ConcatOp::verify()` checks
+    `dim >= resultRank` on signed `int64_t` without checking `dim < 0`,
+    crashing out-of-bounds in `getDimSize(dim)` on negative `dim`; Clover
+    rejects cleanly with `'concatenation dim must be non-negative'`.
+2.  **`tensor.bitcast` width table (`stricter-than-upstream`)**: For differing
+    element types, `bitcast_width` compares widths over standard MLIR integer
+    and floating-point widths only, so non-standard mixed-type pairs such as
+    `i128` → `f128` are rejected.
 
 ## Running All Tests
 

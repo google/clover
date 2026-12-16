@@ -65,16 +65,22 @@ def init_builtin_types(scope: scope_mod.Scope):
   def register_builtin_struct(name: str, cloverc_type: types_mod.StructType):
     scope.add_type(name, cloverc_type)
     members = []
-    for member_name, member_type in cloverc_type.members.items():
+    for member_name, member_type in cloverc_type.transitive_members().items():
       member_attr = ir.DictAttr.get({
           'name': ir.StringAttr.get(member_name),
           'type': ir.TypeAttr.get(member_type.to_mlir_type()),
       })
       members.append(member_attr)
 
+    parent_attr = (
+        ir.StringAttr.get(cloverc_type.parent.mnemonic())
+        if cloverc_type.parent is not None
+        else None
+    )
     clover_ops.declare_struct(
         sym_name=ir.StringAttr.get(name),
         members=ir.ArrayAttr.get(members),
+        parent=parent_attr,
         loc=ir.Location.unknown(),
     )
     scope.add_symbol(
@@ -93,8 +99,8 @@ def init_builtin_types(scope: scope_mod.Scope):
   register_primitive_type('none', types_mod.NoneType())
   register_primitive_type('quantized', types_mod.QuantizedType())
   register_primitive_type('str', types_mod.StringType())
-  tensor_type = types_mod.StructType(
-      name='tensor',
+  shaped_type = types_mod.StructType(
+      name='shaped',
       members={
           'shape': types_mod.OptionalType(
               types_mod.ListType(types_mod.IntegerType())
@@ -102,6 +108,8 @@ def init_builtin_types(scope: scope_mod.Scope):
           'element_type': types_mod.TypeMetaType(),
       },
   )
+  tensor_type = types_mod.StructType(name='tensor', parent=shaped_type)
+  register_builtin_struct('shaped', shaped_type)
   register_builtin_struct('tensor', tensor_type)
   scope.add_symbol(
       'None',

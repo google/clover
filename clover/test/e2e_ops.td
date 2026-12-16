@@ -32,6 +32,19 @@ def Test_Dialect : Dialect {
 class Test_Op<string mnemonic, list<Trait> traits = []> :
     Op<Test_Dialect, mnemonic, traits>;
 
+// Integer `ArrayAttr` and built-in `Dense*ArrayAttr` attributes (including
+// `OptionalAttr<...>` forms).
+def Test_ArrayAttrsOp : Test_Op<"array_attrs"> {
+  let arguments = (ins
+    DenseBoolArrayAttr:$flags,
+    OptionalAttr<DenseI32ArrayAttr>:$opt_dilation,
+    OptionalAttr<I32ArrayAttr>:$opt_perm,
+    I64ArrayAttr:$perm,
+    DenseF32ArrayAttr:$scales,
+    DenseI64ArrayAttr:$strides
+  );
+}
+
 // Binary op with a single result for arity diagnostic tests.
 def Test_BinaryOneResultOp : Test_Op<"binary_one_result"> {
   let arguments = (ins
@@ -155,6 +168,21 @@ def Test_SliceShapeOp : Test_Op<"slice_shape"> {
 // style diagnostics).
 def Test_ShapeOp : Test_Op<"shape"> {
   let arguments = (ins AnyTensor:$input);
+  let results = (outs AnyTensor:$output);
+}
+
+// Non-tensor `mlir::ShapedType` (`shaped`) and `tensor` <: `shaped` hierarchy
+// E2E tests (`e2e_shaped_ops.clover`, `e2e_shaped_cc_test.cc`).
+def Test_ShapedPairOp : Test_Op<"shaped_pair"> {
+  let arguments = (ins
+    AnyType:$input,
+    Optional<AnyType>:$opt_extra
+  );
+  let results = (outs AnyType:$output);
+}
+
+def Test_ShapedVariadicOp : Test_Op<"shaped_variadic"> {
+  let arguments = (ins Variadic<AnyType>:$inputs);
   let results = (outs AnyTensor:$output);
 }
 

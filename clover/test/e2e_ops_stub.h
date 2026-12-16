@@ -21,6 +21,7 @@
 #include <string>
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Bytecode/BytecodeOpInterface.h"
@@ -104,6 +105,26 @@ struct E2eOpBase {
     }
     return mlir::failure();
   }
+};
+
+// `test.array_attrs`: getters return attributes/ArrayRefs like ODS's would.
+struct ArrayAttrsOp : E2eOpBase {
+  llvm::SmallVector<bool> flags;
+  std::optional<llvm::SmallVector<int32_t>> opt_dilation;
+  std::optional<mlir::ArrayAttr> opt_perm;
+  mlir::ArrayAttr perm;
+  llvm::SmallVector<float> scales;
+  llvm::SmallVector<int64_t> strides;
+
+  llvm::ArrayRef<bool> getFlags() const { return flags; }
+  std::optional<llvm::ArrayRef<int32_t>> getOptDilation() const {
+    if (!opt_dilation.has_value()) return std::nullopt;
+    return llvm::ArrayRef<int32_t>(*opt_dilation);
+  }
+  std::optional<mlir::ArrayAttr> getOptPerm() const { return opt_perm; }
+  mlir::ArrayAttr getPerm() const { return perm; }
+  llvm::ArrayRef<float> getScales() const { return scales; }
+  llvm::ArrayRef<int64_t> getStrides() const { return strides; }
 };
 
 // `test.broadcast`.

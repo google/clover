@@ -19,6 +19,7 @@ load("@bazel_skylib//lib:unittest.bzl", "analysistest", "asserts", "unittest")
 load(
     "//clover:build_defs.bzl",
     "clover_library",
+    "clover_verifier_library",
     "gentbl_json_library",
     "is_valid_clover_module_name",
 )
@@ -87,8 +88,33 @@ gentbl_json_label_td_file_analysis_test = analysistest.make(
     },
 )
 
+def _emit_assert_notes_analysis_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    actions = analysistest.target_actions(env)
+    emit_actions = [a for a in actions if a.mnemonic == "CloverEmitCpp"]
+    asserts.equals(env, 1, len(emit_actions))
+    has_flag = "--emit_assert_notes" in emit_actions[0].argv
+    asserts.equals(
+        env,
+        ctx.attr.expect_flag,
+        has_flag,
+        "Unexpected --emit_assert_notes presence in %r" % (emit_actions[0].argv,),
+    )
+    return analysistest.end(env)
+
+emit_assert_notes_analysis_test = analysistest.make(
+    _emit_assert_notes_analysis_test_impl,
+    attrs = {
+        "expect_flag": attr.bool(mandatory = True),
+    },
+)
+
 def build_defs_test_suite(name = "build_defs_test"):
-    """Creates the test suite for clover build definitions."""
+    """Creates the test suite for clover build definitions.
+
+    Args:
+      name: Name of the generated `test_suite` target and prefix for its tests.
+    """
     invalid_target_name = name + "_invalid_clover_library"
     clover_library(
         name = invalid_target_name,
@@ -143,9 +169,54 @@ def build_defs_test_suite(name = "build_defs_test"):
         name = valid_test_name,
     )
 
+    assert_notes_on_name = name + "_emit_assert_notes_on"
+    clover_verifier_library(
+        name = assert_notes_on_name,
+        testonly = True,
+        build_cc = False,
+        clover_src = "e2e_ops.clover",
+        emit_assert_notes = True,
+        json_schema = ":e2e_ops.td.json",
+        op_header = "clover/test/e2e_mlir_ops.h",
+        tags = ["manual"],
+        deps = [
+            ":e2e_helpers",
+            ":e2e_prefixed_helpers",
+        ],
+    )
+    assert_notes_on_test_name = name + "_emit_assert_notes_on_test"
+    emit_assert_notes_analysis_test(
+        name = assert_notes_on_test_name,
+        expect_flag = True,
+        target_under_test = ":" + assert_notes_on_name + "_gen",
+    )
+
+    assert_notes_off_name = name + "_emit_assert_notes_off"
+    clover_verifier_library(
+        name = assert_notes_off_name,
+        testonly = True,
+        build_cc = False,
+        clover_src = "e2e_ops.clover",
+        json_schema = ":e2e_ops.td.json",
+        op_header = "clover/test/e2e_mlir_ops.h",
+        tags = ["manual"],
+        deps = [
+            ":e2e_helpers",
+            ":e2e_prefixed_helpers",
+        ],
+    )
+    assert_notes_off_test_name = name + "_emit_assert_notes_off_test"
+    emit_assert_notes_analysis_test(
+        name = assert_notes_off_test_name,
+        expect_flag = False,
+        target_under_test = ":" + assert_notes_off_name + "_gen",
+    )
+
     native.test_suite(
         name = name,
         tests = [
+            ":" + assert_notes_off_test_name,
+            ":" + assert_notes_on_test_name,
             ":" + full_label_test_name,
             ":" + invalid_test_name,
             ":" + rel_label_test_name,

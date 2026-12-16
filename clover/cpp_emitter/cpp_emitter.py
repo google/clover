@@ -35,6 +35,14 @@ _DEFAULT_NAMESPACE = flags.DEFINE_string(
     " clover.declare_enum ops.",
 )
 
+_EMIT_ASSERT_NOTES = flags.DEFINE_bool(
+    "emit_assert_notes",
+    False,
+    "Whether to attach a diagnostic note (FileLineColLoc + assert statement"
+    " snippet) via InFlightDiagnostic::attachNote to each emitted emitOpError"
+    " on clover.assert_ ops.",
+)
+
 _EMIT_MUTATION_HOOKS = flags.DEFINE_bool(
     "emit_mutation_hooks",
     False,
@@ -126,6 +134,7 @@ def main(argv: Sequence[str]) -> None:
           banner_note=_OUTPUT_BANNER_NOTE.value,
           default_namespace=_DEFAULT_NAMESPACE.value,
           target_namespace=_TARGET_NAMESPACE.value,
+          emit_assert_notes=_EMIT_ASSERT_NOTES.value,
           emit_source_locations=_EMIT_SOURCE_LOCATIONS.value,
           emit_mutation_hooks=_EMIT_MUTATION_HOOKS.value,
       )

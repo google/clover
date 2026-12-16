@@ -37,8 +37,9 @@ Prior approaches sit at two expensive extremes:
 2.  **Per-op ML generative models**, which achieve diversity but introduce
     substantial training, maintenance, and runtime overhead.
 
-`diverse_sampler` achieves wide structural, categorical, and numerical coverage
-without ML training or per-op custom code, guided by four core requirements:
+The `sampler` package (`DiverseSampler` and `NegativeSampler`) achieves wide
+structural, categorical, and numerical coverage without ML training or per-op
+custom code, guided by four core requirements:
 
 *   **Zero per-op code:** Accept only a compiled Clover IR module (as emitted by
     `cloverc`) and a target operation name.
@@ -48,8 +49,8 @@ without ML training or per-op custom code, guided by four core requirements:
 
 *   **Combinatorial and boundary diversity:** Systematically cover structural
     shapes (unranked, 0-D, multi-dimensional, optional attributes), categorical
-    modes (enums, element types), numerical boundary regimes (`0`, `1`, $$2^k$$,
-    $$2^k \pm 1$$, negative offsets), and multi-variable interactions.
+    modes (enums, element types), numerical boundary regimes (`0`, `1`, `2^k`,
+    `2^k ± 1`, negative offsets), and multi-variable interactions.
 
 *   **Lightweight execution, deterministic within a process:** Generate diverse
     suites in milliseconds per sample using incremental Z3 assumption scopes,
@@ -90,7 +91,7 @@ naive model enumeration with four lightweight mechanisms:
     `POW2_NEIGHBOR`, `SMALL`, `LARGE`, negative ranges, `DYNAMIC`), while enums
     and element types remain exact 1-to-1 buckets.
 
-3.  **Lazy pairwise ($$t=2$$) coverage guidance
+3.  **Lazy pairwise (t = 2) coverage guidance
     ([sampler_engine.py](sampler_engine.py), [metrics.py](metrics.py)):**
     Before each solver call, the sampler greedily selects target buckets that
     maximize *unseen pairs* of variable buckets across the emitted suite,
@@ -133,11 +134,17 @@ bounds on the solver:
     `TypeMetaSort` (`z3_emitter/types.py`) as closed Z3 algebraic `Datatype`
     sorts, and enforces declared integer bit-width and `ShapedType` invariants
     via `domain.domain_constraints` (even when `assert_verifier=False`).
-    `add_domain_axioms` therefore leaves `ENUM` variables untouched, restricts
-    `TENSOR_ELEM_TYPE` variables to their concrete declared non-`String`
-    `TypeMetaSort` constructors (excluding abstract `Any` and `NoneType`
-    constructors), and asserts `schema.runtime_tag_axioms` constraining
-    `RuntimeType` sort tags and unwrapping.
+    `add_domain_axioms` therefore leaves `ENUM` variables untouched, asserts
+    `schema.runtime_tag_axioms` constraining `RuntimeType` sort tags and
+    unwrapping, and restricts `TENSOR_ELEM_TYPE` variables according to
+    `SamplerConfig.restrict_elem_types_to_declared` (default `True`): when
+    `True`, element types are restricted to their concrete declared non-`String`
+    `TypeMetaSort` constructors (excluding abstract `Any` and `NoneType`); when
+    `False` (used by negative sampling and differential corpus generation so
+    element-type assertions stay violable), undeclared renderable dtypes are
+    permitted while still excluding `Any`, `Float(ANY)`, `NoneType`, `String`,
+    `List`, and `Nominal`, and collapsing `Quantized` to `Quantized(Any, Any)`
+    for injective MLIR rendering.
 
 *   **Evaluation-time rank, sequence, and shape caps:** Enforces `TENSOR_RANK`
     (`[0, max_rank]` or per-path bound) and `SEQUENCE_LEN` (`[0, max_seq_len]`
@@ -177,10 +184,10 @@ assigns every `VariableKind` to one of five causal priority tiers:
 
 *   *Intentional top-down priority:* If a proposal asks for `pad = VALID` (Tier
     3) alongside `input.shape[2] = 2` and `kernel_y_dim = 5` (Tier 4), those
-    choices conflict because `VALID` padding requires
-    $$\text{input} \ge \text{kernel}$$. Ordering Tier 3 before Tier 4 ensures
-    unsat-core relaxation drops the leaf dimension rather than flipping `pad`
-    away from `VALID`, preserving control over high-level op modes.
+    choices conflict because `VALID` padding requires `input >= kernel`.
+    Ordering Tier 3 before Tier 4 ensures unsat-core relaxation drops the leaf
+    dimension rather than flipping `pad` away from `VALID`, preserving control
+    over high-level op modes.
 
 *   *Eliminating declaration-order bias:* Within a single tier (for example,
     `lhs.element_type` vs. `rhs.element_type` vs. `output.element_type` in Tier
@@ -193,7 +200,7 @@ assigns every `VariableKind` to one of five causal priority tiers:
 
 ### 3.2 Boundary-Aware Semantic Buckets
 
-Rather than treating every integer in $$[-2^{63}, 2^{63} - 1]$$ as an
+Rather than treating every integer in `[-2^63, 2^63 - 1]` as an
 undifferentiated domain, [buckets.py](buckets.py) maps continuous and large
 discrete domains into semantic equivalence classes tailored to compiler and
 hardware edge cases:
@@ -209,7 +216,7 @@ hardware edge cases:
         such as negative axis indices).
     *   `POW2`: Exact powers of two (`2, 4, 8, 16, ...`), targeting tile, SIMD
         lane, and alignment boundaries.
-    *   `POW2_NEIGHBOR`: Off-by-one neighbors $$2^k \pm 1$$
+    *   `POW2_NEIGHBOR`: Off-by-one neighbors `2^k ± 1`
         (`3, 5, 7, 9, 15, 17, ...`), targeting remainder loops and padding
         rounding bugs.
     *   `SMALL` (`[2, 16]` excluding `POW2` / `POW2_NEIGHBOR`) and `LARGE`
@@ -246,48 +253,51 @@ Each bucket supports two operations:
     log-uniform bit-width mixture across octaves up to the variable's magnitude
     bound or snapping to type edges.
 
-### 3.3 Lazy Pairwise ($$t=2$$) Coverage Guidance
+### 3.3 Lazy Pairwise (t = 2) Coverage Guidance
 
 In compiler verification and lowering passes, defects frequently stem from the
 interaction of *two* choices—such as `pool = ARGMAX` paired with `pad = CUSTOM`,
 or `rank = 5` paired with a sub-byte element type `i4`.
 
-*   **Why $$t=2$$ (pairs) by default:** For a typical operation with
-    $$V \approx 25$$ active variables and $$B \approx 8$$ buckets per variable,
-    there are $$\binom{25}{2} \times 8^2 \approx 19,200$$ bucket pairs, and each
-    emitted sample covers $$\binom{25}{2} = 300$$ pairs simultaneously. Over a
-    fuzzer budget of 10–50 samples, pairwise coverage rapidly saturates common
-    pairs and actively pushes every subsequent sample toward novel combinations.
-    By contrast, full-schema triples ($$t=3$$) span over $$10^6$$ combinations,
-    leaving candidate scores nearly flat at small sample budgets.
+*   **Why t = 2 (pairs) by default:** For a typical operation with V ≈ 25 active
+    variables and B ≈ 8 buckets per variable, there are
+    `C(25, 2) × 8² ≈ 19,200` bucket pairs, and each emitted sample covers
+    `C(25, 2) = 300` pairs simultaneously. Over a fuzzer budget of 10–50
+    samples, pairwise coverage rapidly saturates common pairs and actively
+    pushes every subsequent sample toward novel combinations. By contrast,
+    full-schema triples (t = 3) span over 10⁶ combinations, leaving candidate
+    scores nearly flat at small sample budgets.
 
 *   **Lazy seen-pair tracking (no upfront universe enumeration):** Enumerating
-    all $$\binom{V}{2} \times B^2$$ pairs upfront and checking feasibility in Z3
+    all `C(V, 2) × B²` pairs upfront and checking feasibility in Z3
     would be prohibitively slow. Instead, `SamplingEngine` maintains only a hash
     set of pairs observed in emitted models so far (`_seen_pairs`), realized
     marginal bucket counts (`_realized_counts`), and Tier 1 unsat-core
     relaxation penalty counts (`_relaxed_penalties`). When choosing a bucket
-    `tok` for variable $$v_i$$ given the $$i - 1$$ buckets `chosen` already
+    `tok` for variable `v_i` given the `i - 1` buckets `chosen` already
     selected in the current prefix, `SamplingEngine._choose_bucket` computes:
 
-    $$S(v_i, b) = U(v_i, b) + \frac{1}{1 + C(v_i, b)} + \varepsilon$$
+    $$
+    S(v_i, b) = U(v_i, b) + \frac{1}{1 + C(v_i, b)} + \varepsilon,
+    \qquad C(v_i, b) = \text{realized}(v_i, b) + \text{relaxed}(v_i, b)
+    $$
 
-    where $$b$$ is candidate bucket `tok`, $$U(v_i, b)$$ is the number of unseen
-    pairs formed with `chosen`, $$C(v\_i, b) = \\text{realized}(v\_i, b) +
-    \\text{relaxed}(v\_i, b)$$ combines realized marginal occurrences with Tier
-    1 relaxation penalties, and $$\varepsilon \in [0, 0.05)$$
+    where `b` is candidate bucket `tok`, `U(v_i, b)` is the number of unseen
+    pairs formed with `chosen`, `C(v_i, b)` combines realized marginal
+    occurrences with Tier 1 relaxation penalties, and `ε ∈ [0, 0.05)`
     (`_JITTER_SCALE = 0.05`) is uniform random jitter. This requires only
-    $$O(i \cdot |B_i|)$$ hash-set lookups per variable—roughly 2,500 lookups
+    `O(i · |B_i|)` hash-set lookups per variable—roughly 2,500 lookups
     (under 0.5 ms in Python) per sample—with memory proportional solely to the
     samples generated.
 
 *   **Ranked-tensor preference (`_RANKED_BIAS_PROB = 0.75`):** For
     `VariableKind.TENSOR_IS_RANKED`, once an unranked (`False`) sample has been
-    realized at least once (`_realized_counts[(var.path, False)] >= 1`) and
-    `True` remains feasible, `_choose_bucket` selects `True` with probability
-    `_RANKED_BIAS_PROB` (`0.75`) before pairwise scoring so suites spend most of
-    their budget exploring ranked shapes and dimensions rather than degenerate
-    unranked tensors.
+    realized at least once
+    (`_realized_counts[(var.path, Bucket(VariableKind.TENSOR_IS_RANKED, False))] >= 1`)
+    and `True` remains feasible, `_choose_bucket` selects `True` with
+    probability `_RANKED_BIAS_PROB` (`0.75`) before pairwise scoring so suites
+    spend most of their budget exploring ranked shapes and dimensions rather
+    than degenerate unranked tensors.
 
 *   **Algebraic slack via `_LEAF_PREFIX_PROB`:** Every structural and
     categorical variable (Tiers 0–3) is proposed on 100% of attempts, whereas
@@ -402,6 +412,7 @@ and dialect-neutral command-line flags in
 | Negative mode | *(uses `NegativeSampler`)* | `--negative` | `False` | Synthesize verifier-violating negative samples |
 | Raw JSONL output | *(uses `results_to_jsonl`)* | `--output_jsonl` | `''` | Optional path for raw sample JSONL (`stdout` if empty) |
 | Random seed | `seed` | `--seed` | `sampler.DEFAULT_SEED` | PRNG seed for reproducible sampling (within a process; see §3.6 for cross-process caveats) |
+| Restrict elem types | `restrict_elem_types_to_declared` | *(API only)* | `True` | Restrict `TENSOR_ELEM_TYPE` to declared dtypes (`False` allows undeclared renderable dtypes so dtype asserts stay violable) |
 | Sample count | *(arg to `sample_suite`)* | `--num_samples` | `_DEFAULT_NUM_SAMPLES` | Number of samples to generate |
 | Solver rlimit | `solver_rlimit` | `--solver_rlimit` | `sampler.DEFAULT_SOLVER_RLIMIT` | Deterministic Z3 rlimit per solver check |
 | Solver timeout | `solver_timeout_ms` | `--solver_timeout_ms` | `sampler.DEFAULT_SOLVER_TIMEOUT_MS` | Z3 wall-clock watchdog per check |
@@ -433,8 +444,13 @@ termination and in-process reproducibility, while `solver_timeout_ms` and
     hashing), so Linux ASLR changes `model()` and `unsat_core()` tie-breaking
     and downstream relaxation choices. `PYTHONHASHSEED` has no effect: every
     ordering-sensitive iteration in `sampler/` and `z3_emitter/` is sorted.
-*   **Exact cross-process reproduction:** Disable ASLR when invoking the CLI,
-    e.g. `setarch x86_64 -R bazel-bin/.../diverse_sampler_main --seed=42 ...`.
+*   **Cross-process reproduction caveats:** Disabling ASLR (for example via
+    `setarch x86_64 -R`) can reduce pointer-hash drift on some builds, but does
+    not guarantee byte-identical output across processes (in particular,
+    disabling ASLR and setting `PYTHONHASHSEED=0` was not sufficient for
+    byte-identical runs on the open-source build's binaries; see §7). Rely on
+    in-process determinism or compare coverage/schema summaries rather than raw
+    output digests across processes.
 
 -----
 
@@ -479,7 +495,7 @@ TableGen JSON:
 
     *   **Floats:** Supports all 15 Clover `FloatFormat`s via
         `floating_point.FLOAT_FORMAT_PROPERTIES` (including `f8E8M0FNU` over
-        $$[2^{-127}, 2^{127}]$$ with default `1.0`), clamping finite values to
+        `[2^-127, 2^127]` with default `1.0`), clamping finite values to
         each format's exact representable range and handling `NaN`, `±Inf`, and
         `-0.0` according to format capabilities (`FN` / `FNUZ`).
     *   **Integers and lists:** Preserves exact declared integer attribute
@@ -498,9 +514,11 @@ TableGen JSON:
 
 *   **Output formats and negative sampling:** Sampled values serialize to
     standalone MLIR modules (`func.func @main`) for direct verification or
-    differential testing. `sample_negative_mlir_op` pairs `NegativeSampler` with
-    `DEFAULT_NEGATIVE_SHAPE_BOUNDS` and records the violated assertion index on
-    `MlirOpSpec.target_assertion_index`.
+    differential testing. In `fuzz_cli.py`,
+    `DEFAULT_NEGATIVE_SHAPE_BOUNDS.to_sampler_config(...)` pairs
+    `negative_sampler.load_and_sample_invalid_op(...)` with
+    `mlir_bridge.suite_to_mlir_specs(...)` and records the violated assertion
+    index on `MlirOpSpec.target_assertion_index`.
 
 -----
 
@@ -563,15 +581,15 @@ irrelevant or failing verifiers on excessive concrete hints?
         probability `_WIDE_MAGNITUDE_PROB` (`0.15`) when both are non-empty and
         uniformly within the chosen group.
 
-### 5.2 Hybrid $$t=3$$ Categorical Coverage
+### 5.2 Hybrid t = 3 Categorical Coverage
 
 Some operations impose 3-way conditional constraints across categorical
 variables—for example, a pooling operation couples
 `(pool, input.element_type, output.element_type)` when `pool` is `MAX` or `MIN`
-and `input` is floating-point. While full-schema $$t=3$$ is too sparse at small
-sample counts, tracking $$t=3$$ triples purely among the 4–8 Tier 0–3
-structural/categorical variables alongside $$t=2$$ pairs across all variables
-keeps the combinatorial space small (\~$$10^3$$ triples) while directly
+and `input` is floating-point. While full-schema t = 3 is too sparse at small
+sample counts, tracking t = 3 triples purely among the 4–8 Tier 0–3
+structural/categorical variables alongside t = 2 pairs across all variables
+keeps the combinatorial space small (~10³ triples) while directly
 targeting multi-mode corner cases.
 
 ### 5.3 Interior Perturbation When Tier 2 Relaxes
@@ -600,7 +618,7 @@ the verifier.
 
 `NegativeSampler` in [negative_sampler.py](negative_sampler.py) (via
 `sample_invalid_suite` and `load_and_sample_invalid_op`) implements
-strict-prefix negative sampling, targeting specific verifier assertions $$A_k$$
+strict-prefix negative sampling, targeting specific verifier assertions `A_k`
 using assumption literals and incremental preconditions while sharing prefix
 proposal, unsat-core completion, and pairwise diversity tracking with
 `DiverseSampler` through `SamplingEngine`.
@@ -610,21 +628,21 @@ proposal, unsat-core completion, and pairwise diversity tracking with
 Rather than using expensive push/pop solver frames per target assertion,
 assumption literals are declared once on `gen.solver` during initialization:
 
-*   **Positive assertion literals:** For each verifier assertion $$A_i$$, a
+*   **Positive assertion literals:** For each verifier assertion `A_i`, a
     Boolean literal `__neg_pos_i` is declared with constraint
     `Implies(__neg_pos_i, A_i)`.
-*   **Incremental precondition literals:** For each assertion index $$i$$, any
-    preconditions required to safely evaluate $$A_i$$ (such as sequence bounds
+*   **Incremental precondition literals:** For each assertion index `i`, any
+    preconditions required to safely evaluate `A_i` (such as sequence bounds
     `0 <= idx < len(seq)`) are guarded by `__neg_pre_i` with
     `Implies(__neg_pre_i, And(*preconditions_i))`. Because preconditions in
-    Clover verifiers accumulate incrementally, targeting assertion $$k$$
+    Clover verifiers accumulate incrementally, targeting assertion `k`
     requires assuming all preceding preconditions:
     `__neg_pre_0, ..., __neg_pre_k`.
-*   **Violation literals:** For each target assertion $$A_k$$, a literal
+*   **Violation literals:** For each target assertion `A_k`, a literal
     `__neg_viol_k` is declared with constraint
     `Implies(__neg_viol_k, Not(A_k))`.
 
-A query targeting assertion $$k$$ passes the base assumption set:
+A query targeting assertion `k` passes the base assumption set:
 
 $$
 \text{Assumptions}(k) = \{\text{\_\_neg\_pre}_0, \ldots, \text{\_\_neg\_pre}_k\}
@@ -633,24 +651,26 @@ $$
 $$
 
 alongside the active Tier 1 bucket and Tier 2 concrete value prefix switches.
-This ensures all preceding assertions $$A_0, \ldots, A_{k-1}$$ hold, all
-preconditions through $$k$$ are satisfied, and assertion $$A_k$$ is violated.
+This ensures all preceding assertions `A_0, ..., A_{k-1}` hold, all
+preconditions through `k` are satisfied, and assertion `A_k` is violated.
 
 ### 6.2 Per-Assertion Scoped Blocking Clauses
 
 In positive sampling, each recorded model is blocked globally across all future
 samples via `Or(Not(v_1 == c_1), ..., Not(v_n == c_n))`. In negative sampling,
-an input assignment that violates assertion $$k$$ might also be a valid negative
-sample for a different assertion $$k'$$, or might share dimensions with a valid
+an input assignment that violates assertion `k` might also be a valid negative
+sample for a different assertion `k'`, or might share dimensions with a valid
 negative sample for another target.
 
 To prevent cross-target interference, blocking clauses and deduplication keys
 (`dedup_scope=k`) in negative mode are conditionally scoped by `__neg_viol_k`:
 
-$$\text{Implies}(\text{\_\_neg\_viol}_k, \bigvee_j \neg(v_j == c_j))$$
+$$
+\text{Implies}(\text{\_\_neg\_viol}_k, \bigvee_j \neg(v_j == c_j))
+$$
 
-When sampling target $$k'$$, literal `__neg_viol_k` is inactive, ensuring
-blocking clauses for assertion $$k$$ never block candidates for other assertions
+When sampling target `k'`, literal `__neg_viol_k` is inactive, ensuring
+blocking clauses for assertion `k` never block candidates for other assertions
 or globally.
 
 ### 6.3 Separate Positive/Negative Samplers & Disabled Pruning
@@ -667,50 +687,51 @@ solver and attached solely to guarded `__neg_*` assumption literals.
 When `allow_pruning=True` (positive sampling), `_feasible_buckets` prunes
 buckets that are proven unsat with all verifier assertions. When
 `allow_pruning=False` (negative sampling), assumption literals vary across
-target assertions $$k$$, so a bucket that is unsat when violating $$A_k$$ may be
-feasible when violating $$A_{k'}$$. Bucket pruning and the guard check cache
+target assertions `k`, so a bucket that is unsat when violating `A_k` may be
+feasible when violating `A_{k'}`. Bucket pruning and the guard check cache
 (`_non_unsat_guard_checks`) are therefore completely disabled in
 `NegativeSampler`.
 
 ### 6.4 Feasibility Caching, Upfront Witness Fallback, Exhaustion, and Unknown Caps
 
-For each target assertion $$k$$, `NegativeSampler` runs an upfront
-base-assumption feasibility check $$\text{Assumptions}(k)$$ (without Tier 1 or
+For each target assertion `k`, `NegativeSampler` runs an upfront
+base-assumption feasibility check `Assumptions(k)` (without Tier 1 or
 Tier 2 hints) at most once until the first `sat`:
 
 *   **`sat` (cached in `_feasible_assertions` with witness fallback):** When the
     upfront check returns `sat`, `NegativeSampler` saves
-    `upfront_model = solver.model()`, records $$k$$ in `_feasible_assertions`
+    `upfront_model = solver.model()`, records `k` in `_feasible_assertions`
     (skipping the upfront probe on subsequent round-robin visits), and proceeds
     to `propose_prefix` + `complete_prefix` for coverage diversity. If prefix
     completion fails to produce a new sample (for example, exhausting
-    `max_relax_steps` or hitting `solver_rlimit`) while $$k$$ is still
+    `max_relax_steps` or hitting `solver_rlimit`) while `k` is still
     uncovered, `NegativeSampler` falls back to recording `upfront_model`
     (`num_repairs=0`) so a proven-feasible assertion is never left uncovered. If
-    scoped blocking clauses later exhaust all violating models for $$k$$,
+    scoped blocking clauses later exhaust all violating models for `k`,
     `complete_prefix` detects exhaustion whenever `base_status == z3.unsat`
-    (empty filtered unsat core), recording $$k$$ in `_exhausted_assertions`.
-*   **`unsat`:** Assertion $$A_k$$ cannot be violated once preceding assertions
-    $$A_0, \ldots, A_{k-1}$$ hold (i.e. $$A_k$$ is logically implied by earlier
-    assertions). Index $$k$$ is recorded in `infeasible_assertions` (or
+    (empty filtered unsat core), recording `k` in `_exhausted_assertions`.
+*   **`unsat`:** Assertion `A_k` cannot be violated once preceding assertions
+    `A_0, ..., A_{k-1}` hold (i.e. `A_k` is logically implied by earlier
+    assertions). Index `k` is recorded in `infeasible_assertions` (or
     `_exhausted_assertions` if previously covered) and skipped thereafter.
 *   **`unknown` (capped by `_MAX_UNKNOWN_PROBES`):** If the base-assumption
     check hits `solver_rlimit` or times out `_MAX_UNKNOWN_PROBES` times, target
-    $$k$$ is treated as done and not retried in later round-robin cycles.
+    `k` is treated as done and not retried in later round-robin cycles.
     `unknown_assertions` records only assertions that were never covered, so
     covered, `infeasible_assertions`, and `unknown_assertions` remain pairwise
     disjoint.
 
 ### 6.5 Known Limitations
 
-Differential corpus tests (`testing/differential/`) verify across supported
-operations that modules emitted from negative samples parse as MLIR, satisfy
-outer `func` and `arith.constant` structure, and are rejected by compiled Clover
-verifiers. However, while negative sampling guarantees that synthesized inputs
-satisfy $$\bigwedge_{j<k} A_j \wedge \neg A_k$$ in Z3, verifying that the
-compiled C++ verifier or runtime oracle rejects the sample at *exactly*
-assertion $$k$$ (`target_assertion_index`) rather than short-circuiting at an
-earlier check due to divergent evaluation order is not yet checked end-to-end.
+Standalone `NegativeSampler` and `fuzz_cli` do not compile or execute C++
+verifiers: while negative sampling guarantees that synthesized inputs satisfy
+`A_0 ∧ ... ∧ A_{k-1} ∧ ¬A_k` in Z3, checking C++ rejection is left to
+downstream harnesses. End-to-end differential tests
+(`testing/differential/diff_harness.cc`) verify that Clover's diagnostic
+substring matches site `k`'s expected message (only distinct assertions sharing
+identical diagnostic text cannot be separated by substring alone), and
+`mutation_runner --mode=cpp` (`CLOVER_SKIP_ASSERT`) isolates per-site rejections
+in compiled C++.
 
 -----
 

@@ -20,6 +20,7 @@ import json
 from typing import Any, cast
 
 from absl.testing import absltest
+from clover import types as clover_types
 from clover import utils as clover_utils
 from clover.sampler import sampler_engine
 from clover.sampler import schema as schema_lib
@@ -1333,6 +1334,180 @@ class SchemaTest(z3_emitter_test_lib.Z3EmitterTestBase):
     )
     with self.assertRaises(ValueError):
       schema_lib.add_domain_axioms(gen, empty_sc)
+
+  def test_allowed_elem_types_override_supports_all_mlir_dtypes(self):
+    """Verifies `allowed_elem_types` overrides declared dtypes in Z3."""
+    all_mlir_types: tuple[schema_lib.ElementType, ...] = (
+        clover_types.BoolType(),
+        clover_types.FloatType(clover_types.FloatFormat.BF16),
+        clover_types.FloatType(clover_types.FloatFormat.F16),
+        clover_types.FloatType(clover_types.FloatFormat.F32),
+        clover_types.IntegerType(8),
+        clover_types.IntegerType(8, signed=False),
+        clover_types.IntegerType(16),
+        clover_types.IntegerType(16, signed=False),
+        clover_types.IntegerType(32),
+        clover_types.IntegerType(32, signed=False),
+        clover_types.IntegerType(64),
+        clover_types.IntegerType(64, signed=False),
+    )
+    gen = self._make_rich_gen()
+    sc = schema_lib.build_schema(
+        gen, allowed_elem_types=all_mlir_types, max_rank=2, max_seq_len=2
+    )
+    expected = tuple(sorted(t.mnemonic() for t in all_mlir_types))
+    self.assertEqual(sc.by_path['lhs.element_type'].enum_values, expected)
+    self.assertEqual(sc.by_path['rhs.element_type'].enum_values, expected)
+    self.assertEqual(sc.by_path['val.type'].enum_values, expected)
+    schema_lib.add_domain_axioms(gen, sc)
+
+    elem_var = sc.by_path['lhs.element_type']
+    for elem_type in all_mlir_types:
+      dtype = elem_type.mnemonic()
+      with self.subTest(dtype=dtype):
+        clause = schema_lib.variable_value_to_z3(gen, elem_var, dtype)
+        self.assertEqual(gen.solver.check(clause), z3.sat)
+        flat = schema_lib.extract_flat_assignment(gen, sc, gen.solver.model())
+        self.assertEqual(flat['lhs.element_type'], dtype)
+
+    # `i1` also resolves to `bool` when `BoolType()` is allowed.
+    i1_clause = schema_lib.variable_value_to_z3(gen, elem_var, 'i1')
+    self.assertEqual(gen.solver.check(i1_clause), z3.sat)
+    self.assertEqual(
+        schema_lib.extract_flat_assignment(gen, sc, gen.solver.model())[
+            'lhs.element_type'
+        ],
+        'bool',
+    )
+
+    disallowed = schema_lib.variable_value_to_z3(gen, elem_var, 'f64')
+    self.assertEqual(gen.solver.check(disallowed), z3.unsat)
+
+    for empty in ((), []):
+      with self.assertRaisesRegex(ValueError, 'allowed_elem_types'):
+        schema_lib.build_schema(self._make_rich_gen(), allowed_elem_types=empty)
+
+    # Signless `IntegerType(1)` (`i1`) canonicalizes to `'bool'` and dedups with
+    # `BoolType()`, while signed `si1` stays distinct.
+    i1_sc = schema_lib.build_schema(
+        self._make_rich_gen(),
+        allowed_elem_types=(
+            clover_types.BoolType(),
+            clover_types.IntegerType(1),
+            clover_types.IntegerType(1, signed=True),
+            clover_types.ComplexType(clover_types.FloatType()),
+            clover_types.QuantizedType(
+                clover_types.IntegerType(8), clover_types.FloatType()
+            ),
+        ),
+        max_rank=2,
+        max_seq_len=2,
+    )
+    self.assertEqual(
+        i1_sc.by_path['lhs.element_type'].enum_values,
+        ('bool', 'complex<f32>', 'quantized<i8, f32>', 'si1'),
+    )
+
+    invalid_elem_types: tuple[Any, ...] = (
+        clover_types.ComplexType(),
+        clover_types.ComplexType(cast(Any, clover_types.BoolType())),
+        clover_types.ComplexType(
+            cast(Any, clover_types.ComplexType(clover_types.FloatType()))
+        ),
+        clover_types.FloatType(None),
+        clover_types.IntegerType(),
+        clover_types.IntegerType(0),
+        clover_types.QuantizedType(),
+        clover_types.QuantizedType(
+            cast(Any, clover_types.FloatType()),
+            cast(Any, clover_types.BoolType()),
+        ),
+        clover_types.QuantizedType(
+            clover_types.IntegerType(), clover_types.FloatType()
+        ),
+        clover_types.StringType(),
+        'f32',
+    )
+    for bad in invalid_elem_types:
+      with self.subTest(bad=bad):
+        with self.assertRaisesRegex(ValueError, 'concrete Clover element'):
+          schema_lib.build_schema(
+              self._make_rich_gen(), allowed_elem_types=(bad,)
+          )
+
+  def test_fallback_dtypes_and_canonicalize_element_type_str(self):
+    """Empty-type fallback uses canonical `'bool'`, and alias strings normalize."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {sym_name = "tensor", members = [
+        {name = "shape", type = !clover.optional<!clover.list<si64>>},
+        {name = "element_type", type = !clover.clover_type<TYPE_META>}
+      ]} : () -> ()
+      "clover.declare_struct"() {sym_name = "test.NoTypesOp", members = [
+        {name = "x", type = !clover.typeref<tensor>}
+      ]} : () -> ()
+      func.func @verify_test.NoTypesOp(%arg0: !clover.typeref<test.NoTypesOp>)
+          attributes {clover_base_op = "test.NoTypesOp"} {
+        func.return
+      }
+    }
+    """
+    module = ir.Module.parse(ir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(module, 'test.NoTypesOp')
+    sc = schema_lib.build_schema(gen, max_rank=2)
+    self.assertEqual(
+        sc.by_path['x.element_type'].enum_values, ('bool', 'f32', 'i32', 'i64')
+    )
+    self.assertEqual(schema_lib.canonicalize_element_type_str('i1'), 'bool')
+    self.assertEqual(schema_lib.canonicalize_element_type_str('bool'), 'bool')
+    self.assertEqual(schema_lib.canonicalize_element_type_str('si1'), 'si1')
+    self.assertEqual(schema_lib.canonicalize_element_type_str('float'), 'f32')
+    self.assertEqual(schema_lib.canonicalize_element_type_str('int'), 'i64')
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str('complex<i1>'),
+        'complex<bool>',
+    )
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str('quantized<i8, f32>'),
+        'quantized<i8, f32>',
+    )
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str('!quant.uniform<u8:f32, 0.1>'),
+        'quantized<ui8, f32>',
+    )
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str('!quant.uniform<u8:f32>'),
+        'quantized<ui8, f32>',
+    )
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str(
+            '!quant.uniform<i8:f32, 0.1:0>'
+        ),
+        'quantized<si8, f32>',
+    )
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str('!quant.uniform<malformed>'),
+        'quantized',
+    )
+    self.assertEqual(
+        schema_lib.resolve_element_type_str(
+            '!quant.uniform<i8:f32, 0.1>', ('quantized<si8, f32>',)
+        ),
+        'quantized<si8, f32>',
+    )
+    self.assertEqual(
+        schema_lib.resolve_element_type_str(
+            '!quant.uniform<i8:f32, 0.1>', ('quantized<i8, f32>',)
+        ),
+        'quantized<i8, f32>',
+    )
+    self.assertEqual(
+        schema_lib.resolve_element_type_str(
+            'quantized<i8, f32>', ('quantized<si8, f32>',)
+        ),
+        'quantized<i8, f32>',
+    )
 
 
 if __name__ == '__main__':

@@ -228,6 +228,77 @@ def get_cpp_type_name(emitter: Any, ir_t: ir.Type) -> str:
   raise ValueError(f'Unsupported type for C++ type name: {type_str}')
 
 
+def collect_struct_parents(module: ir.Module) -> dict[str, str | None]:
+  """Maps each `clover.declare_struct` symbol name in `module` to its parent."""
+  parents: dict[str, str | None] = {}
+  for op in module.body.operations:
+    raw_op = op.operation if hasattr(op, 'operation') else op
+    if (
+        isinstance(raw_op, ir.Operation)
+        and raw_op.name == 'clover.declare_struct'
+        and 'sym_name' in raw_op.attributes
+    ):
+      sym_name = ir.StringAttr(raw_op.attributes['sym_name']).value
+      parent = (
+          ir.StringAttr(raw_op.attributes['parent']).value
+          if 'parent' in raw_op.attributes
+          else None
+      )
+      parents[sym_name] = parent
+  return parents
+
+
+def struct_ancestors(
+    emitter_or_parents: Any, struct_name: str
+) -> tuple[str, ...]:
+  """Returns `(struct_name, parent, ...)` from emitter metadata or parent map."""
+  if isinstance(emitter_or_parents, Mapping):
+    parent_map = emitter_or_parents
+    metadata = None
+  else:
+    parent_map = None
+    metadata = getattr(emitter_or_parents, 'struct_metadata', None)
+  chain: list[str] = []
+  seen: set[str] = set()
+  cur: str | None = struct_name
+  while cur is not None and cur not in seen:
+    seen.add(cur)
+    chain.append(cur)
+    if parent_map is not None:
+      cur = parent_map.get(cur)
+    else:
+      meta = metadata.get(cur) if isinstance(metadata, Mapping) else None
+      cur = getattr(meta, 'parent', None)
+  return tuple(chain)
+
+
+# Built-in MLIR value structs mapped to `(cpp_mlir_type, singular_desc,
+# plural_desc)`.
+# TODO: Replace this built-in table once Clover supports
+# dialect-defined MLIR value types and interfaces directly.
+BUILTIN_VALUE_STRUCT_MLIR_TYPES: Mapping[str, tuple[str, str, str]] = {
+    'shaped': ('mlir::ShapedType', 'a shaped type', 'shaped types'),
+    'tensor': ('mlir::TensorType', 'a tensor', 'tensors'),
+}
+
+
+def lookup_value_struct_mlir_type(
+    emitter_or_parents: Any, struct_name: str
+) -> tuple[str, str, str] | None:
+  """Returns `(cpp_type, singular_desc, plural_desc)` for a value struct."""
+  for ancestor in struct_ancestors(emitter_or_parents, struct_name):
+    if ancestor in BUILTIN_VALUE_STRUCT_MLIR_TYPES:
+      return BUILTIN_VALUE_STRUCT_MLIR_TYPES[ancestor]
+  return None
+
+
+def is_value_struct_name(emitter_or_parents: Any, struct_name: str) -> bool:
+  """Returns whether `struct_name` lowers to `mlir::Value` (not an op class)."""
+  return (
+      lookup_value_struct_mlir_type(emitter_or_parents, struct_name) is not None
+  )
+
+
 def map_ast_type(emitter: Any, ast_t: types_mod.Type) -> ir.Type:
   """Maps a Clover AST type to its corresponding EmitC/C++ type."""
   if isinstance(ast_t, types_mod.StringType):
@@ -271,7 +342,7 @@ def map_ast_type(emitter: Any, ast_t: types_mod.Type) -> ir.Type:
     return ir.Type.parse(f'!emitc.opaque<"std::vector<{cpp_name}>">')
   elif isinstance(ast_t, types_mod.TypeRef):
     name = ast_t.name_val
-    if name in ('Tensor', 'tensor'):
+    if is_value_struct_name(emitter, name):
       val_name = qualify_cpp_name(emitter, 'mlir::Value')
       return ir.Type.parse(f'!emitc.opaque<"{val_name}">')
     cpp_name = qualify_symbol(emitter, name)

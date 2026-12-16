@@ -86,6 +86,50 @@ class NarrowingTest(absltest.TestCase):
     si32 = types_mod.IntegerType(32, signed=True)
     self.assertEqual(narrowing.narrow_type(general_int, si32), si32)
 
+  def test_narrow_type_preserves_struct_parent_and_inherited_members(self):
+    opt_shape = types_mod.OptionalType(
+        types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    )
+    ranked_shape = types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    shaped = types_mod.StructType(
+        name='shaped',
+        members={'element_type': types_mod.TypeMetaType(), 'shape': opt_shape},
+    )
+    tensor = types_mod.StructType(name='tensor', parent=shaped)
+
+    # Narrowing an inherited member on a subtype keeps its parent link.
+    narrowed_tensor = narrowing.narrow_type(
+        tensor, types_mod.StructType(name='', members={'shape': ranked_shape})
+    )
+    self.assertIsInstance(narrowed_tensor, types_mod.StructType)
+    assert isinstance(narrowed_tensor, types_mod.StructType)
+    self.assertTrue(narrowed_tensor.is_subtype_of(shaped))
+    self.assertEqual(narrowed_tensor.get_member('shape'), ranked_shape)
+    self.assertEqual(
+        narrowed_tensor.get_member('element_type'), types_mod.TypeMetaType()
+    )
+
+    # Narrowing supertype -> subtype preserves already-narrowed member types.
+    narrowed_shaped = narrowing.narrow_type(
+        shaped, types_mod.StructType(name='', members={'shape': ranked_shape})
+    )
+    refined_to_tensor = narrowing.narrow_type(narrowed_shaped, tensor)
+    self.assertIsInstance(refined_to_tensor, types_mod.StructType)
+    assert isinstance(refined_to_tensor, types_mod.StructType)
+    self.assertEqual(refined_to_tensor.mnemonic(), 'tensor')
+    self.assertTrue(refined_to_tensor.is_subtype_of(shaped))
+    self.assertEqual(refined_to_tensor.get_member('shape'), ranked_shape)
+
+    # Interprocedural narrowing from a supertype helper (e.g.
+    # `is_ranked_shaped(self.output)` where `output: tensor`) propagates
+    # narrowed supertype members onto the subtype without widening it.
+    narrowed_from_super = narrowing.narrow_type(tensor, narrowed_shaped)
+    self.assertIsInstance(narrowed_from_super, types_mod.StructType)
+    assert isinstance(narrowed_from_super, types_mod.StructType)
+    self.assertEqual(narrowed_from_super.mnemonic(), 'tensor')
+    self.assertTrue(narrowed_from_super.is_subtype_of(shaped))
+    self.assertEqual(narrowed_from_super.get_member('shape'), ranked_shape)
+
   def test_update_type_name(self):
     scope = scope_mod.Scope(parent=None)
     scope.add_symbol(

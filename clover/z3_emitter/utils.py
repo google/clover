@@ -13,7 +13,7 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-"""General utilties for the Z3 emitter without a better home."""
+"""General utilities for the Z3 emitter without a better home."""
 
 from collections.abc import Sequence
 from typing import Any
@@ -21,6 +21,7 @@ from typing import Any
 from clover import clover_attrs
 from clover import types as types_mod
 from clover import utils as clover_utils
+from clover.z3_emitter import proxies
 from clover.z3_emitter import types as z3_types
 from mlir import ir
 import z3
@@ -32,6 +33,9 @@ _BITWISE_KINDS = (
     clover_attrs.BinOpKind.BITOR,
     clover_attrs.BinOpKind.BITXOR,
 )
+# Internal Z3 datatype field carrying the runtime concrete struct type ID on
+# supertype structs (such as `shaped`) that have declared subtypes (`tensor`).
+SUBTAG_Z3_FIELD = '__clover_subtag'
 
 
 def bitwise(
@@ -257,10 +261,12 @@ def deconstruct_val(
 
   if sort == opaque_runtime_sort:
     for r_sort in registered_sorts:
-      if hasattr(r_sort, 'is_fn') and hasattr(r_sort, 'unwrap_fn'):
-        is_true = model.eval(r_sort.is_fn(val), model_completion=True)
+      is_fn = getattr(r_sort, 'direct_is_fn', getattr(r_sort, 'is_fn', None))
+      unwrap_fn = getattr(r_sort, 'unwrap_fn', None)
+      if is_fn is not None and unwrap_fn is not None:
+        is_true = model.eval(is_fn(val), model_completion=True)
         if z3.is_true(is_true):
-          unwrapped = model.eval(r_sort.unwrap_fn(val), model_completion=True)
+          unwrapped = model.eval(unwrap_fn(val), model_completion=True)
           return deconstruct_val(
               unwrapped,
               model,
@@ -290,6 +296,14 @@ def deconstruct_val(
         accessor = sort.accessor(0, idx)
         child_val = model.eval(accessor(val), model_completion=True)
         acc_name = accessor.name()
+        if acc_name == SUBTAG_Z3_FIELD:
+          if z3.is_int_value(child_val):
+            subtag_id = child_val.as_long()
+            for r_sort in registered_sorts:
+              if getattr(r_sort, 'type_id', None) == subtag_id:
+                struct_name = str(r_sort.name())
+                break
+          continue
         field_name = z3_to_clover_member_name(acc_name)
         fields[field_name] = deconstruct_val(
             child_val,
@@ -410,7 +424,11 @@ def format_value(val: Any) -> str:
       if isinstance(fields, dict):
         field_strs = []
         for k, v in fields.items():
-          if struct_name == 'tensor' and k == 'shape' and isinstance(v, list):
+          if (
+              struct_name in ('shaped', 'tensor')
+              and k == 'shape'
+              and isinstance(v, list)
+          ):
             # Spell `kDynamic` as MLIR does (`tensor<?x4xi8>`), not `INT64_MIN`.
             formatted_v = (
                 '['
@@ -474,6 +492,24 @@ def get_seq_sentinel(elem_sort: z3.SortRef) -> z3.ExprRef:
   if key not in _SEQ_SENTINELS:
     _SEQ_SENTINELS[key] = z3.Const(f'__seq_sentinel_{elem_sort}', elem_sort)
   return _SEQ_SENTINELS[key]
+
+
+def get_subtag(sort: Any, val: z3.ExprRef) -> z3.ExprRef:
+  """Returns the runtime subtag expression for a supertype struct `val`.
+
+  Beta-reduces when `val` is a direct constructor application of `sort` so
+  constant subtags (e.g. from upcasting a `tensor` to `shaped`) fold away
+  without introducing accessor-of-constructor terms.
+
+  Args:
+    sort: The registered supertype `z3.DatatypeSortRef` carrying
+      `subtag_accessor`.
+    val: A Z3 expression of `sort`.
+
+  Returns:
+    The integer Z3 expression representing the runtime concrete type ID.
+  """
+  return proxies.beta_reduce_accessor(sort, val, sort.subtag_accessor)
 
 
 def python_mod(lhs: Any, rhs: Any) -> Any:
@@ -584,6 +620,20 @@ def seq_nth(sequence: Any, index: Any) -> Any:
   return ext[safe_index]
 
 
+def set_random_seed(solver: z3.Solver, seed: int) -> None:
+  """Configures `solver`'s `random_seed` from an arbitrary-width integer `seed`.
+
+  Z3's `random_seed` parameter is an unsigned 32-bit integer, so wider (such as
+  64-bit) or negative Python seeds are folded via `to_z3_uint32_seed` before
+  calling `solver.set('random_seed', ...)`.
+
+  Args:
+    solver: The Z3 solver to configure.
+    seed: Arbitrary Python integer seed.
+  """
+  solver.set('random_seed', to_z3_uint32_seed(seed))
+
+
 def set_rlimit(solver: z3.Solver, rlimit: int) -> None:
   """Bounds `solver` by the deterministic resource limit `rlimit`.
 
@@ -610,6 +660,77 @@ def set_rlimit(solver: z3.Solver, rlimit: int) -> None:
 def string_from_attr(op: ir.Operation, attr_name: str) -> str:
   """Returns the string value of the given attribute, or None if it doesn't exist."""
   return ir.StringAttr(op.attributes[attr_name]).value
+
+
+def subtag_matches_sort(
+    supertype_sort: Any, val: z3.ExprRef, target_sort: Any
+) -> z3.BoolRef:
+  """Returns the predicate that `val`'s subtag falls in `target_sort`'s subtree.
+
+  Constant-folds when `get_subtag(supertype_sort, val)` is a literal integer
+  (for example, after upcasting a concrete subtype to its supertype).
+
+  Args:
+    supertype_sort: Registered supertype `z3.DatatypeSortRef` carrying
+      `subtag_accessor`.
+    val: A Z3 expression of `supertype_sort`.
+    target_sort: Registered sort whose `type_id` subtree to match.
+
+  Returns:
+    A Z3 boolean expression asserting `val`'s runtime subtag belongs to
+    `subtree_type_ids(target_sort)`, or `z3.BoolVal(False)` if empty.
+  """
+  target_ids = subtree_type_ids(target_sort)
+  if not target_ids:
+    return z3.BoolVal(False)
+  subtag = get_subtag(supertype_sort, val)
+  if isinstance(subtag, z3.IntNumRef):
+    return z3.BoolVal(subtag.as_long() in target_ids)
+  if len(target_ids) == 1:
+    return subtag == target_ids[0]
+  return z3.Or(*(subtag == tid for tid in target_ids))
+
+
+def subtree_type_ids(sort: Any) -> tuple[int, ...]:
+  """Returns `sort.type_id` followed by all descendant sort type IDs."""
+  ids: list[int] = []
+  tid = getattr(sort, 'type_id', None)
+  if tid is not None:
+    ids.append(tid)
+  for child in getattr(sort, 'child_sorts', ()):
+    ids.extend(subtree_type_ids(child))
+  return tuple(ids)
+
+
+def to_z3_uint32_seed(seed: int) -> int:
+  """Maps an arbitrary-width integer seed into Z3's unsigned 32-bit range.
+
+  Values already in `[0, 2**32)` are returned unchanged so existing 32-bit
+  seeds keep identical solver behavior. Wider or negative seeds are mixed in
+  32-bit chunks so high-order bits still perturb Z3's internal PRNG without
+  canceling symmetric bit patterns.
+
+  Args:
+    seed: Arbitrary Python integer seed.
+
+  Returns:
+    Integer in `[0, 2**32 - 1]` suitable for Z3's `random_seed` parameter.
+  """
+  uint32_mask = 0xFFFFFFFF
+  if 0 <= seed <= uint32_mask:
+    return seed
+  if seed < 0:
+    bit_width = max(64, ((seed.bit_length() + 31) // 32) * 32)
+    seed &= (1 << bit_width) - 1
+  # Golden-ratio odd multiplier used to mix 32-bit chunks into uint32.
+  seed_fold_multiplier = 0x9E3779B1
+  folded = 0
+  while seed:
+    folded = ((folded * seed_fold_multiplier) & uint32_mask) ^ (
+        seed & uint32_mask
+    )
+    seed >>= 32
+  return folded
 
 
 def z3_to_clover_member_name(name: str) -> str:

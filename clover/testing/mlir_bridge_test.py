@@ -618,6 +618,32 @@ class MlirBridgeTest(absltest.TestCase):
     self.assertEqual(pack_bounds['len(output.shape)'], 5)
     self.assertEqual(pack_bounds['axis'], 12)
 
+    list_attr_ir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.PadAttrOp",
+        members = [
+          {name = "input", ods_operand_index = 0 : i64, type = !clover.typeref<tensor>},
+          {name = "output", ods_result_index = 0 : i64, type = !clover.typeref<tensor>},
+          {name = "paddings", type = !clover.list<i32>},
+          {name = "axes", type = !clover.list<i32>}
+        ]
+      } : () -> ()
+    }
+    """
+    list_cfg = mlir_bridge.DialectBridgeConfig(
+        list_attr_max_lens={('test.PadAttrOp', 'paddings'): 10}
+    )
+    list_bounds = mlir_bridge.derive_sampler_bounds(
+        list_attr_ir,
+        'test.PadAttrOp',
+        config=list_cfg,
+        max_rank=5,
+        max_seq_len=5,
+    )
+    self.assertEqual(list_bounds['len(paddings)'], 10)
+    self.assertEqual(list_bounds['len(axes)'], 5)
+
   def test_dialect_bridge_config_formatting_hooks(self):
     """Verifies `enum_attr_prefixes`, `pair_matrix_attrs`, & `elem_type_overrides`."""
     ir_text = """
@@ -993,7 +1019,15 @@ class MlirBridgeTest(absltest.TestCase):
         ('qui8', 'u8', 'ui8'),
         ('qui16', 'u16', 'ui16'),
         ('qui32', 'u32', 'ui32'),
+        ('quantized<ui8, f32>', 'u8', 'ui8'),
+        ('quantized<si8, f32>', 'i8', 'i8'),
+        ('quantized<i8, f32>', 'i8', 'i8'),
+        ('quantized<ui16, f32>', 'u16', 'ui16'),
+        ('quantized<f32, f32>', 'i8', 'i8'),
     )
+    self.assertIsNone(mlir_bridge._parse_parameterized_quant('quantized<bad>'))
+    self.assertEqual(mlir_bridge._parse_quant_storage('ui_bad'), ('i8', 'i8'))
+    self.assertEqual(mlir_bridge._parse_quant_storage('x8'), ('i8', 'i8'))
     for clover_q, q_store, attr_int in quant_cases:
       with self.subTest(clover_q=clover_q):
         res = sampler.SampleResult(
@@ -1102,6 +1136,78 @@ class MlirBridgeTest(absltest.TestCase):
     self.assertEqual(attrs['raw_si64'], 'dense<[-1, 8]> : tensor<2xi64>')
     self.assertEqual(attrs['signed_dense'], 'dense<[-1, 8]> : tensor<2xsi64>')
 
+  def test_array_and_dense_array_attr_formatting(self):
+    """Formats `::mlir::ArrayAttr` and all built-in `Dense*ArrayAttr` kinds."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.AllArrayAttrsOp",
+        members = [
+          {name = "perm_i64", type = !clover.list<i64>,
+           cpp_type = "::mlir::ArrayAttr"},
+          {name = "perm_si32", type = !clover.list<si32>,
+           cpp_type = "::mlir::ArrayAttr"},
+          {name = "empty_perm", type = !clover.list<i64>,
+           cpp_type = "::mlir::ArrayAttr"},
+          {name = "dense_bool", type = !clover.list<i1>,
+           cpp_type = "::mlir::DenseBoolArrayAttr"},
+          {name = "empty_bool", type = !clover.list<i1>,
+           cpp_type = "::mlir::DenseBoolArrayAttr"},
+          {name = "dense_i8", type = !clover.list<i8>,
+           cpp_type = "::mlir::DenseI8ArrayAttr"},
+          {name = "dense_i16", type = !clover.list<i16>,
+           cpp_type = "::mlir::DenseI16ArrayAttr"},
+          {name = "dense_f32", type = !clover.list<f32>,
+           cpp_type = "::mlir::DenseF32ArrayAttr"},
+          {name = "dense_f64", type = !clover.list<f64>,
+           cpp_type = "::mlir::DenseF64ArrayAttr"},
+          {name = "empty_f32", type = !clover.list<f32>,
+           cpp_type = "::mlir::DenseF32ArrayAttr"}
+        ]
+      } : () -> ()
+    }
+    """
+    sample = {
+        'perm_i64': [1, -2],
+        'perm_si32': [-3, 4],
+        'empty_perm': [],
+        'dense_bool': [True, False],
+        'empty_bool': [],
+        'dense_i8': [-200, 200],
+        'dense_i16': [-40000, 40000],
+        'dense_f32': [1.5, -2.25],
+        'dense_f64': [0.5, float('inf')],
+        'empty_f32': [],
+    }
+    spec = mlir_bridge.sample_to_mlir_spec(
+        ir_text, sample, clover_op_name='test.AllArrayAttrsOp'
+    )
+    attrs = spec.attributes
+    self.assertEqual(attrs['perm_i64'], '[1 : i64, -2 : i64]')
+    self.assertEqual(attrs['perm_si32'], '[-3 : si32, 4 : si32]')
+    self.assertEqual(attrs['empty_perm'], '[]')
+    self.assertEqual(attrs['dense_bool'], 'array<i1: true, false>')
+    self.assertEqual(attrs['empty_bool'], 'array<i1>')
+    self.assertEqual(attrs['dense_i8'], 'array<i8: -128, 127>')
+    self.assertEqual(attrs['dense_i16'], 'array<i16: -32768, 32767>')
+    self.assertEqual(attrs['empty_f32'], 'array<f32>')
+    # Every formatted attribute parses back cleanly with MLIR's parser.
+    for name, lit in attrs.items():
+      parsed = ir.Attribute.parse(lit, self.ctx)
+      self.assertIsNotNone(parsed, f'{name} failed to parse: {lit}')
+    self.assertIsInstance(
+        ir.Attribute.parse(attrs['perm_i64'], self.ctx), ir.ArrayAttr
+    )
+    self.assertIsInstance(
+        ir.Attribute.parse(attrs['dense_bool'], self.ctx), ir.DenseBoolArrayAttr
+    )
+    self.assertIsInstance(
+        ir.Attribute.parse(attrs['dense_f32'], self.ctx), ir.DenseF32ArrayAttr
+    )
+    self.assertIsInstance(
+        ir.Attribute.parse(attrs['dense_f64'], self.ctx), ir.DenseF64ArrayAttr
+    )
+
   def test_zero_result_formatting(self):
     spec = mlir_bridge.MlirOpSpec(
         clover_op_name='test.SinkOp',
@@ -1117,6 +1223,128 @@ class MlirBridgeTest(absltest.TestCase):
         func_text,
     )
     self.assertIn('func.return\n  }', func_text)
+
+  def test_format_non_tensor_shaped_as_memref(self):
+    """Renders non-tensor `shaped` samples as valid MLIR `memref<...>` types."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.ShapedBridgeOp",
+        has_operand_segments = true,
+        members = [
+          {name = "static_in", ods_operand_index = 0 : i64, type = !clover.runtime_type},
+          {name = "dyn_in", ods_operand_index = 1 : i64, type = !clover.runtime_type},
+          {name = "scalar_in", ods_operand_index = 2 : i64, type = !clover.runtime_type},
+          {name = "unranked_in", ods_operand_index = 3 : i64, type = !clover.runtime_type},
+          {name = "complex_in", ods_operand_index = 4 : i64, type = !clover.runtime_type},
+          {name = "opt_absent", ods_operand_index = 5 : i64, is_optional = true, type = !clover.optional<!clover.runtime_type>},
+          {name = "out", ods_result_index = 0 : i64, type = !clover.runtime_type}
+        ]
+      } : () -> ()
+    }
+    """
+    sample = {
+        'static_in': {'shaped': {'element_type': 'i32', 'shape': [2, 3]}},
+        'dyn_in': {
+            'shaped': {
+                'element_type': 'f32',
+                'shape': [2, clover_utils.DYNAMIC_DIM],
+            }
+        },
+        'scalar_in': {'shaped': {'element_type': 'f32', 'shape': []}},
+        'unranked_in': {'shaped': {'element_type': 'f32', 'shape': None}},
+        'complex_in': {
+            'shaped': {'element_type': 'complex<f32>', 'shape': [4]}
+        },
+        'opt_absent': {'shaped': None},
+        'out': {'tensor': {'element_type': 'f32', 'shape': [2, 3]}},
+        'constant_int_0': 1,
+    }
+    spec = mlir_bridge.sample_to_mlir_spec(
+        ir_text,
+        sample,
+        clover_op_name='test.ShapedBridgeOp',
+        constant_operand_sources={
+            'constant_int_0': z3_types.ConstantOperandSource(
+                z3_types.ConstantOperandKind.INT, 'static_in'
+            )
+        },
+    )
+    self.assertEqual(
+        spec.operand_type_strings,
+        (
+            'memref<2x3xi32>',
+            'memref<2x?xf32>',
+            'memref<f32>',
+            'memref<*xf32>',
+            'memref<4xcomplex<f32>>',
+        ),
+    )
+    self.assertEqual(spec.result_type_strings, ('tensor<2x3xf32>',))
+    # Constant materialization (`dense<...> : tensor<...>`) is skipped for
+    # non-tensor `shaped` (`memref<...>`) operands.
+    self.assertEmpty(spec.constant_operands)
+    parsed = ir.Module.parse(spec.to_mlir_func(), self.ctx)
+    self.assertIsNotNone(parsed)
+
+    # Quantized element types cannot be rendered faithfully as MLIR `memref`.
+    quant_sample = dict(sample)
+    quant_sample['complex_in'] = {
+        'shaped': {'element_type': 'qi8', 'shape': [4]}
+    }
+    with self.assertRaisesRegex(
+        ValueError, 'Cannot render quantized element type'
+    ):
+      mlir_bridge.sample_to_mlir_spec(
+          ir_text, quant_sample, clover_op_name='test.ShapedBridgeOp'
+      )
+
+  def test_default_and_derive_bounds_for_shaped_operand(self):
+    """Populates rank and dimension bounds for `shaped` and `list<shaped>`."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "shaped",
+        members = [
+          {name = "shape", type = !clover.optional<!clover.list<i64>>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_enum"() {
+        sym_name = "my_reshaped_attr",
+        values = ["A", "B"]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.ShapedBoundsOp",
+        members = [
+          {name = "inp", ods_operand_index = 0 : i64, type = !clover.typeref<shaped>},
+          {name = "extras", ods_operand_index = 1 : i64, is_variadic = true, type = !clover.list<!clover.typeref<shaped>>},
+          {name = "out", ods_result_index = 0 : i64, type = !clover.typeref<shaped>},
+          {name = "cfg", type = !clover.typeref<my_reshaped_attr>}
+        ]
+      } : () -> ()
+    }
+    """
+    def_bounds = mlir_bridge.default_bounds(
+        ir_text, 'test.ShapedBoundsOp', max_rank=4, max_int_attr=16
+    )
+    self.assertEqual(def_bounds['len(inp.shape)'], 4)
+    self.assertEqual(def_bounds['max(inp.shape)'], 16)
+    self.assertEqual(def_bounds['len(extras.shape)'], 3)
+    self.assertEqual(def_bounds['len(out.shape)'], 4)
+    self.assertNotIn('len(cfg.shape)', def_bounds)
+    self.assertNotIn('max(cfg.shape)', def_bounds)
+
+    derived = mlir_bridge.derive_sampler_bounds(
+        ir_text, 'test.ShapedBoundsOp', max_rank=5, max_dim=8
+    )
+    self.assertEqual(derived['len(inp.shape)'], 4)
+    self.assertEqual(derived['max(inp.shape)'], 8)
+    self.assertEqual(derived['len(extras.shape)'], 4)
+    self.assertEqual(derived['len(out.shape)'], 4)
+    self.assertNotIn('len(cfg.shape)', derived)
+    self.assertNotIn('max(cfg.shape)', derived)
 
 
 if __name__ == '__main__':

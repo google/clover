@@ -8,7 +8,8 @@ say which disagreements are expected.
 
 ## Pipeline
 
-1.  **Corpus generation** (`diff_corpus_gen_main.py`, run by the
+1.  **Corpus generation** (`diff_corpus_gen_main.py`, with helper modules
+    `corpus_io.py`, `boundary_probes.py`, and `harness_codegen.py`, run by the
     `clover_differential_test` genrule in
     `testing/differential/build_defs.bzl`). For each op in the compiled
     `.clover.mlir`, Z3 (`z3_emitter`, `sampler`) produces:
@@ -61,28 +62,18 @@ every fault record Clover must reject, with the assert's message as a substring.
 "Upstream" below means `mlir::verify`; for `runtime-constraint` it also includes
 the dialect runtime constraints.
 
-| Kind                     | Upstream must  | Upstream    | Corpus / runner   |
-:                          :                : substring   :                   :
-:                          :                : checked     :                   :
-| :----------------------- | :------------- | :---------- | :---------------- |
-| *(none)*                 | reject         | yes         | upstream-enforced |
-| `truncated-diagnostic`   | reject         | yes         | upstream-enforced |
-:                          :                : (Clover's   :                   :
-:                          :                : message, a  :                   :
-:                          :                : truncation  :                   :
-:                          :                : of          :                   :
-:                          :                : upstream's) :                   :
-| `runtime-constraint`     | reject (verify | yes, in     | upstream-enforced |
-:                          : or runtime)    : either      :                   :
-:                          :                : diagnostic  :                   :
-| `stricter-than-upstream` | accept         | no          | Clover-only       |
-:                          : (single-fault) :             :                   :
-| `kernel-derived`         | anything       | no          | Clover-only       |
-| `upstream-quirk`         | anything       | no          | upstream-enforced |
-:                          :                :             : in spec mutation  :
-| `upstream-crash`         | anything       | no          | Clover-only       |
-| `sampler-unviolable`     | n/a: no fault  | n/a         | must be           |
-:                          : record         :             : unviolable        :
+<!-- mdformat off(reason: preserve standard GFM table rendering) -->
+| Kind | Upstream must | Upstream substring checked | Corpus / runner |
+| :--- | :--- | :--- | :--- |
+| *(none)* | reject | yes | upstream-enforced |
+| `truncated-diagnostic` | reject | yes (Clover's message, a truncation of upstream's) | upstream-enforced |
+| `runtime-constraint` | reject (verify or runtime) | yes, in either diagnostic | upstream-enforced |
+| `stricter-than-upstream` | accept (single-fault) | no | Clover-only |
+| `kernel-derived` | anything | no | Clover-only |
+| `upstream-quirk` | anything | no | upstream-enforced in spec mutation |
+| `upstream-crash` | skipped (not invoked) | no | Clover-only |
+| `sampler-unviolable` | n/a: no fault record | n/a | must be unviolable |
+<!-- mdformat on -->
 
 A `stricter-than-upstream` single-fault record that upstream rejects fails as
 `contradictory_stricter_than_upstream_marker`: the marker is wrong. A
@@ -90,9 +81,10 @@ A `stricter-than-upstream` single-fault record that upstream rejects fails as
 
 ### Examples
 
-**`truncated-diagnostic`**: `dialects/tfl/tfl_ops.clover:1040`. Upstream's
-`AreCastCompatible` diagnostic ends with a constructed type that Clover omits,
-so Clover's message is a truncation that upstream's diagnostic contains:
+**`truncated-diagnostic`**: `examples/tfl/tfl_ops.clover` (`ReshapeOp`,
+`FINDINGS_TFL #20`). Upstream's `AreCastCompatible` diagnostic ends with a
+constructed type that Clover omits, so Clover's message is a truncation that
+upstream's diagnostic contains:
 
 ```python
 # clover: truncated-diagnostic(FINDINGS_TFL #20)
@@ -102,9 +94,9 @@ assert tfl_helpers.same_or_quantized_element_types(
     ' with expected type')
 ```
 
-**`runtime-constraint`**: `dialects/tfl/tfl_ops.clover:965`. `tfl.reshape`'s shape
-operand dtype; the harness accepts a rejection from either upstream verify or
-`VerifyTflRuntimeConstraints`:
+**`runtime-constraint`**: `examples/tfl/tfl_ops.clover` (`ReshapeOp`,
+`FINDINGS_TFL #2`). `tfl.reshape`'s shape operand dtype; the harness accepts a
+rejection from either upstream verify or `VerifyTflRuntimeConstraints`:
 
 ```python
 # clover: runtime-constraint(FINDINGS_TFL #2)
@@ -112,18 +104,18 @@ assert self.shape.element_type == i32, (
     'operand #1 must be tensor of 32-bit signless integer values')
 ```
 
-**`stricter-than-upstream`**: `test/e2e_ops.clover:16`. Upstream's
-`IntNonNegative` confinement accepts 101; Clover caps the value at 100, so
-upstream must accept the single-fault record:
+**`stricter-than-upstream`**: `test/e2e_ops.clover` (`ConfinedOp`,
+`FINDINGS_TEST #1`). Upstream's `IntNonNegative` confinement accepts 101;
+Clover caps the value at 100, so upstream must accept the single-fault record:
 
 ```python
 # clover: stricter-than-upstream(FINDINGS_TEST #1)
 assert self.non_neg <= e2e_helpers.MAX_CONFINED_VALUE, 'non_neg exceeds 100'
 ```
 
-**`kernel-derived`**: `dialects/tfl/tfl_ops.clover:766`. The TFLite pad kernel's
-`Prepare` rejects paddings whose second dimension is not 2; upstream verify may
-or may not:
+**`kernel-derived`**: `examples/tfl/tfl_ops.clover` (`PadOp`,
+`FINDINGS_TFL #21`). The TFLite pad kernel's `Prepare` rejects paddings whose
+second dimension is not 2; upstream verify may or may not:
 
 ```python
 # clover: kernel-derived(FINDINGS_TFL #21)
@@ -131,9 +123,10 @@ assert tfl_helpers.padding_second_dim_is_2(self.padding), (
     'paddings second dimension must be 2 (from TFLite kernel Prepare)')
 ```
 
-**`sampler-unviolable`**: `dialects/tfl/tfl_ops.clover:786`. Constant operands are
-sampled with static shapes, so the paddings count always equals `2 * rank`; the
-site gets no fault record, and the hand-written C++ tests cover it:
+**`sampler-unviolable`**: `examples/tfl/tfl_ops.clover` (`PadOp`,
+`FINDINGS_TFL #21`). Constant operands are sampled with static shapes, so the
+paddings count always equals `2 * rank`; the site gets no fault record, and the
+hand-written C++ tests cover it:
 
 ```python
 # clover: sampler-unviolable(FINDINGS_TFL #21)
@@ -142,15 +135,19 @@ assert len(pad_vals) == 2 * len(self.input.shape), (
     ' kernel Prepare)')
 ```
 
-**`upstream-quirk`, `upstream-crash`**: no current uses. They mark asserts where
-upstream verify behaves non-standardly (quirk) or crashes on the invalid input
-(crash); the harness then checks only that Clover rejects. For example, a guard
-Clover needs because upstream would dereference a missing operand:
+**`upstream-crash`**: `examples/mlir_tensor/tensor_ops.clover:133` (`ConcatOp`,
+`FINDINGS_TENSOR #1`). Upstream `tensor.ConcatOp::verify()` omits `dim < 0` and
+crashes out-of-bounds in `getDimSize(dim)`; the harness skips invoking upstream
+`mlir::verify` and runtime constraints so the binary does not abort, checking
+only that Clover rejects:
 
 ```python
-# clover: upstream-crash(FINDINGS_TFL #N)
-assert self.bias is not None, 'bias must be present'
+# clover: upstream-crash(FINDINGS_TENSOR #1)
+assert self.dim >= 0, 'concatenation dim must be non-negative'
 ```
+
+**`upstream-quirk`**: no current uses. Marks asserts where upstream verify
+behaves non-standardly and the harness checks only that Clover rejects.
 
 ## Determinism
 
@@ -195,12 +192,14 @@ from BUILD:
     `op_handwritten_binaries` / `diff_configs` / `seed_corpora`. No edits to
     `mutation_runner.py` or `mutation_targets.py` are needed.
 
-In-tree examples: `test/BUILD` (`::mlir::test::TestDialect`),
-`testing/differential/BUILD` (core e2e `clover_mutation_runner`), and
-`dialects/tfl/BUILD` (`::mlir::TFL::TensorFlowLiteDialect` and TFL/combined
-runners where present).
-*(Note: the illustrative `dialects/tfl` package referenced in this document is
-not yet included in the open-source release.)*
+In-tree examples: `examples/mlir_tensor/BUILD` (`::mlir::tensor::TensorDialect`,
+`tensor_ops_diff_test`, and `tensor_ops_z3_test`), `test/BUILD`
+(`::mlir::test::TestDialect`), `testing/differential/BUILD` (core e2e
+`clover_mutation_runner`), and—in internal builds configured with TensorFlow—
+`dialects/tfl/BUILD` (`::mlir::TFL::TensorFlowLiteDialect` C++ differential and
+mutation targets; the standalone `examples/tfl` package ships the `.clover`
+specs, schema snapshot, and Python/Z3 tests without TensorFlow C++
+dependencies).
 
 ## Running the tests
 
@@ -216,19 +215,20 @@ bazel test --test_size_filters=small,medium --build_tests_only \
   -- //clover/...
 ```
 
-Run the full suite (`bazel test -- //clover/...`) once at
-the tip of a change.
+Run the full suite (`bazel test -- //clover/...`, plus
+`//examples/...` or `//...` in the standalone open-source
+layout) once at the tip of a change.
 
 ### Running the mutation tables (on demand)
 
 Mutation table runs (C++ and spec mutation) are an on-demand measurement rather
 than a CI gate: `//clover/testing/differential:mutation_runner`
 is a `testonly = True` binary defined with `clover_mutation_runner` covering the
-core `test/` ops, so default `bazel test //clover/...`
-invocations never run it (dialect-specific targets such as
-`dialects/tfl:mutation_runner` and `dialects/tfl:combined_mutation_runner` live
-in dialect `BUILD` files). The macro stages the `.clover.mlir` specs,
-`_mutable.cc` files, corpora, configs, seeds, and the mutable C++ binaries
+core `test/` ops, so default test runs never invoke it (dialect-specific
+targets such as `dialects/tfl:mutation_runner` and
+`dialects/tfl:combined_mutation_runner` live in dialect `BUILD` files). The
+macro stages the `.clover.mlir` specs, `_mutable.cc` files, corpora, configs,
+seeds, and the mutable C++ binaries
 (`op_generic_binaries` from `clover_mutable_differential_binary` and
 `op_handwritten_binaries` from `cc_binary(..., testonly = True)`) directly in
 `data` via `$(rootpath ...)`, so a single `-c opt` command builds and runs
@@ -248,11 +248,15 @@ operations.
 
 ## Layout
 
-Everything specific to the differential and Z3 harnesses (corpus generation,
-`divergence.py`, `diff_harness.{h,cc}`, `mutation_runner.py`, and the
-`clover_differential_test` / `clover_mutable_differential_binary` /
-`clover_mutation_runner` / `clover_z3_test` macros in `build_defs.bzl`) lives
-together in `testing/differential/`, layered on `testing/mlir_bridge.py`. Core
-Clover packages and shipped `emit_mutation_hooks = False` verifiers never
-depend on `testing/differential/`; only testonly `emit_mutation_hooks = True`
-builds add a `testing/differential:mutation_hook` dependency.
+Everything specific to the differential and Z3 harnesses (corpus generation in
+`diff_corpus_gen_main.py`, `corpus_io.py`, `boundary_probes.py`, and
+`harness_codegen.py`; config/divergence parsing in `diff_config.py` and
+`divergence.py`; the C++ harness in `diff_harness.{h,cc}` and
+`mutation_hook.h`; `z3_harness_main.py`; `mutation_runner.py` /
+`mutation_runner_main.py`; and the `clover_differential_test` /
+`clover_mutable_differential_binary` / `clover_mutation_runner` /
+`clover_z3_test` macros in `build_defs.bzl`) lives together in
+`testing/differential/`, layered on `testing/mlir_bridge.py`. Core Clover
+packages and shipped `emit_mutation_hooks = False` verifiers never depend on
+`testing/differential/`; only testonly `emit_mutation_hooks = True` builds add a
+`testing/differential:mutation_hook` dependency.

@@ -52,15 +52,14 @@ def _emit_bool_const(
   return c.result if isinstance(c, ir.OpView) else c
 
 
-def _is_optional_tensor_unwrap(
+def _is_optional_unwrap(
     op: ir.Operation | ir.OpView, scope: scope_mod.Scope | None
 ) -> bool:
-  """Returns whether `op` unwraps an `optional[tensor]` into a `tensor`.
+  """Returns whether `op` unwraps an `OptionalType` into its inner payload.
 
   Matches both `clover.get_instance_member(opt) {member_name = "value"}` on an
-  `!clover.optional<!clover.typeref<tensor>>` value and a narrowed access to a
-  struct member declared `optional[tensor]` (e.g. `self.mask` after
-  `self.mask is not None`).
+  `!clover.optional<T>` value and a narrowed access to a struct member declared
+  `optional[T]` (e.g. `self.mask` after `self.mask is not None`).
 
   Args:
     op: The op to inspect.
@@ -73,34 +72,38 @@ def _is_optional_tensor_unwrap(
     operand_type = types_mod.parse_clover_type(str(op.operands[0].type))
   except ValueError:
     return False
-  if not _is_tensor_typeref(result_type):
+  if isinstance(result_type, types_mod.OptionalType):
     return False
   if isinstance(operand_type, types_mod.OptionalType):
     return True
-  if scope is None or not isinstance(operand_type, types_mod.TypeRef):
+  if scope is None:
     return False
   member_name = ir.StringAttr(op.attributes['member_name']).value
-  struct_type = (
-      scope.get_type(operand_type.name_val)
-      if scope.has_type(operand_type.name_val)
-      else None
-  )
-  if not isinstance(struct_type, types_mod.StructType):
-    return False
-  member_type = struct_type.members.get(member_name)
-  return isinstance(member_type, types_mod.OptionalType) and (
-      _is_tensor_typeref(member_type.inner_type)
-  )
-
-
-def _is_tensor_typeref(clover_type: types_mod.Type) -> bool:
-  """Returns whether `clover_type` is (or refers to) the builtin `tensor`."""
-  if isinstance(clover_type, types_mod.TypeRef):
-    return clover_type.name_val in ('Tensor', 'tensor')
-  return (
-      isinstance(clover_type, types_mod.StructType)
-      and clover_type.mnemonic() == 'tensor'
-  )
+  if isinstance(operand_type, types_mod.TypeRef):
+    struct_type = (
+        scope.get_type(operand_type.name_val)
+        if scope.has_type(operand_type.name_val)
+        else None
+    )
+    if not isinstance(struct_type, types_mod.StructType):
+      return False
+    member_type = struct_type.transitive_members().get(member_name)
+    return isinstance(member_type, types_mod.OptionalType)
+  if isinstance(operand_type, (types_mod.RuntimeType, types_mod.AnyType)):
+    # Narrowed `runtime_type` / `Any` values keep `!clover.runtime_type` as
+    # their SSA type even after `isinstance(x, shaped)` (or another struct), so
+    # inspect in-scope structs to recognize narrowed accesses to optional
+    # members such as `.shape`.
+    curr: scope_mod.Scope | None = scope
+    while curr is not None:
+      for candidate in curr.types.values():
+        if not isinstance(candidate, types_mod.StructType):
+          continue
+        member_type = candidate.transitive_members().get(member_name)
+        if isinstance(member_type, types_mod.OptionalType):
+          return True
+      curr = curr.parent
+  return False
 
 
 def _resolve_constant_destructuring(
@@ -201,18 +204,18 @@ def block_has_fallible_op(
   """Returns True if block or any nested op contains a fallible op.
 
   Fallible ops must not run unless guarded (e.g. by short-circuiting `and` /
-  `or`): `clover.get_element` (bounds-checked) and unwraps of optional tensors
-  (an absent `Optional<...>` operand is a null `mlir::Value` in C++, so its
-  members must not be accessed).
+  `or`): `clover.get_element` (bounds-checked) and unwraps of optional values
+  (an absent `Optional<...>` operand or `std::optional<T>` must not be
+  dereferenced).
 
   Args:
     block: The block to inspect.
     scope: The scope resolving op struct types, used to recognize accesses to
-      narrowed `optional[tensor]` struct members. If None, only unwraps of
-      optional SSA values are recognized.
+      narrowed `optional[...]` struct members. If None, only unwraps of optional
+      SSA values are recognized.
   """
   for op in block.operations:
-    if op.name == 'clover.get_element' or _is_optional_tensor_unwrap(op, scope):
+    if op.name == 'clover.get_element' or _is_optional_unwrap(op, scope):
       return True
     for region in op.regions:
       if any(block_has_fallible_op(b, scope) for b in region.blocks):
@@ -709,11 +712,14 @@ def emit_if_exp(converter: Any, node: ast.IfExp) -> None:
       with converter.ctx.scope_guard(), converter.ctx.insertion_guard(block):
         narrowing.apply_narrowings(converter.scope, narrowings)
         resolved_branch = converter._visit_node(branch)
-        branch_val = narrowing.materialize_symbol_value(resolved_branch, loc)
-        scf.YieldOp([branch_val])
         branch_type = resolved_branch.type
         if isinstance(branch_type, types_mod.IntegerType):
           branch_type = types_mod.DEFAULT_INT_TYPE
+        branch_val = narrowing.materialize_symbol_value(resolved_branch, loc)
+        branch_val = value_resolver.coerce_struct_value(
+            branch_val, branch_type, converter.scope, loc
+        )
+        scf.YieldOp([branch_val])
         return branch_type
 
     then_block = dummy_op.regions[0].blocks.append()
@@ -773,10 +779,16 @@ def emit_runtime_for(
       cast(scope_mod.ResolvedNode, converter.scope.get_local_symbol(n))
       for n in carried_names
   ]
-  init_vals = [
-      narrowing.materialize_symbol_value(n, loc) for n in carried_nodes
-  ]
   init_types = [n.type for n in carried_nodes]
+  init_vals = [
+      value_resolver.coerce_struct_value(
+          narrowing.materialize_symbol_value(n, loc),
+          n.type,
+          converter.scope,
+          loc,
+      )
+      for n in carried_nodes
+  ]
 
   i64_t = ir.IntegerType.get_signless(64)
   for_op = scf.ForOp(
@@ -851,7 +863,12 @@ def emit_runtime_for(
             f'Type mismatch for loop-carried symbol {name}: '
             f'{final_node.type} vs {init_type} @ {loc}'
         )
-      yield_values.append(narrowing.materialize_symbol_value(final_node, loc))
+      yield_val = narrowing.materialize_symbol_value(final_node, loc)
+      yield_values.append(
+          value_resolver.coerce_struct_value(
+              yield_val, init_type, converter.scope, loc
+          )
+      )
     scf.YieldOp(yield_values, loc=loc)
     body_local_symbols = dict(body_scope.local_symbols)
 
@@ -1001,9 +1018,14 @@ def prepare_yields(
   loc = converter._get_location(node)
   result_types, yield_values_then, yield_values_else = [], [], []
 
-  def yield_val(b: ir.Block, r: scope_mod.ResolvedNode) -> ir.Value:
+  def yield_val(
+      b: ir.Block, r: scope_mod.ResolvedNode, target_type: types_mod.Type
+  ) -> ir.Value:
     with converter.ctx.insertion_guard(b):
-      return narrowing.materialize_symbol_value(r, loc)
+      val = narrowing.materialize_symbol_value(r, loc)
+      return value_resolver.coerce_struct_value(
+          val, target_type, converter.scope, loc, narrowed_type=r.type
+      )
 
   for s in leaked_symbols:
     then_node = then_symbols.get(s) or converter.scope.get_symbol(s)
@@ -1022,8 +1044,8 @@ def prepare_yields(
         else then_type
     )
     result_types.append(symbol_type.to_mlir_type())
-    yield_values_then.append(yield_val(then_block, then_node))
-    yield_values_else.append(yield_val(else_block, else_node))
+    yield_values_then.append(yield_val(then_block, then_node, symbol_type))
+    yield_values_else.append(yield_val(else_block, else_node, symbol_type))
 
   return result_types, yield_values_then, yield_values_else
 

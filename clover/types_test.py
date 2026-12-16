@@ -849,6 +849,102 @@ class TypesTest(absltest.TestCase):
         types.IntegerType(32),
     )
 
+  def test_struct_hierarchy_and_inherited_members(self):
+    shape_t = types.OptionalType(types.ListType(types.IntegerType()))
+    elem_t = types.TypeMetaType()
+    shaped = types.StructType(
+        'shaped',
+        members={'element_type': elem_t, 'shape': shape_t},
+    )
+    tensor = types.StructType('tensor', parent=shaped)
+    ranked_tensor = types.StructType(
+        'ranked_tensor',
+        members={'shape': types.ListType(types.IntegerType())},
+        parent=tensor,
+    )
+    unrelated = types.StructType('other')
+
+    # Ancestors & subtyping.
+    self.assertEqual(shaped.ancestors(), (shaped,))
+    self.assertEqual(tensor.ancestors(), (tensor, shaped))
+    self.assertEqual(ranked_tensor.ancestors(), (ranked_tensor, tensor, shaped))
+    self.assertTrue(shaped.is_subtype_of(shaped))
+    self.assertTrue(tensor.is_subtype_of(shaped))
+    self.assertTrue(ranked_tensor.is_subtype_of(shaped))
+    self.assertTrue(ranked_tensor.is_subtype_of(tensor))
+    self.assertFalse(shaped.is_subtype_of(tensor))
+    self.assertFalse(tensor.is_subtype_of(unrelated))
+    self.assertFalse(tensor.is_subtype_of(types.IntegerType(32)))
+
+    # describes() delegates to is_subtype_of().
+    self.assertTrue(shaped.describes(tensor))
+    self.assertTrue(shaped.describes(ranked_tensor))
+    self.assertTrue(types.StructType('shaped').describes(tensor))
+    self.assertFalse(tensor.describes(shaped))
+    self.assertFalse(types.StructType('').describes(tensor))
+
+    # Inherited members & child override.
+    self.assertTrue(tensor.has_member('shape'))
+    self.assertTrue(tensor.has_member('element_type'))
+    self.assertFalse(tensor.has_member('missing'))
+    self.assertEqual(tensor.get_member('shape'), shape_t)
+    self.assertEqual(tensor.get_member('element_type'), elem_t)
+    self.assertEqual(
+        ranked_tensor.get_member('shape'),
+        types.ListType(types.IntegerType()),
+    )
+    self.assertEqual(ranked_tensor.get_member('element_type'), elem_t)
+    self.assertEqual(
+        tensor.transitive_members(), {'element_type': elem_t, 'shape': shape_t}
+    )
+    self.assertTrue(ranked_tensor.has_ancestor('shaped'))
+    self.assertTrue(ranked_tensor.has_ancestor('tensor'))
+    self.assertFalse(unrelated.has_ancestor('shaped'))
+
+    # concretize() preserves parent hierarchy.
+    concrete_tensor = tensor.concretize()
+    self.assertIsNotNone(concrete_tensor.parent)
+    self.assertTrue(concrete_tensor.is_subtype_of(shaped))
+    self.assertEqual(
+        concrete_tensor.get_member('shape'),
+        types.OptionalType(types.ListType(types.DEFAULT_INT_TYPE)),
+    )
+
+    # Equality and hashing include parent.
+    bare_tensor = types.StructType('tensor')
+    self.assertNotEqual(tensor, bare_tensor)
+    self.assertEqual(tensor, types.StructType('tensor', parent=shaped))
+    self.assertEqual(
+        hash(tensor), hash(types.StructType('tensor', parent=shaped))
+    )
+
+    # Centralized `is_shaped_struct` helper and `with_members`.
+    self.assertTrue(types.is_shaped_struct(shaped))
+    self.assertTrue(types.is_shaped_struct(tensor))
+    self.assertTrue(types.is_shaped_struct(ranked_tensor))
+    self.assertTrue(types.is_shaped_struct(bare_tensor))
+    self.assertFalse(types.is_shaped_struct(unrelated))
+    self.assertFalse(types.is_shaped_struct(types.IntegerType(32)))
+    updated_tensor = tensor.with_members(
+        {'shape': types.ListType(types.IntegerType(64))}
+    )
+    self.assertEqual(updated_tensor.parent, shaped)
+    self.assertEqual(
+        updated_tensor.get_member('shape'),
+        types.ListType(types.IntegerType(64)),
+    )
+
+    # Container types (`list`, `optional`) are invariant in `StructType`
+    # identity.
+    self.assertFalse(types.ListType(shaped).describes(types.ListType(tensor)))
+    self.assertFalse(
+        types.OptionalType(shaped).describes(types.OptionalType(tensor))
+    )
+    self.assertTrue(types.ListType(shaped).describes(types.ListType(shaped)))
+    self.assertTrue(
+        types.OptionalType(tensor).describes(types.OptionalType(updated_tensor))
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

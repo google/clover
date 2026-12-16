@@ -15,6 +15,8 @@
 
 """Unit tests for `cpp_emitter/formatting.py`."""
 
+import types
+
 from absl.testing import absltest
 from mlir import ir
 from mlir.dialects import emitc  # pylint: disable=unused-import
@@ -406,6 +408,267 @@ class FormattingTest(absltest.TestCase):
     self.assertIn(r'os << \22?\22;', emitc_text)
     self.assertIn(r'os << \22x\22;', emitc_text)
     self.assertIn(r' << \22>\22;', emitc_text)
+
+  def test_extract_assert_note_info(self):
+    file_loc = ir.Location.file('dir/my_op.clover', 12, 4, self.ctx)
+    snippet_loc = ir.Location.name('assert x > 0', childLoc=file_loc)
+    self.assertEqual(
+        formatting.extract_assert_note_info(snippet_loc),
+        ('my_op.clover', 12, 4, 'assert x > 0'),
+    )
+
+    bare_loc = ir.Location.file('lib/stdlib.clover', 40, 3, self.ctx)
+    self.assertEqual(
+        formatting.extract_assert_note_info(bare_loc),
+        ('stdlib.clover', 40, 3, None),
+    )
+
+    unrelated_name = ir.Location.name('unrelated', context=self.ctx)
+    fused_with_unrelated = ir.Location.fused(
+        [unrelated_name, snippet_loc], context=self.ctx
+    )
+    self.assertEqual(
+        formatting.extract_assert_note_info(fused_with_unrelated),
+        ('my_op.clover', 12, 4, 'assert x > 0'),
+    )
+
+    fused_prefers_snippet = ir.Location.fused(
+        [bare_loc, snippet_loc], context=self.ctx
+    )
+    self.assertEqual(
+        formatting.extract_assert_note_info(fused_prefers_snippet),
+        ('my_op.clover', 12, 4, 'assert x > 0'),
+    )
+
+    caller_loc = ir.Location.file('caller.clover', 20, 2, self.ctx)
+    callsite_loc = ir.Location.callsite(snippet_loc, [caller_loc], self.ctx)
+    self.assertEqual(
+        formatting.extract_assert_note_info(callsite_loc),
+        ('my_op.clover', 12, 4, 'assert x > 0'),
+    )
+    callsite_fallback = ir.Location.callsite(
+        ir.Location.unknown(self.ctx), [caller_loc], self.ctx
+    )
+    self.assertEqual(
+        formatting.extract_assert_note_info(callsite_fallback),
+        ('caller.clover', 20, 2, None),
+    )
+
+    unnamed_name_loc = ir.Location.name('', childLoc=file_loc)
+    self.assertEqual(
+        formatting.extract_assert_note_info(unnamed_name_loc),
+        ('my_op.clover', 12, 4, None),
+    )
+
+    neg_col_loc = types.SimpleNamespace(
+        filename='dir/neg.clover', start_line=7, start_col=-3
+    )
+    self.assertEqual(
+        formatting.extract_assert_note_info(neg_col_loc),
+        ('neg.clover', 7, 0, None),
+    )
+
+    invalid_cases = (
+        ('none', None),
+        ('unknown', ir.Location.unknown(self.ctx)),
+        ('unrelated_name', unrelated_name),
+        ('empty_filename', ir.Location.file('', 1, 0, self.ctx)),
+        ('dash_filename', ir.Location.file('-', 1, 0, self.ctx)),
+        ('unknown_filename', ir.Location.file('<unknown>', 1, 0, self.ctx)),
+        ('string_filename', ir.Location.file('<string>', 1, 0, self.ctx)),
+        ('zero_line', ir.Location.file('my_op.clover', 0, 0, self.ctx)),
+    )
+    for case_name, empty_loc in invalid_cases:
+      with self.subTest(name=case_name):
+        self.assertIsNone(formatting.extract_assert_note_info(empty_loc))
+
+  def test_emit_assert_notes_format_plain_helper_and_fallbacks(self):
+    mod = ir.Module.parse(
+        r"""
+        #fmt_loc = loc("assert val > 0, f'bad {val}'"("dir/ops.clover":12:4))
+        #bare_loc = loc("lib/stdlib.clover":40:2)
+        #helper_loc = loc("assert x != 0, 'zero'"("dir/ops.clover":5:6))
+        #void_helper_loc = loc("assert ok, 'not ok'"("dir/ops.clover":8:6))
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [],
+            sym_name = "test.NoteOp"
+          } : () -> ()
+          func.func @check_nonzero(%x: si64, %ok: i1) -> si64 {
+            %msg = "clover.literal"() {value = "zero"} : () -> !clover.string
+            "clover.assert_"(%ok, %msg) : (i1, !clover.string) -> () loc(#helper_loc)
+            return %x : si64
+          }
+          func.func @check_positive(%ok: i1) {
+            %msg = "clover.literal"() {value = "not ok"} : () -> !clover.string
+            "clover.assert_"(%ok, %msg) : (i1, !clover.string) -> () loc(#void_helper_loc)
+            return
+          }
+          func.func @verify_test_NoteOp(%arg0: !clover.typeref<test.NoteOp>, %cond: i1, %val: si64, %plain_msg: !clover.string) attributes {clover_base_op = "test.NoteOp"} {
+            "clover.call"(%cond) {callee = @check_positive} : (i1) -> !clover.none
+            %checked = "clover.call"(%val, %cond) {callee = @check_nonzero} : (si64, i1) -> si64
+            %fmt_msg = "clover.format"(%checked) {fmt_pieces = ["bad ", ""]} : (si64) -> !clover.string
+            "clover.assert_"(%cond, %fmt_msg) : (i1, !clover.string) -> () loc(#fmt_loc)
+            "clover.assert_"(%cond, %plain_msg) : (i1, !clover.string) -> () loc(#bare_loc)
+            "clover.assert_"(%cond, %plain_msg) : (i1, !clover.string) -> ()
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    with_notes = ir.Module.create()
+    with ir.InsertionPoint(with_notes.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS, emit_assert_notes=True)
+    self.assertTrue(with_notes.operation.verify())
+    notes_text = str(with_notes)
+    self.assertIn('mlir/IR/Diagnostics.h', notes_text)
+    self.assertIn('mlir/IR/Location.h', notes_text)
+    self.assertIn(
+        'InFlightDiagnostic clover_diag = {}.emitOpError();', notes_text
+    )
+    self.assertIn(
+        'InFlightDiagnostic clover_diag = {}.emitOpError({});', notes_text
+    )
+    self.assertIn(
+        r'clover_diag.attachNote(FileLineColLoc::get({}->getContext(),'
+        r" \22ops.clover\22, 12, 4)) << \22assert val > 0, f'bad {{val}'\22;",
+        notes_text,
+    )
+    self.assertIn(
+        r'clover_diag.attachNote(FileLineColLoc::get({}->getContext(),'
+        r' \22stdlib.clover\22, 40, 2));',
+        notes_text,
+    )
+    self.assertIn(
+        r'clover_diag.attachNote(FileLineColLoc::get({}->getContext(),'
+        r" \22ops.clover\22, 5, 6)) << \22assert x != 0, 'zero'\22;",
+        notes_text,
+    )
+    self.assertIn(
+        r'clover_diag.attachNote(FileLineColLoc::get({}->getContext(),'
+        r" \22ops.clover\22, 8, 6)) << \22assert ok, 'not ok'\22;",
+        notes_text,
+    )
+    self.assertIn('return clover_diag;', notes_text)
+    self.assertIn('return failure();', notes_text)
+    # The assert with UnknownLoc falls back to standard emitOpError.
+    self.assertIn('member_call_opaque', notes_text)
+
+    without_notes = ir.Module.create()
+    with ir.InsertionPoint(without_notes.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS, emit_assert_notes=False)
+    self.assertTrue(without_notes.operation.verify())
+    default_text = str(without_notes)
+    self.assertNotIn('mlir/IR/Diagnostics.h', default_text)
+    self.assertNotIn('mlir/IR/Location.h', default_text)
+    self.assertNotIn('attachNote', default_text)
+    self.assertNotIn('FileLineColLoc', default_text)
+
+  def test_emit_assert_notes_scoped_include_scan(self):
+    # Case 1: assert-free op-receiver verifier mixed with a shadowed helper and
+    # a non-op-receiver verifier that both contain located asserts.
+    mod_shadowed = ir.Module.parse(
+        """
+        #assert_loc = loc("assert cond, 'bad'"("ops.clover":7:4))
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [],
+            sym_name = "test.CleanOp"
+          } : () -> ()
+          func.func @"helper.__shadowed_0"(%cond: i1) {
+            %msg = "clover.literal"() {value = "bad"} : () -> !clover.string
+            "clover.assert_"(%cond, %msg) : (i1, !clover.string) -> () loc(#assert_loc)
+            return
+          }
+          func.func @verify_test_CleanOp(%arg0: !clover.typeref<test.CleanOp>) attributes {clover_base_op = "test.CleanOp"} {
+            return
+          }
+          func.func @verify_no_receiver(%cond: i1) attributes {clover_base_op = "test.CleanOp"} {
+            %msg = "clover.literal"() {value = "bad"} : () -> !clover.string
+            "clover.assert_"(%cond, %msg) : (i1, !clover.string) -> () loc(#assert_loc)
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    # Case 2: assert-free helper with an op-receiver arg mixed with a fallible
+    # non-op-receiver helper and no op-receiver verifier in the module.
+    mod_helper_only = ir.Module.parse(
+        """
+        #assert_loc = loc("assert cond, 'bad'"("ops.clover":7:4))
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [],
+            sym_name = "test.CleanOp"
+          } : () -> ()
+          func.func @clean_helper(%arg0: !clover.typeref<test.CleanOp>) {
+            return
+          }
+          func.func @fallible_no_receiver(%cond: i1) {
+            %msg = "clover.literal"() {value = "bad"} : () -> !clover.string
+            "clover.assert_"(%cond, %msg) : (i1, !clover.string) -> () loc(#assert_loc)
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    for case_name, mod in (
+        ('shadowed_and_non_receiver_verifier', mod_shadowed),
+        ('assert_free_receiver_helper_and_fallible_helper', mod_helper_only),
+    ):
+      with self.subTest(name=case_name):
+        cpp_module = ir.Module.create()
+        with ir.InsertionPoint(cpp_module.body):
+          cpp_emitter_lib.emit_cpp(
+              mod, headers=_HEADERS, emit_assert_notes=True
+          )
+        self.assertTrue(cpp_module.operation.verify())
+        text = str(cpp_module)
+        self.assertNotIn('mlir/IR/Diagnostics.h', text)
+        self.assertNotIn('mlir/IR/Location.h', text)
+        self.assertNotIn('attachNote', text)
+
+  def test_emit_assert_notes_combined_with_mutation_hooks(self):
+    mod = ir.Module.parse(
+        """
+        #assert_loc = loc("assert cond, 'bad'"("ops.clover":7:4))
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [],
+            sym_name = "test.HookNoteOp"
+          } : () -> ()
+          func.func @verify_test_HookNoteOp(%arg0: !clover.typeref<test.HookNoteOp>, %cond: i1) attributes {clover_base_op = "test.HookNoteOp"} {
+            %msg = "clover.literal"() {value = "bad"} : () -> !clover.string
+            "clover.assert_"(%cond, %msg) : (i1, !clover.string) -> () loc(#assert_loc)
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(
+          mod,
+          headers=_HEADERS,
+          emit_assert_notes=True,
+          emit_mutation_hooks=True,
+      )
+    self.assertTrue(cpp_module.operation.verify())
+    text = str(cpp_module)
+    hook_pos = text.find('ShouldSkipAssert')
+    diag_pos = text.find('InFlightDiagnostic clover_diag')
+    note_pos = text.find('attachNote')
+    self.assertGreater(hook_pos, -1)
+    self.assertGreater(diag_pos, hook_pos)
+    self.assertGreater(note_pos, diag_pos)
 
 
 if __name__ == '__main__':

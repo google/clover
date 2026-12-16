@@ -188,13 +188,9 @@ py_test(
     ],
     deps = [
         "@abseil-py//absl/testing:absltest",
-        "//clover:clover_dialect_py",
-        "//clover:utils",
         "//clover/z3_emitter:z3_emitter_lib",
         "//clover/z3_emitter:z3_emitter_test_lib",
-        "//deps/mlir:core",
         "//deps/mlir:func_dialect",
-        "//deps/mlir:ir",
         "//deps/mlir:scf_dialect",
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
         "@pypi//z3_solver",
@@ -238,6 +234,33 @@ clover_verifier_library(
     deps = [
         ":e2e_helpers",
         ":e2e_prefixed_helpers",
+    ],
+)
+
+clover_verifier_library(
+    name = "e2e_mlir_ops_verifiers_assert_notes",
+    testonly = True,
+    clover_src = "e2e_ops.clover",
+    emit_assert_notes = True,
+    json_schema = ":e2e_ops.td.json",
+    op_deps = [":e2e_mlir_ops"],
+    op_header = "clover/test/e2e_mlir_ops.h",
+    deps = [
+        ":e2e_helpers",
+        ":e2e_prefixed_helpers",
+    ],
+)
+
+cc_test(
+    name = "e2e_assert_notes_cc_test",
+    srcs = ["e2e_assert_notes_cc_test.cc"],
+    deps = [
+        ":e2e_mlir_ops",
+        ":e2e_mlir_ops_verifiers_assert_notes",
+        "@googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
     ],
 )
 
@@ -352,6 +375,54 @@ cc_test(
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
+    ],
+)
+
+clover_verifier_library(
+    name = "e2e_shaped_ops_verifiers",
+    testonly = True,
+    clover_src = "e2e_shaped_ops.clover",
+    json_schema = ":e2e_ops.td.json",
+    op_deps = [":e2e_mlir_ops"],
+    op_header = "clover/test/e2e_mlir_ops.h",
+)
+
+cc_test(
+    name = "e2e_shaped_cc_test",
+    srcs = ["e2e_shaped_cc_test.cc"],
+    deps = [
+        ":e2e_mlir_ops",
+        ":e2e_shaped_ops_verifiers",
+        "@googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+py_test(
+    name = "e2e_shaped_ops_z3_test",
+    srcs = ["e2e_shaped_ops_z3_test.py"],
+    data = [
+        ":e2e_shaped_ops_verifiers.clover.mlir",
+        "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
+    ],
+    deps = [
+        "@abseil-py//absl/testing:absltest",
+        "//clover:types",
+        "//clover/sampler",
+        "//clover/sampler:negative_sampler",
+        "//clover/sampler:schema",
+        "//clover/testing:mlir_bridge",
+        "//clover/z3_emitter:domain",
+        "//clover/z3_emitter:types",
+        "//clover/z3_emitter:z3_emitter_lib",
+        "//clover/z3_emitter:z3_emitter_test_lib",
+        "//deps/mlir:func_dialect",
+        "//deps/mlir:ir",
+        "//deps/mlir:scf_dialect",
+        "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
+        "@pypi//z3_solver",
     ],
 )
 

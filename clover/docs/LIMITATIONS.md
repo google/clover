@@ -16,8 +16,8 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
     Workaround: restructure the code with conditionals, or move the logic into a
     helper whose final statement returns the result. See
     [LANGUAGE.md § Return Statements](LANGUAGE.md#return-statements-return).
-*   **No `break`, `continue`, or `for … else`.** These are rejected at compile
-    time. See [LANGUAGE.md § `for` Loops](LANGUAGE.md#for-loops).
+*   **No `break` or `continue`.** These are rejected at compile time. See
+    [LANGUAGE.md § `for` Loops](LANGUAGE.md#for-loops).
 *   **No Python-style post-loop variables in runtime loops.** After a runtime
     (non-unrolled) `for` loop, the loop variable and variables first assigned
     inside the loop body aren't available; initialize a variable before the loop
@@ -25,8 +25,8 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
     like Python. See
     [LANGUAGE.md § Runtime `for` Loops](LANGUAGE.md#runtime-for-loops-scffor).
 *   **Limited `range` steps in runtime loops.** Runtime `for` loops support only
-    positive, compile-time-constant steps. Negative or runtime steps are
-    rejected. See
+    non-zero, compile-time-constant steps. Zero or runtime steps are rejected.
+    See
     [LANGUAGE.md § Runtime `for` Loops](LANGUAGE.md#runtime-for-loops-scffor).
 *   **No tuple unpacking over runtime sequences.** `for a, b in seq` works when
     `seq` is a list or tuple *literal* (it's unrolled), but not when `seq` is a
@@ -47,7 +47,7 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
     != 1`) are rejected at compile time. See
     [LANGUAGE.md § List Indexing](LANGUAGE.md#list-indexing-sequenceindex-cloverget_element)
     and
-    [LANGUAGE.md § List Slicing](LANGUAGE.md#list-slicing-sequencestartstop-cloverslice-and-list-equality).
+    [LANGUAGE.md § List Slicing and Equality](LANGUAGE.md#list-slicing-and-equality).
 *   **No list comprehensions.** List comprehensions (e.g. `[d + 1 for d in xs]`)
     are rejected at compile time. Single-clause, unfiltered generator
     expressions are supported inside `all(...)` and `any(...)`. See
@@ -67,18 +67,28 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
 
 ## Types and Attributes
 
+*   **Built-in type hierarchy only (`tensor <: shaped`).** User-defined or
+    dialect-defined `StructType` hierarchies and custom MLIR `TypeInterface`
+    bindings aren't supported yet: only the built-in `shaped` / `tensor`
+    hierarchy is recognized, and Z3 modeling currently supports single-level
+    inheritance with no subtype-only fields. Non-tensor `shaped` values are
+    modeled as opaque `mlir::ShapedType`s (rendered as `memref<...>` by
+    `mlir_bridge`), so subtype-specific attributes of custom shaped types can't
+    be inspected directly. See
+    [DESIGN.md § Struct Type Hierarchy and Built-in `shaped` Supertype](DESIGN.md#8-struct-type-hierarchy-and-built-in-shaped-supertype).
 *   **Quantized types aren't introspectable.** `clover.is_quantized_type(t)`
-    accepts any quantized type, and any two quantized element types compare
-    equal under `==`. Storage or expressed type, signedness, per-axis dimension,
-    scale, and zero point can't be inspected yet, so checks that depend on them
-    can't be expressed precisely.
+    recognizes any quantized type, but storage or expressed type, signedness,
+    per-axis dimension, scale, and zero point can't be inspected yet, so checks
+    that depend on those parameters can't be expressed precisely.
 *   **Some dialect element types aren't representable.** Examples are
     TensorFlow's string and `quint8` types. Verifiers can't name them, so
     operands of those types are rejected.
 *   **Some ODS attribute predicates aren't imported.** Integer attribute
-    constraints such as `IntPositive` and `IntNonNegative` are enforced
-    automatically, with upstream-identical diagnostics. Other custom attribute
-    predicates from TableGen must be re-expressed by hand in `verify(self)`. See
+    constraints such as `IntPositive` and `IntNonNegative`, as well as
+    string-enum attribute predicates (`StringBasedAttr` / `StrEnumAttr`), are
+    enforced automatically with upstream-identical diagnostics. Other custom
+    attribute predicates from TableGen must be re-expressed by hand in
+    `verify(self)`. See
     [LANGUAGE.md § Schema-Derived Integer Attribute Constraints](LANGUAGE.md#schema-derived-integer-attribute-constraints-confinedattr).
 *   **Dynamic dimensions need explicit handling.** They're represented by the
     `int` sentinel `DYNAMIC_DIM` (`-(2**63)`) and must be checked explicitly
@@ -102,7 +112,7 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
 ## Diagnostics
 
 *   **Runtime f-string formatting gaps.** Runtime f-string fields don't support
-    `!r` / `!a` on strings, format specs (width, fill, bases), or `float`
+    `!r` / `!a` conversions, format specs (width, fill, bases), or `float`
     interpolation. Compile-time f-string fields support everything Python does.
     See
     [LANGUAGE.md § Format Strings (f-strings) and Diagnostic Messages](LANGUAGE.md#format-strings-f-strings-and-diagnostic-messages).

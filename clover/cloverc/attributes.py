@@ -219,13 +219,12 @@ def _emit_struct_or_attribute_member(
     raise ValueError(f'{e} @ {loc}') from e
 
 
-def _is_tensor_type_access(value_type: types_mod.Type, attr: str) -> bool:
-  """Returns whether `<value>.<attr>` reads a tensor's full MLIR type."""
+def _is_shaped_type_access(value_type: types_mod.Type, attr: str) -> bool:
+  """Returns whether `<value>.<attr>` reads a shaped value's full MLIR type."""
   return (
       attr == 'type'
-      and isinstance(value_type, types_mod.StructType)
-      and value_type.mnemonic() == 'tensor'
-      and 'type' not in value_type.members
+      and types_mod.is_shaped_struct(value_type)
+      and not value_type.has_member('type')
   )
 
 
@@ -262,8 +261,8 @@ def _resolve_instance_member_type(
   Returns:
     The resolved member type.
   """
-  if _is_tensor_type_access(value_type, attr):
-    # `t.type`: the tensor's full MLIR type (e.g. `tensor<4x1xf32>`),
+  if _is_shaped_type_access(value_type, attr):
+    # `t.type`: the shaped value's full MLIR type (e.g. `tensor<4x1xf32>`),
     # derived from (not stored alongside) its shape and element type.
     return types_mod.TypeMetaType()
   return value_type.get_member_type(attr)

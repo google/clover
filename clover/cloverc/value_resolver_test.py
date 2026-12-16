@@ -1036,6 +1036,103 @@ class ValueResolverTest(absltest.TestCase):
         value_resolver.static_list_length(sliced, self.scope, resolved), 2
     )
 
+  def test_coerce_struct_value_hierarchy(self):
+    shaped_t = types_mod.StructType(
+        'shaped',
+        members={
+            'element_type': types_mod.TypeMetaType(),
+            'shape': types_mod.OptionalType(
+                types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+            ),
+        },
+    )
+    tensor_t = types_mod.StructType('tensor', parent=shaped_t)
+    other_t = types_mod.StructType('other')
+    self.scope.add_type('shaped', shaped_t)
+    self.scope.add_type('tensor', tensor_t)
+    self.scope.add_type('other', other_t)
+
+    v_tensor = clover_ops.call(
+        result=tensor_t.to_mlir_type(),
+        callee='make_tensor',
+        args=[],
+        loc=self.loc,
+    )
+    v_shaped = clover_ops.call(
+        result=shaped_t.to_mlir_type(),
+        callee='make_shaped',
+        args=[],
+        loc=self.loc,
+    )
+    v_runtime = clover_ops.call(
+        result=types_mod.RuntimeType().to_mlir_type(),
+        callee='make_runtime',
+        args=[],
+        loc=self.loc,
+    )
+
+    v_any = clover_ops.call(
+        result=types_mod.AnyType().to_mlir_type(),
+        callee='make_any',
+        args=[],
+        loc=self.loc,
+    )
+
+    def _assert_cast(val: ir.Value, target: types_mod.Type, expected_ir: str):
+      coerced = value_resolver.coerce_struct_value(
+          val, target, self.scope, self.loc
+      )
+      self.assertEqual(str(coerced.type), expected_ir)
+      cast_op = ir_utils.get_operation(coerced)
+      self.assertIsInstance(cast_op, ir.Operation)
+      assert isinstance(cast_op, ir.Operation)
+      self.assertEqual(cast_op.name, 'clover.cast')
+
+    # Exact match and non-struct targets are no-ops.
+    self.assertEqual(
+        value_resolver.coerce_struct_value(
+            v_tensor, tensor_t, self.scope, self.loc
+        ),
+        v_tensor,
+    )
+    self.assertEqual(
+        value_resolver.coerce_struct_value(
+            v_runtime, types_mod.AnyType(), self.scope, self.loc
+        ),
+        v_runtime,
+    )
+    # Upcast, downcast, narrowed runtime_type, and narrowed any all emit casts.
+    _assert_cast(v_tensor, shaped_t, '!clover.typeref<shaped>')
+    _assert_cast(v_shaped, tensor_t, '!clover.typeref<tensor>')
+    _assert_cast(v_runtime, shaped_t, '!clover.typeref<shaped>')
+    _assert_cast(v_any, shaped_t, '!clover.typeref<shaped>')
+
+    # A runtime_type narrowed to a strict subtype (e.g. `tensor`) and coerced
+    # to a supertype (`shaped`) emits a two-step cast (`runtime_type -> tensor
+    # -> shaped`) rather than casting directly to the supertype.
+    chained = value_resolver.coerce_struct_value(
+        v_runtime, shaped_t, self.scope, self.loc, narrowed_type=tensor_t
+    )
+    self.assertEqual(str(chained.type), '!clover.typeref<shaped>')
+    outer_cast = ir_utils.get_operation(chained)
+    self.assertIsInstance(outer_cast, ir.Operation)
+    assert isinstance(outer_cast, ir.Operation)
+    self.assertEqual(outer_cast.name, 'clover.cast')
+    self.assertEqual(
+        str(outer_cast.operands[0].type), '!clover.typeref<tensor>'
+    )
+    inner_cast = ir_utils.get_operation(outer_cast.operands[0])
+    self.assertIsInstance(inner_cast, ir.Operation)
+    assert isinstance(inner_cast, ir.Operation)
+    self.assertEqual(inner_cast.name, 'clover.cast')
+    self.assertEqual(inner_cast.operands[0], v_runtime)
+
+    # Unrelated struct coercion raises.
+    with self.assertRaisesRegex(ValueError, 'Cannot coerce SSA value'):
+      value_resolver.coerce_struct_value(
+          v_tensor, other_t, self.scope, self.loc
+      )
+
 
 if __name__ == '__main__':
   absltest.main()

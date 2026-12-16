@@ -101,10 +101,11 @@ def _class_constant_targets(
           f' {ctx.get_location_str(stmt)}'
       )
     target_name = target.id
-    is_tensor_type_member = (
-        enclosing_class_type.mnemonic() == 'tensor' and target_name == 'type'
+    is_shaped_type_member = (
+        types_mod.is_shaped_struct(enclosing_class_type)
+        and target_name == 'type'
     )
-    if target_name in enclosing_class_type.members or is_tensor_type_member:
+    if enclosing_class_type.has_member(target_name) or is_shaped_type_member:
       raise ValueError(
           f'Class constant `{target_name}` in verifier class `{node.name}`'
           f' collides with member `{target_name}` of'
@@ -423,6 +424,13 @@ def emit_call(converter: Any, node: ast.Call) -> None:
     assert arg_value is not None, (
         f'Expected SSA value for node: {ast.dump(arg)} @'
         f' {converter._get_location(arg)}'
+    )
+    arg_value = value_resolver.coerce_struct_value(
+        arg_value,
+        expected_type,
+        converter.scope,
+        converter.ctx.get_ir_location(arg),
+        narrowed_type=arg_type,
     )
     args.append(arg_value)
     arg_types.append(arg_type)
@@ -755,6 +763,13 @@ def emit_function_def(converter: Any, node: ast.FunctionDef) -> None:
               f'Return value {return_val} is not a value; is'
               f' {type(return_val)} @ {converter._get_location(node)}'
           )
+        return_val = value_resolver.coerce_struct_value(
+            return_val,
+            return_type,
+            converter.scope,
+            converter.ctx.get_ir_location(last_node),
+            narrowed_type=return_val_type,
+        )
         func.ReturnOp([return_val], loc=converter._get_location(node))
         # Early `return` statements are rejected in `visit_Return`, so boolean
         # helper narrowing only needs to inspect the final `return` expression

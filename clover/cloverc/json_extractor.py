@@ -32,6 +32,7 @@ from clover import utils
 from clover.cloverc import scope as scope_mod
 from mlir import ir
 
+_LLVM_ARRAY_REF_RE = re.compile(r'::llvm::ArrayRef<(.+)>')
 # Template for the C++ equality check emitted by TableGen's `TFL_AnyStrAttrOf`
 # (joined by `' || '` in the attribute's `predicate.predExpr`).
 _STRING_ENUM_EQ_TEMPLATE = (
@@ -562,7 +563,10 @@ class JsonExtractor:
     Peels wrapper records (`OptionalAttr`, `DefaultValuedOptionalAttr`,
     `DefaultValuedAttr`, `ConfinedAttr`) via `baseAttr` so `OptionalAttr`
     wrappers return the inner attribute's C++ type rather than
-    `::std::optional<...>`.
+    `::std::optional<...>`. Dense array attributes (`DenseArrayAttrBase`, e.g.
+    `DenseI64ArrayAttr`) return their storage type (e.g.
+    `::mlir::DenseI64ArrayAttr`) rather than their `::llvm::ArrayRef<T>` return
+    type.
 
     Args:
       json_name: The TableGen record name of the attribute.
@@ -586,9 +590,14 @@ class JsonExtractor:
       base_attr = record.get('baseAttr')
       if isinstance(base_attr, dict) and 'def' in base_attr:
         return self._get_cpp_return_type(base_attr['def'])
-    cpp_type = (
-        record.get('returnType') or record.get('storageType') or ''
-    ).strip()
+    if 'DenseArrayAttrBase' in superclasses:
+      # Dense array attributes (e.g. `DenseI64ArrayAttr`) are identified by
+      # their storage type; their getters return `::llvm::ArrayRef<T>`.
+      cpp_type = (record.get('storageType') or '').strip()
+    else:
+      cpp_type = (
+          record.get('returnType') or record.get('storageType') or ''
+      ).strip()
     return cpp_type or None
 
   def _get_int_confinement(self, json_name: str) -> tuple[str, str] | None:
@@ -856,6 +865,55 @@ class JsonExtractor:
       return types_mod.ListType(types_mod.IntegerType(width=64, signed=None))
     return None
 
+  def _resolve_array_attr(
+      self, record: dict[str, Any]
+  ) -> types_mod.ListType | None:
+    """Resolves typed integer `ArrayAttr` and built-in `Dense*ArrayAttr` records.
+
+    Accepts a record when either of the following holds:
+      1. `'TypedArrayAttrBase'` is in `!superclasses` (e.g. `I64ArrayAttr`, an
+         `ArrayAttr` of `IntegerAttr`s), its trimmed `returnType` is
+         `::mlir::ArrayAttr`, and its `elementAttr` resolves to an
+         `IntegerType` (e.g. `I64Attr` to `i64`, `SI32Attr` to `si32`). Records
+         with a custom `returnType` (e.g. `I64SmallVectorArrayAttr`) are not
+         accepted.
+      2. `'DenseArrayAttrBase'` is in `!superclasses` and its trimmed
+         `returnType` is `::llvm::ArrayRef<T>` for one of MLIR's built-in
+         dense array element types (`bool`, `int8_t`, `int16_t`, `int32_t`,
+         `int64_t`, `float`, `double`).
+
+    Args:
+      record: The TableGen JSON record for an attribute.
+
+    Returns:
+      `ListType(...)` if supported, else `None`.
+    """
+    superclasses = record.get('!superclasses', [])
+    return_type = (record.get('returnType') or '').strip()
+    if 'TypedArrayAttrBase' in superclasses:
+      if return_type != '::mlir::ArrayAttr':
+        return None
+      element_attr = record.get('elementAttr')
+      element_def = (
+          element_attr.get('def') if isinstance(element_attr, dict) else None
+      )
+      if not isinstance(element_def, str) or element_def not in self.schema:
+        return None
+      element_type = self.resolve_type(element_def)
+      if isinstance(element_type, types_mod.IntegerType):
+        return types_mod.ListType(element_type)
+      return None
+    if 'DenseArrayAttrBase' in superclasses:
+      if (match := _LLVM_ARRAY_REF_RE.fullmatch(return_type)) is None:
+        return None
+      spec = utils.DENSE_ARRAY_ATTR_BY_ELEMENT_CPP_TYPE.get(match.group(1))
+      if spec is None:
+        return None
+      return types_mod.ListType(
+          types_mod.parse_clover_type(spec.mlir_element_type)
+      )
+    return None
+
   def resolve_type(
       self, json_name: str, referrer: str | None = None
   ) -> types_mod.Type | None:
@@ -971,6 +1029,8 @@ class JsonExtractor:
         elements_type = self._resolve_elements_attr(record)
         if elements_type is not None:
           return elements_type
+      if (array_type := self._resolve_array_attr(record)) is not None:
+        return array_type
       storage_type = (record.get('storageType') or '').strip()
       value_type = record.get('valueType')
       value_type_def = (

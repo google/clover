@@ -6,9 +6,9 @@ TensorFlow Lite) `tfl.*` operations (`BatchMatMulOp`, `ConcatenationOp`,
 `PReluOp`, `ReshapeOp`, `ScatterNdOp`, `SliceOp`, `SplitOp`, `SplitVOp`,
 `StridedSliceOp`, and `TransposeOp`).
 
-From the single specification in `tfl_ops.clover` (with helpers in
-`tfl_helpers.clover`) and the checked-in TableGen schema snapshot
-`tfl_ops_schema.json`, you can:
+From the single specification in `tfl_ops.clover` (encoding both ODS and LiteRT
+kernel/runtime constraints, with helpers in `tfl_helpers.clover`) and the
+checked-in TableGen schema snapshot `tfl_ops_schema.json`, you can:
 
 1.  **Synthesize valid and constraint-labeled invalid `tfl.*` MLIR fuzz**
     **samples** via Clover's Z3 backend and coverage-guided positive/negative
@@ -31,10 +31,9 @@ build does not depend on, so this example ships a checked-in snapshot instead.
 attributes, and traits needed by the 16 verified ops (all documentation prose
 and C++ method bodies stripped).
 
-Derived from TensorFlow's `tfl_ops.td` (Apache-2.0, The TensorFlow Authors);
-regenerate with
-`bazel run //clover/dialects/tfl:update_schema_snapshot` in
-builds configured with TensorFlow's TableGen targets.
+Derived from TensorFlow's `tfl_ops.td` (Apache-2.0, The TensorFlow Authors) and
+regenerated internally from TensorFlow's TableGen targets when the schema
+changes.
 
 ## 1. Generate Valid and Invalid MLIR Fuzz Samples
 
@@ -99,7 +98,8 @@ and `.cc` file paths):
 bazel run //examples/tfl:gen_cpp -- --op=tfl.reshape
 ```
 
-Trimmed output:
+`:gen_cpp` prints `// Header:` and `// Source:` path lines followed by the
+extracted header declaration and C++ verifier definition (trimmed):
 
 ```cpp
 #include "tensorflow/compiler/mlir/lite/ir/tfl_ops.h"
@@ -141,8 +141,8 @@ LogicalResult verify_tfl_ReshapeOp(ReshapeOp v1) {
 
 ## Running the Tests
 
-To run the end-to-end demo test (`demo_test`) and all 17 Z3 verifier test suites
-for this example:
+To run `demo_test`, the compiler/C++ emitter test (`tfl_ops_test`), and all 16
+per-op Z3 verifier test suites for this example:
 
 ```bash
 bazel test //examples/tfl/...

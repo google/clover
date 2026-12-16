@@ -13,18 +13,18 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-"""Unit tests for open-source Bazel runfiles resolution in `utils_runfiles`."""
+"""Unit tests for open-source Bazel runfiles resolution in `_runfiles`."""
 
 import os
 import tempfile
 from unittest import mock
 
 from absl.testing import absltest
-from clover import utils_runfiles
+from clover import _runfiles
 
 
-class UtilsRunfilesTest(absltest.TestCase):
-  """Unit tests for `utils_runfiles.get_resource_filename`."""
+class RunfilesTest(absltest.TestCase):
+  """Unit tests for `_runfiles.get_resource_filename`."""
 
   def test_resolves_repo_qualified_path(self):
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -37,10 +37,10 @@ class UtilsRunfilesTest(absltest.TestCase):
           lambda p: target if p == "clover+/clover/foo.txt" else None
       )
       with mock.patch.object(
-          utils_runfiles.runfiles, "Create", return_value=fake_runfiles
+          _runfiles.runfiles, "Create", return_value=fake_runfiles
       ):
         self.assertEqual(
-            utils_runfiles.get_resource_filename("clover/foo.txt"), target
+            _runfiles.get_resource_filename("clover/foo.txt"), target
         )
       fake_runfiles.Rlocation.assert_called_once_with("clover+/clover/foo.txt")
 
@@ -55,10 +55,10 @@ class UtilsRunfilesTest(absltest.TestCase):
           lambda p: target if p == "_main/clover/foo.txt" else None
       )
       with mock.patch.object(
-          utils_runfiles.runfiles, "Create", return_value=fake_runfiles
+          _runfiles.runfiles, "Create", return_value=fake_runfiles
       ):
         self.assertEqual(
-            utils_runfiles.get_resource_filename("clover/foo.txt"), target
+            _runfiles.get_resource_filename("clover/foo.txt"), target
         )
 
   def test_current_repository_value_error_falls_back_to_main(self):
@@ -74,10 +74,10 @@ class UtilsRunfilesTest(absltest.TestCase):
           lambda p: target if p == "_main/clover/foo.txt" else None
       )
       with mock.patch.object(
-          utils_runfiles.runfiles, "Create", return_value=fake_runfiles
+          _runfiles.runfiles, "Create", return_value=fake_runfiles
       ):
         self.assertEqual(
-            utils_runfiles.get_resource_filename("clover/foo.txt"), target
+            _runfiles.get_resource_filename("clover/foo.txt"), target
         )
 
   def test_falls_back_to_apparent_external_repo_path(self):
@@ -91,10 +91,10 @@ class UtilsRunfilesTest(absltest.TestCase):
           lambda p: target if p == "llvm-project/mlir/mlir-translate" else None
       )
       with mock.patch.object(
-          utils_runfiles.runfiles, "Create", return_value=fake_runfiles
+          _runfiles.runfiles, "Create", return_value=fake_runfiles
       ):
         self.assertEqual(
-            utils_runfiles.get_resource_filename(
+            _runfiles.get_resource_filename(
                 "llvm-project/mlir/mlir-translate"
             ),
             target,
@@ -102,10 +102,10 @@ class UtilsRunfilesTest(absltest.TestCase):
 
   def test_create_returns_none_raises_file_not_found(self):
     with mock.patch.object(
-        utils_runfiles.runfiles, "Create", return_value=None
+        _runfiles.runfiles, "Create", return_value=None
     ):
       with self.assertRaises(FileNotFoundError):
-        utils_runfiles.get_resource_filename("clover/missing.txt")
+        _runfiles.get_resource_filename("clover/missing.txt")
 
   def test_missing_file_on_disk_raises_file_not_found(self):
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -114,10 +114,10 @@ class UtilsRunfilesTest(absltest.TestCase):
       fake_runfiles.CurrentRepository.return_value = "_main"
       fake_runfiles.Rlocation.return_value = missing_target
       with mock.patch.object(
-          utils_runfiles.runfiles, "Create", return_value=fake_runfiles
+          _runfiles.runfiles, "Create", return_value=fake_runfiles
       ):
         with self.assertRaises(FileNotFoundError):
-          utils_runfiles.get_resource_filename("clover/missing.txt")
+          _runfiles.get_resource_filename("clover/missing.txt")
 
 
 if __name__ == "__main__":

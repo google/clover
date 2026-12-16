@@ -113,6 +113,11 @@ class NegativeSampler:
       neg_lits.append(neg_k)
     self._neg_lits: tuple[z3.BoolRef, ...] = tuple(neg_lits)
 
+  @property
+  def num_assertions(self) -> int:
+    """Returns the number of tracked verifier assertions on `self.gen`."""
+    return len(self.gen.verifier_assertions)
+
   def _is_assertion_done(self, assertion_index: int) -> bool:
     """Returns True if `assertion_index` is infeasible, exhausted, or capped."""
     return (
@@ -132,13 +137,25 @@ class NegativeSampler:
     )
 
   def _record_base_non_sat(
-      self, assertion_index: int, status: z3.CheckSatResult
+      self,
+      assertion_index: int,
+      status: z3.CheckSatResult,
+      *,
+      block_in_solver: bool = True,
   ) -> None:
-    """Records base-assumption `unsat` or `unknown` for `assertion_index`."""
+    """Records a non-`sat` base-assumption check for `assertion_index`.
+
+    Args:
+      assertion_index: Zero-based index into `self.gen.verifier_assertions`.
+      status: Non-`sat` solver result (`z3.unsat` or `z3.unknown`).
+      block_in_solver: Whether previous samples for this assertion added Z3
+        blocking clauses. Only marks an already-covered assertion as permanently
+        exhausted when `block_in_solver` is True.
+    """
     if status == z3.unsat:
       if assertion_index not in self._covered_assertions:
         self._infeasible_assertions.add(assertion_index)
-      else:
+      elif block_in_solver:
         self._exhausted_assertions.add(assertion_index)
       self._unknown_assertions.discard(assertion_index)
     elif status == z3.unknown:
@@ -147,9 +164,36 @@ class NegativeSampler:
         self._unknown_assertions.add(assertion_index)
 
   def sample_invalid_for_assertion(
-      self, assertion_index: int
+      self,
+      assertion_index: int,
+      *,
+      block_in_solver: bool = True,
+      allow_duplicate: bool = False,
   ) -> InvalidSampleResult | None:
-    """Synthesizes one invalid sample violating `assertion_index`, or None."""
+    """Synthesizes one invalid sample violating `assertion_index`, or `None`.
+
+    Holds all verifier assertions prior to `assertion_index` true and negates
+    assertion `assertion_index` (strict-prefix single-fault sampling).
+
+    Args:
+      assertion_index: Zero-based index into `self.gen.verifier_assertions` to
+        violate.
+      block_in_solver: When True, adds a guarded SMT blocking clause to
+        `self.gen.solver` forbidding the exact same assignment from being
+        returned again for this assertion. Set to False in long-running fuzz
+        loops so assertions do not permanently exhaust once all distinct models
+        have been visited.
+      allow_duplicate: When True, returns the synthesized `InvalidSampleResult`
+        even if an identical assignment was previously recorded for
+        `assertion_index`.
+
+    Returns:
+      An `InvalidSampleResult` violating `assertion_index`, or `None` if the
+      assertion is infeasible, exhausted, or timed out/unknown.
+
+    Raises:
+      IndexError: If `assertion_index` is outside `[0, self.num_assertions)`.
+    """
     num_assertions = len(self.gen.verifier_assertions)
     if not 0 <= assertion_index < num_assertions:
       raise IndexError(
@@ -171,7 +215,9 @@ class NegativeSampler:
           raise
         status = z3.unknown
       if status != z3.sat:
-        self._record_base_non_sat(assertion_index, status)
+        self._record_base_non_sat(
+            assertion_index, status, block_in_solver=block_in_solver
+        )
         return None
       upfront_model = self.gen.solver.model()
       self._feasible_assertions.add(assertion_index)
@@ -188,7 +234,9 @@ class NegativeSampler:
           outcome.model,
           outcome.num_repairs,
           block_guard=self._neg_lits[assertion_index],
+          block_in_solver=block_in_solver,
           dedup_scope=assertion_index,
+          allow_duplicate=allow_duplicate,
       )
     if (
         rec is None
@@ -199,13 +247,17 @@ class NegativeSampler:
           upfront_model,
           0,
           block_guard=self._neg_lits[assertion_index],
+          block_in_solver=block_in_solver,
           dedup_scope=assertion_index,
+          allow_duplicate=allow_duplicate,
       )
     if rec is not None:
       self._covered_assertions.add(assertion_index)
       self._unknown_assertions.discard(assertion_index)
     if outcome.model is None and outcome.base_status is not None:
-      self._record_base_non_sat(assertion_index, outcome.base_status)
+      self._record_base_non_sat(
+          assertion_index, outcome.base_status, block_in_solver=block_in_solver
+      )
     if rec is None:
       return None
     hints = self.gen.verifier_assertion_hints

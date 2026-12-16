@@ -476,6 +476,40 @@ class CloverConverter(ast.NodeVisitor):
             f' representation to `{target.id}` @'
             f' {self._get_location(node.value)}'
         )
+      if expected_type is not None:
+        assigning_struct_to_optional = (
+            isinstance(expected_type, types_mod.OptionalType)
+            and not isinstance(value_type, types_mod.OptionalType)
+            and not rhs_is_none
+            and isinstance(expected_type.inner_type, types_mod.StructType)
+        )
+        target_struct: types_mod.StructType | None = None
+        if isinstance(expected_type, types_mod.StructType):
+          target_struct = expected_type
+        elif assigning_struct_to_optional:
+          target_struct = cast(
+              types_mod.StructType,
+              cast(types_mod.OptionalType, expected_type).inner_type,
+          )
+        if target_struct is not None:
+          value = value_resolver.coerce_struct_value(
+              value,
+              target_struct,
+              self.scope,
+              self._get_location(node),
+              narrowed_type=value_type,
+          )
+          if (
+              not isinstance(value_type, types_mod.StructType)
+              or value_type.mnemonic() != target_struct.mnemonic()
+          ):
+            # Widen to the un-narrowed target struct so stale member narrowings
+            # from the previous binding of `target.id` never leak onto the RHS.
+            value_type = (
+                self.scope.get_type(target_struct.mnemonic())
+                if self.scope.has_type(target_struct.mnemonic())
+                else target_struct
+            )
       self._bind_symbol(
           target.id,
           scope_mod.ResolvedNode(
@@ -535,6 +569,14 @@ class CloverConverter(ast.NodeVisitor):
     if isinstance(expected_type, types_mod.IntegerType):
       value, expected_type = value_resolver.widen_integer_to_default(
           cast(ir.Value, value), expected_type, self._get_location(node)
+      )
+    elif isinstance(expected_type, types_mod.StructType):
+      value = value_resolver.coerce_struct_value(
+          cast(ir.Value, value),
+          expected_type,
+          self.scope,
+          self._get_location(node),
+          narrowed_type=value_type,
       )
     self._bind_symbol(
         node.target.id,

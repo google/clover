@@ -50,6 +50,7 @@ py_library(
     name = "bounds",
     srcs = ["bounds.py"],
     deps = [
+        ":domain",
         ":types",
         ":utils",
         "//clover:types",
@@ -67,6 +68,7 @@ py_test(
     ],
     deps = [
         ":bounds",
+        ":proxies",
         ":types",
         ":utils",
         "@abseil-py//absl/testing:absltest",
@@ -82,6 +84,7 @@ py_library(
     name = "builtins",
     srcs = ["builtins.py"],
     deps = [
+        ":utils",
         "@abseil-py//absl/logging",
         "//clover:types",
         "//deps/mlir:ir",
@@ -113,10 +116,14 @@ py_test(
     ],
     deps = [
         ":domain",
+        ":utils",
+        ":z3_emitter_lib",
         ":z3_emitter_test_lib",
         "@abseil-py//absl/testing:absltest",
         "//clover:types",
+        "//clover:utils",
         "//deps/mlir:func_dialect",
+        "//deps/mlir:ir",
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
         "@pypi//z3_solver",
     ],
@@ -145,6 +152,7 @@ py_library(
     srcs = ["utils.py"],
     visibility = ["//clover:friends"],
     deps = [
+        ":proxies",
         ":types",
         "//clover:clover_attrs_py",
         "//clover:types",
@@ -343,6 +351,7 @@ py_library(
         "@abseil-py//absl/testing:absltest",
         "//clover:clover_dialect_py",
         "//clover:types",
+        "//clover:utils",
         "//deps/mlir:ir",
         "@pypi//z3_solver",
     ],

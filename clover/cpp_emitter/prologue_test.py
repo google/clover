@@ -51,6 +51,109 @@ class PrologueTest(absltest.TestCase):
       func.ReturnOp([])
     self.assertTrue(self.module.operation.verify())
 
+  def test_attr_constraint_check_int_array_attrs(self):
+    class DummyEmitter:
+      default_namespace = 'test'
+      target_namespace = 'test'
+      symbol_to_namespace = {}
+      dialect_to_namespace = {}
+
+    emitter = DummyEmitter()
+    i64_list = types_mod.ListType(types_mod.IntegerType(width=64, signed=None))
+    si32_list = types_mod.ListType(types_mod.IntegerType(width=32, signed=True))
+
+    with self.subTest('array_attr'):
+      self.assertEqual(
+          prologue._attr_constraint_check(
+              emitter,
+              {'cpp_type': '::mlir::ArrayAttr', 'type': i64_list},
+              '*tblgen_perm',
+          ),
+          (
+              (
+                  'llvm::isa<mlir::ArrayAttr>(*tblgen_perm) &&'
+                  ' llvm::all_of(llvm::cast<mlir::ArrayAttr>(*tblgen_perm),'
+                  ' [](mlir::Attribute element) {{ return element &&'
+                  ' llvm::isa<mlir::IntegerAttr>(element) &&'
+                  ' llvm::cast<mlir::IntegerAttr>(element).getType()'
+                  '.isSignlessInteger(64); })'
+              ),
+              '64-bit integer array attribute',
+          ),
+      )
+    with self.subTest('optional_signed_array_attr_with_summary'):
+      check = prologue._attr_constraint_check(
+          emitter,
+          {
+              'cpp_type': '::mlir::ArrayAttr',
+              'summary': 'custom summary',
+              'type': types_mod.OptionalType(si32_list),
+          },
+          '*tblgen_opt',
+      )
+      assert check is not None
+      cond, summary = check
+      self.assertIn('.isSignedInteger(32)', cond)
+      self.assertEqual(summary, 'custom summary')
+    with self.subTest('dense_array_attr'):
+      self.assertEqual(
+          prologue._attr_constraint_check(
+              emitter,
+              {'cpp_type': '::mlir::DenseI64ArrayAttr', 'type': i64_list},
+              '*tblgen_strides',
+          ),
+          (
+              'llvm::isa<mlir::DenseI64ArrayAttr>(*tblgen_strides)',
+              'i64 dense array attribute',
+          ),
+      )
+    with self.subTest('dense_bool_array_attr'):
+      self.assertEqual(
+          prologue._attr_constraint_check(
+              emitter,
+              {
+                  'cpp_type': '::mlir::DenseBoolArrayAttr',
+                  'type': types_mod.ListType(types_mod.BoolType()),
+              },
+              '*tblgen_flags',
+          ),
+          (
+              'llvm::isa<mlir::DenseBoolArrayAttr>(*tblgen_flags)',
+              'i1 dense array attribute',
+          ),
+      )
+    with self.subTest('dense_float_array_attrs'):
+      self.assertEqual(
+          prologue._attr_constraint_check(
+              emitter,
+              {
+                  'cpp_type': '::mlir::DenseF32ArrayAttr',
+                  'type': types_mod.ListType(types_mod.FloatType.parse('f32')),
+              },
+              '*tblgen_scales',
+          ),
+          (
+              'llvm::isa<mlir::DenseF32ArrayAttr>(*tblgen_scales)',
+              'f32 dense array attribute',
+          ),
+      )
+      self.assertEqual(
+          prologue._attr_constraint_check(
+              emitter,
+              {
+                  'cpp_type': '::mlir::DenseF64ArrayAttr',
+                  'type': types_mod.OptionalType(
+                      types_mod.ListType(types_mod.FloatType.parse('f64'))
+                  ),
+              },
+              '*tblgen_weights',
+          ),
+          (
+              'llvm::isa<mlir::DenseF64ArrayAttr>(*tblgen_weights)',
+              'f64 dense array attribute',
+          ),
+      )
+
   def test_attr_constraint_check(self):
     class DummyEmitter:
       default_namespace = 'test'
@@ -610,24 +713,40 @@ class PrologueTest(absltest.TestCase):
     )
     self.assertIn('val must be a tensor', mod_str)
 
-  def test_is_tensor_type(self):
-    self.assertTrue(
-        prologue._is_tensor_type(
-            types_mod.parse_clover_type('!clover.typeref<tensor>')
+  def test_required_value_mlir_type(self):
+    parents = {'tensor': 'shaped', 'custom_shaped': 'shaped'}
+    self.assertEqual(
+        prologue._required_value_mlir_type(
+            parents, types_mod.parse_clover_type('!clover.typeref<tensor>')
+        ),
+        ('mlir::TensorType', 'a tensor', 'tensors'),
+    )
+    self.assertEqual(
+        prologue._required_value_mlir_type(
+            parents, types_mod.TypeRef('tensor')
+        ),
+        ('mlir::TensorType', 'a tensor', 'tensors'),
+    )
+    self.assertEqual(
+        prologue._required_value_mlir_type(
+            parents, types_mod.TypeRef('shaped')
+        ),
+        ('mlir::ShapedType', 'a shaped type', 'shaped types'),
+    )
+    self.assertEqual(
+        prologue._required_value_mlir_type(
+            parents, types_mod.TypeRef('custom_shaped')
+        ),
+        ('mlir::ShapedType', 'a shaped type', 'shaped types'),
+    )
+    self.assertIsNone(
+        prologue._required_value_mlir_type(
+            parents, types_mod.parse_clover_type('si32')
         )
     )
-    self.assertTrue(
-        prologue._is_tensor_type(
-            types_mod.parse_clover_type('!clover.typeref<Tensor>')
-        )
-    )
-    self.assertTrue(prologue._is_tensor_type(types_mod.TypeRef('tensor')))
-    self.assertFalse(
-        prologue._is_tensor_type(types_mod.parse_clover_type('si32'))
-    )
-    self.assertFalse(
-        prologue._is_tensor_type(
-            types_mod.parse_clover_type('!clover.list<si32>')
+    self.assertIsNone(
+        prologue._required_value_mlir_type(
+            parents, types_mod.parse_clover_type('!clover.list<si32>')
         )
     )
 
@@ -781,6 +900,93 @@ class PrologueTest(absltest.TestCase):
     self.assertIn(r'getValue() == \22RELU6\22', mod_str)
     self.assertIn(r'getValue() == \22DEFAULT\22', mod_str)
     self.assertIn(r'getValue() == \22SHUFFLED\22', mod_str)
+
+  def test_populate_struct_metadata_records_parent(self):
+    mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_struct"() {members = [], sym_name = "shaped"} : () -> ()
+          "clover.declare_struct"() {members = [], parent = "shaped", sym_name = "tensor"} : () -> ()
+        }
+        """,
+        self.ctx,
+    )
+
+    class MinimalEmitter:
+
+      def __init__(self):
+        self.struct_metadata: dict[str, prologue.StructMetadata] = {}
+
+    emitter = MinimalEmitter()
+    prologue.populate_struct_metadata(emitter, mod)
+    self.assertIsNone(emitter.struct_metadata['shaped'].parent)
+    self.assertEqual(emitter.struct_metadata['tensor'].parent, 'shaped')
+
+  def test_emit_verifier_prologue_guards_shaped_members(self):
+    """Emits `llvm::isa<mlir::ShapedType>` guards for `shaped` and subtypes."""
+    mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_struct"() {members = [], sym_name = "shaped"} : () -> ()
+          "clover.declare_struct"() {
+            members = [], parent = "shaped", sym_name = "custom_shaped"
+          } : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "test.ShapedGuardOp",
+            members = [
+              {name = "inp", type = !clover.typeref<shaped>, ods_operand_index = 0 : i64},
+              {name = "opt_in", type = !clover.optional<!clover.typeref<shaped>>, ods_operand_index = 1 : i64, is_optional = true},
+              {name = "var_in", type = !clover.list<!clover.typeref<shaped>>, ods_operand_index = 2 : i64, is_variadic = true},
+              {name = "sub_in", type = !clover.typeref<custom_shaped>, ods_operand_index = 3 : i64}
+            ]
+          } : () -> ()
+          func.func @verify(%arg0: !emitc.opaque<"test::ShapedGuardOp">)
+              attributes {clover_base_op = "test.ShapedGuardOp"} {
+            func.return
+          }
+        }
+        """,
+        self.ctx,
+    )
+
+    class GuardEmitter:
+
+      def __init__(self):
+        self.is_verifier = True
+        self.has_op_receiver = True
+        self.fn_args: list[ir.Value] = []
+        self.target_namespaces: tuple[str, ...] = ()
+        self.struct_metadata: dict[str, prologue.StructMetadata] = {}
+        self.struct_num_operands: dict[str, int] = {}
+        self.struct_num_results: dict[str, int] = {}
+        self.struct_min_operands: dict[str, int] = {}
+        self.struct_min_results: dict[str, int] = {}
+        self.struct_has_operand_segments: dict[str, bool] = {}
+        self.struct_has_result_segments: dict[str, bool] = {}
+        self.struct_operand_groups = {}
+        self.struct_result_groups = {}
+        self.struct_attr_members = {}
+        self.struct_member_types = {}
+        self.struct_member_ods_getters = {}
+
+      def get_clover_type(self, ir_t: ir.Type) -> types_mod.Type:
+        return types_mod.parse_clover_type(str(ir_t))
+
+    emitter = GuardEmitter()
+    prologue.populate_struct_metadata(emitter, mod)
+    func_op = [op for op in mod.body.operations if isinstance(op, func.FuncOp)][
+        0
+    ]
+    entry_block = func_op.entry_block
+    emitter.fn_args.append(entry_block.arguments[0])
+    with ir.InsertionPoint.at_block_begin(entry_block):
+      prologue.emit_verifier_prologue(emitter, func_op)
+    mod_str = str(mod)
+    self.assertEqual(mod_str.count('!llvm::isa<mlir::ShapedType>'), 4)
+    self.assertIn('inp must be a shaped type', mod_str)
+    self.assertIn('opt_in must be a shaped type', mod_str)
+    self.assertIn('var_in must be shaped types', mod_str)
+    self.assertIn('sub_in must be a shaped type', mod_str)
 
 
 if __name__ == '__main__':

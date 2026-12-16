@@ -1043,6 +1043,198 @@ class JsonExtractorTest(absltest.TestCase):
         ir.StringAttr(member["cpp_type"]).value, "::mlir::ElementsAttr"
     )
 
+  def test_int_array_attrs_resolve_to_int_lists(self):
+    """Integer `TypedArrayAttrBase` and `DenseArrayAttrBase` attrs are lists."""
+
+    def int_attr(width: int, signed_cls: str) -> dict[str, Any]:
+      return {
+          "!superclasses": ["Attr", "TypedAttrBase"],
+          "returnType": "uint64_t",
+          "storageType": " ::mlir::IntegerAttr ",
+          "valueType": {"def": f"{signed_cls}{width}"},
+      }
+
+    def int_type(width: int, signed_cls: str) -> dict[str, Any]:
+      return {
+          "!superclasses": ["BuildableType", signed_cls],
+          "bitwidth": width,
+      }
+
+    def typed_array(element_def: str, return_type: str) -> dict[str, Any]:
+      return {
+          "!superclasses": [
+              "Attr",
+              "ArrayAttrBase",
+              "TypedArrayAttrBase",
+          ],
+          "elementAttr": {"def": element_def},
+          "returnType": return_type,
+          "storageType": " ::mlir::ArrayAttr ",
+          "summary": "integer array attribute",
+          "valueType": {"def": "NoneType"},
+      }
+
+    def dense_array(name: str, elt: str) -> dict[str, Any]:
+      return {
+          "!superclasses": ["Attr", "ElementsAttrBase", "DenseArrayAttrBase"],
+          "predicate": {"def": f"{name}_pred"},
+          "returnType": f"::llvm::ArrayRef<{elt}>",
+          "storageType": f"::mlir::{name}",
+          "valueType": None,
+      }
+
+    def dense_pred(name: str) -> dict[str, Any]:
+      return {
+          "!superclasses": ["Pred", "CPred"],
+          "predExpr": f"::llvm::isa<::mlir::{name}>($_self)",
+      }
+
+    schema = {
+        "BoolAttr": {
+            "!superclasses": ["Attr"],
+            "storageType": " ::mlir::BoolAttr ",
+        },
+        "BoolArrayAttr": typed_array("BoolAttr", " ::mlir::ArrayAttr "),
+        "DenseBoolArrayAttr": dense_array("DenseBoolArrayAttr", "bool"),
+        "DenseBoolArrayAttr_pred": dense_pred("DenseBoolArrayAttr"),
+        "DenseCustomArrayAttr": dense_array("DenseCustomArrayAttr", "uint8_t"),
+        "DenseCustomArrayAttr_pred": dense_pred("DenseCustomArrayAttr"),
+        "DenseF32ArrayAttr": dense_array("DenseF32ArrayAttr", "float"),
+        "DenseF32ArrayAttr_pred": dense_pred("DenseF32ArrayAttr"),
+        "DenseF64ArrayAttr": dense_array("DenseF64ArrayAttr", "double"),
+        "DenseF64ArrayAttr_pred": dense_pred("DenseF64ArrayAttr"),
+        "DenseI32ArrayAttr": dense_array("DenseI32ArrayAttr", "int32_t"),
+        "DenseI32ArrayAttr_pred": dense_pred("DenseI32ArrayAttr"),
+        "DenseI64ArrayAttr": dense_array("DenseI64ArrayAttr", "int64_t"),
+        "DenseI64ArrayAttr_pred": dense_pred("DenseI64ArrayAttr"),
+        "DenseI8ArrayAttr": dense_array("DenseI8ArrayAttr", "int8_t"),
+        "DenseI8ArrayAttr_pred": dense_pred("DenseI8ArrayAttr"),
+        "I32": int_type(32, "I"),
+        "I32ArrayAttr": typed_array("I32Attr", " ::mlir::ArrayAttr "),
+        "I32Attr": int_attr(32, "I"),
+        "I64": int_type(64, "I"),
+        "I64ArrayAttr": typed_array("I64Attr", " ::mlir::ArrayAttr "),
+        "I64Attr": int_attr(64, "I"),
+        "I64SmallVectorArrayAttr": typed_array(
+            "I64Attr", " ::llvm::SmallVector<int64_t, 8> "
+        ),
+        "NoneType": {
+            "!superclasses": ["Constraint", "TypeConstraint", "Type"],
+        },
+        "OptionalI64ArrayAttr": {
+            "!superclasses": ["Attr", "OptionalAttr"],
+            "baseAttr": {"def": "I64ArrayAttr"},
+        },
+        "SI32": int_type(32, "SI"),
+        "SI32ArrayAttr": typed_array("SI32Attr", " ::mlir::ArrayAttr "),
+        "SI32Attr": int_attr(32, "SI"),
+    }
+    scope = cloverc_scope.Scope(parent=None)
+    builtins.init_builtins(scope)
+    extractor = json_extractor.JsonExtractor(
+        schema, scope, dialect_prefix="test"
+    )
+
+    def int_list(width: int, signed: bool | None = None):
+      return cloverc_types.ListType(
+          cloverc_types.IntegerType(width=width, signed=signed)
+      )
+
+    with self.subTest("typed_array_attrs"):
+      self.assertEqual(extractor.resolve_type("I32ArrayAttr"), int_list(32))
+      self.assertEqual(extractor.resolve_type("I64ArrayAttr"), int_list(64))
+      self.assertEqual(
+          extractor.resolve_type("SI32ArrayAttr"), int_list(32, signed=True)
+      )
+      self.assertEqual(
+          extractor.resolve_type("OptionalI64ArrayAttr"),
+          cloverc_types.OptionalType(int_list(64)),
+      )
+    with self.subTest("dense_array_attrs"):
+      self.assertEqual(
+          extractor.resolve_type("DenseBoolArrayAttr"),
+          cloverc_types.ListType(cloverc_types.BoolType()),
+      )
+      self.assertEqual(extractor.resolve_type("DenseI8ArrayAttr"), int_list(8))
+      self.assertEqual(
+          extractor.resolve_type("DenseI32ArrayAttr"), int_list(32)
+      )
+      self.assertEqual(
+          extractor.resolve_type("DenseI64ArrayAttr"), int_list(64)
+      )
+      self.assertEqual(
+          extractor.resolve_type("DenseF32ArrayAttr"),
+          cloverc_types.ListType(cloverc_types.FloatType.parse("f32")),
+      )
+      self.assertEqual(
+          extractor.resolve_type("DenseF64ArrayAttr"),
+          cloverc_types.ListType(cloverc_types.FloatType.parse("f64")),
+      )
+    with self.subTest("unsupported_array_attrs_stay_opaque"):
+      self.assertEqual(
+          extractor.resolve_type("BoolArrayAttr"),
+          cloverc_types.AttributeType("::mlir::ArrayAttr"),
+      )
+      self.assertEqual(
+          extractor.resolve_type("I64SmallVectorArrayAttr"),
+          cloverc_types.AttributeType("::mlir::ArrayAttr"),
+      )
+      self.assertEqual(
+          extractor.resolve_type("DenseCustomArrayAttr"),
+          cloverc_types.AttributeType("::mlir::DenseCustomArrayAttr"),
+      )
+
+    with self.subTest("cpp_types"):
+      extractor.process_op(
+          json_extractor.OpRecord(
+              json_name="test_ArraysOp",
+              cpp_name="test.ArraysOp",
+              args=[
+                  json_extractor.OpArg(name="perm", type="I64ArrayAttr"),
+                  json_extractor.OpArg(
+                      name="opt_perm", type="OptionalI64ArrayAttr"
+                  ),
+                  json_extractor.OpArg(
+                      name="strides", type="DenseI64ArrayAttr"
+                  ),
+                  json_extractor.OpArg(
+                      name="flags", type="DenseBoolArrayAttr"
+                  ),
+                  json_extractor.OpArg(
+                      name="scales", type="DenseF32ArrayAttr"
+                  ),
+              ],
+              results=[],
+          )
+      )
+      struct_op = list(self.module.body.operations)[-1].operation
+      members = {
+          ir.StringAttr(m["name"]).value: m
+          for m in map(
+              ir.DictAttr, ir.ArrayAttr(struct_op.attributes["members"])
+          )
+      }
+      self.assertEqual(
+          ir.StringAttr(members["perm"]["cpp_type"]).value,
+          "::mlir::ArrayAttr",
+      )
+      self.assertEqual(
+          ir.StringAttr(members["opt_perm"]["cpp_type"]).value,
+          "::mlir::ArrayAttr",
+      )
+      self.assertEqual(
+          ir.StringAttr(members["strides"]["cpp_type"]).value,
+          "::mlir::DenseI64ArrayAttr",
+      )
+      self.assertEqual(
+          ir.StringAttr(members["flags"]["cpp_type"]).value,
+          "::mlir::DenseBoolArrayAttr",
+      )
+      self.assertEqual(
+          ir.StringAttr(members["scales"]["cpp_type"]).value,
+          "::mlir::DenseF32ArrayAttr",
+      )
+
   def test_resolve_elements_attr(self):
     """Verifies that integer ElementsAttr records resolve to ListType."""
     schema = {

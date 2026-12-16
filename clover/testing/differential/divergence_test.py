@@ -743,6 +743,35 @@ class DivergenceTest(parameterized.TestCase):
           ],
       )
 
+  def test_find_all_op_names_skips_shaped_and_subtypes(self):
+    ctx = ir.Context()
+    clover_dialect.register_dialect(ctx)
+    ctx.load_all_available_dialects()
+    ctx.allow_unregistered_dialects = True
+    with ctx, ir.Location.unknown(ctx):
+      ir_text = """
+      module {
+        "clover.declare_struct"() {sym_name = "shaped", members = []} : () -> ()
+        "clover.declare_struct"() {
+          sym_name = "tensor", parent = "shaped", members = []
+        } : () -> ()
+        "clover.declare_struct"() {
+          sym_name = "custom.QuantShaped", parent = "shaped", members = []
+        } : () -> ()
+        "clover.declare_struct"() {sym_name = "test.FooOp", members = []} : () -> ()
+        func.func @verify_shaped() { func.return }
+        func.func @verify_tensor() { func.return }
+        func.func @verify_custom_QuantShaped() { func.return }
+        func.func @verify_test_FooOp(
+            %arg0: !clover.typeref<test.FooOp>
+        ) attributes {clover_base_op = "test.FooOp"} {
+          func.return
+        }
+      }
+      """
+      mod = ir.Module.parse(ir_text, ctx)
+      self.assertEqual(divergence.find_all_op_names(mod), ['test.FooOp'])
+
 
 if __name__ == '__main__':
   absltest.main()
