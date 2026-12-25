@@ -15,7 +15,7 @@
 
 """Assertion site and instance tracking for Clover Z3 emitter."""
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 import dataclasses
 from typing import Any
 
@@ -31,10 +31,25 @@ class AssertionInstance:
     guard: Optional path condition under which this assertion instance was
       reached. None if unguarded.
     condition: The evaluated boolean assertion condition expression.
+    trace_index: Monotonic execution-order index assigned when this instance
+      was visited during Z3 translation (`-1` if untracked).
   """
 
   guard: z3.BoolRef | None
   condition: z3.BoolRef
+  trace_index: int = -1
+
+  def hold_expr(self) -> z3.BoolRef:
+    """Returns the clause requiring this instance to hold when reached."""
+    if self.guard is not None:
+      return z3.Implies(self.guard, self.condition)
+    return self.condition
+
+  def violate_expr(self) -> z3.BoolRef:
+    """Returns the clause requiring this instance to be reached and fail."""
+    if self.guard is not None:
+      return z3.And(self.guard, z3.Not(self.condition))
+    return z3.Not(self.condition)
 
 
 @dataclasses.dataclass
@@ -66,31 +81,12 @@ class AssertionSite:
     """Returns the conjunction of all instance conditions holding when guarded."""
     if not self.instances:
       return z3.BoolVal(True)
-    conjuncts = []
-    for inst in self.instances:
-      if inst.guard is not None:
-        conjuncts.append(z3.Implies(inst.guard, inst.condition))
-      else:
-        conjuncts.append(inst.condition)
+    conjuncts = [inst.hold_expr() for inst in self.instances]
     return z3.And(*conjuncts) if len(conjuncts) > 1 else conjuncts[0]
 
   def violate_expr(self) -> z3.BoolRef:
     """Returns expression representing the first instance violating."""
-    if not self.instances:
-      return z3.BoolVal(False)
-    disjuncts = []
-    earlier_holds: list[z3.BoolRef] = []
-    for inst in self.instances:
-      if inst.guard is not None:
-        violation = z3.And(inst.guard, z3.Not(inst.condition))
-        step = z3.And(*earlier_holds, violation) if earlier_holds else violation
-        earlier_holds.append(z3.Implies(inst.guard, inst.condition))
-      else:
-        violation = z3.Not(inst.condition)
-        step = z3.And(*earlier_holds, violation) if earlier_holds else violation
-        earlier_holds.append(inst.condition)
-      disjuncts.append(step)
-    return z3.Or(*disjuncts) if len(disjuncts) > 1 else disjuncts[0]
+    return violate_first_expr([self], 0)
 
   def guard_active_expr(self) -> z3.BoolRef:
     """Returns expression for whether this assertion site is reachable."""
@@ -102,6 +98,287 @@ class AssertionSite:
         return z3.BoolVal(True)
       guards.append(inst.guard)
     return z3.Or(*guards) if len(guards) > 1 else guards[0]
+
+
+def is_tracked_site(site: AssertionSite) -> bool:
+  """Returns whether every dynamic instance of `site` carries a `trace_index`.
+
+  Requires a non-empty instance list and `trace_index >= 0` on every instance so
+  a mixed tracked/untracked site keeps whole-site prefix switches instead of
+  leaving untracked instances unguarded.
+
+  Args:
+    site: The assertion site to inspect.
+
+  Returns:
+    True iff `site` has at least one instance and all have `trace_index >= 0`.
+  """
+  return bool(site.instances) and all(
+      inst.trace_index >= 0 for inst in site.instances
+  )
+
+
+def _check_site_index(sites: Sequence[AssertionSite], site_index: int) -> None:
+  """Raises `IndexError` if `site_index` is outside `sites`."""
+  if not 0 <= site_index < len(sites):
+    raise IndexError(
+        f'site_index {site_index} out of range for {len(sites)} assertion'
+        ' sites'
+    )
+
+
+def prefix_switches_for_site(
+    sites: Sequence[AssertionSite], site_index: int
+) -> list[z3.BoolRef]:
+  """Returns hard whole-site prefix switches needed before `sites[site_index]`.
+
+  Tracked sites already encode earlier-executed dynamic instances of every other
+  site in `violate_first_expr` / `guard_reachable_first_expr`, so they return an
+  empty list (allowing a prefix helper reused *after* the target instance to be
+  relaxed). Untracked or empty sites return switches for `sites[:site_index]`.
+
+  Args:
+    sites: All assertion sites for the verifier in site-index order.
+    site_index: Position of the target site in `sites`.
+
+  Returns:
+    Whole-site switch variables to enforce as a hard prefix.
+  """
+  _check_site_index(sites, site_index)
+  if is_tracked_site(sites[site_index]):
+    return []
+  return [s.switch for s in sites[:site_index]]
+
+
+def relaxable_switches_for_site(
+    sites: Sequence[AssertionSite],
+    site_index: int,
+    *,
+    exclude_index: int | None = None,
+) -> list[z3.BoolRef]:
+  """Returns soft whole-site switches held unless relaxed by an unsat core.
+
+  For tracked target sites, this covers every other site (`k != site_index`)
+  because hard prefix protection is enforced per dynamic instance; for untracked
+  sites, it covers only suffix sites (`k > site_index`).
+
+  Args:
+    sites: All assertion sites for the verifier in site-index order.
+    site_index: Position of the target site in `sites`.
+    exclude_index: Optional second site index to omit (e.g. dual-fault partner).
+
+  Returns:
+    Switch variables eligible for unsat-core relaxation.
+  """
+  _check_site_index(sites, site_index)
+  is_tracked = is_tracked_site(sites[site_index])
+  return [
+      s.switch
+      for k_idx, s in enumerate(sites)
+      if (k_idx != site_index if is_tracked else k_idx > site_index)
+      and k_idx != exclude_index
+  ]
+
+
+def _earlier_other_holds(
+    sites: Sequence[AssertionSite], site_index: int, inst: AssertionInstance
+) -> Sequence[z3.BoolRef]:
+  """Returns hold clauses for other-site instances executing before `inst`.
+
+  When assertions execute across loops or repeated helper calls, violating
+  instance `inst` reaches execution at runtime only if every earlier-executed
+  dynamic instance of any other site (`0 <= other.trace_index <
+  inst.trace_index`, plus any untracked prefix instance) also holds.
+
+  Args:
+    sites: All tracked assertion sites for the verifier in site-index order.
+    site_index: Position of the target site in `sites`.
+    inst: Specific dynamic instance of `sites[site_index]` being violated.
+
+  Returns:
+    Hold constraints for every dynamic instance of `s_idx != site_index` that
+    executes before `inst`.
+  """
+  if inst.trace_index < 0:
+    return []
+  holds: list[z3.BoolRef] = []
+  for s_idx, other_site in enumerate(sites):
+    if s_idx == site_index:
+      continue
+    for other in other_site.instances:
+      if 0 <= other.trace_index < inst.trace_index or (
+          s_idx < site_index and other.trace_index < 0
+      ):
+        holds.append(other.hold_expr())
+  return holds
+
+
+def _partition_other_holds(
+    sites: Sequence[AssertionSite], site_index: int
+) -> list[list[z3.BoolRef]] | None:
+  """Buckets other-site hold clauses into deltas between target instances.
+
+  When `sites[site_index]` is fully tracked and ordered by non-decreasing
+  `trace_index`, returns one list `deltas[k]` per target instance `k` holding
+  every other-site instance executing in `[t_{k-1}, t_k)` (with `deltas[0]`
+  containing `< t_0`, including untracked prefix instances keyed at `-1`).
+  Returns `None` when the site is untracked, mixed, or unsorted.
+
+  Args:
+    sites: All assertion sites for the verifier in site-index order.
+    site_index: Position of the target site in `sites`.
+
+  Returns:
+    Per-instance delta hold lists in `O(M log M + N)`, or `None`.
+  """
+  site = sites[site_index]
+  instances = site.instances
+  if not is_tracked_site(site):
+    return None
+  if any(
+      instances[k].trace_index > instances[k + 1].trace_index
+      for k in range(len(instances) - 1)
+  ):
+    return None
+  max_trace = instances[-1].trace_index
+  other_entries: list[tuple[int, z3.BoolRef]] = []
+  for s_idx, other_site in enumerate(sites):
+    if s_idx == site_index:
+      continue
+    for other in other_site.instances:
+      if 0 <= other.trace_index < max_trace:
+        other_entries.append((other.trace_index, other.hold_expr()))
+      elif s_idx < site_index and other.trace_index < 0:
+        other_entries.append((-1, other.hold_expr()))
+  other_entries.sort(key=lambda entry: entry[0])
+  deltas: list[list[z3.BoolRef]] = [[] for _ in instances]
+  pos = 0
+  num_entries = len(other_entries)
+  for k, inst in enumerate(instances):
+    bucket = deltas[k]
+    while pos < num_entries and other_entries[pos][0] < inst.trace_index:
+      bucket.append(other_entries[pos][1])
+      pos += 1
+  return deltas
+
+
+def iter_violate_first_candidates(
+    sites: Sequence[AssertionSite], site_index: int
+) -> Iterator[z3.BoolRef]:
+  """Lazily yields per-instance expressions where `sites[site_index]` fails.
+
+  For each dynamic instance of `sites[site_index]` (in execution order), yields
+  a conjunction holding every earlier instance of `sites[site_index]` and every
+  earlier-executed dynamic instance of other sites (`trace_index <
+  inst.trace_index`, plus untracked prefix instances).
+
+  Args:
+    sites: All tracked assertion sites for the verifier in site-index order.
+    site_index: Position of the target site in `sites`.
+
+  Yields:
+    One Z3 candidate expression per dynamic instance of `sites[site_index]`.
+
+  Raises:
+    IndexError: If `site_index` is negative or >= `len(sites)`.
+  """
+  _check_site_index(sites, site_index)
+  site = sites[site_index]
+  deltas = _partition_other_holds(sites, site_index)
+  earlier_same_holds: list[z3.BoolRef] = []
+  earlier_other_holds: list[z3.BoolRef] = []
+  for k, inst in enumerate(site.instances):
+    if deltas is not None:
+      earlier_other_holds.extend(deltas[k])
+      other_holds: Sequence[z3.BoolRef] = earlier_other_holds
+    else:
+      other_holds = _earlier_other_holds(sites, site_index, inst)
+    clauses = [*earlier_same_holds, *other_holds, inst.violate_expr()]
+    yield z3.And(*clauses) if len(clauses) > 1 else clauses[0]
+    earlier_same_holds.append(inst.hold_expr())
+
+
+def _fold_first_expr(
+    sites: Sequence[AssertionSite],
+    site_index: int,
+    *,
+    require_violation: bool,
+) -> z3.BoolRef:
+  """Builds a Horner formula for the first violated or reachable instance."""
+  _check_site_index(sites, site_index)
+  instances = sites[site_index].instances
+  if not instances:
+    return z3.BoolVal(False)
+  deltas = _partition_other_holds(sites, site_index)
+  acc: z3.BoolRef | None = None
+  for k in range(len(instances) - 1, -1, -1):
+    inst = instances[k]
+    if require_violation:
+      target = inst.violate_expr()
+    else:
+      target = inst.guard if inst.guard is not None else z3.BoolVal(True)
+    if deltas is not None:
+      body = (
+          target
+          if acc is None
+          else z3.Or(target, z3.And(inst.hold_expr(), acc))
+      )
+      delta = deltas[k]
+      acc = z3.And(*delta, body) if delta else body
+    else:
+      other_holds = _earlier_other_holds(sites, site_index, inst)
+      step = z3.And(*other_holds, target) if other_holds else target
+      acc = step if acc is None else z3.Or(step, z3.And(inst.hold_expr(), acc))
+  assert acc is not None
+  return acc
+
+
+def violate_first_expr(
+    sites: Sequence[AssertionSite], site_index: int
+) -> z3.BoolRef:
+  """Returns expression for `sites[site_index]` being the first site violated.
+
+  For fully tracked sites with non-decreasing `trace_index`, folds other-site
+  hold deltas into a right-nested Horner formula (`O(N + M)` size, `O(M log M +
+  N)` construction time across `N` target and `M` other-site instances). Falls
+  back to per-instance scans for untracked, mixed, or unsorted sites.
+
+  Args:
+    sites: All tracked assertion sites for the verifier in site-index order.
+    site_index: Position of the target site in `sites`.
+
+  Returns:
+    A Z3 boolean expression satisfied iff an instance of `sites[site_index]` is
+    violated first.
+
+  Raises:
+    IndexError: If `site_index` is negative or >= `len(sites)`.
+  """
+  return _fold_first_expr(sites, site_index, require_violation=True)
+
+
+def guard_reachable_first_expr(
+    sites: Sequence[AssertionSite], site_index: int
+) -> z3.BoolRef:
+  """Returns expression for reaching `sites[site_index]` with prior holds true.
+
+  Matches the dynamic execution-order semantics of `violate_first_expr`, but
+  checks only that some target instance's guard is active rather than that its
+  condition fails. Used by `z3_harness_main` so branch-rejection asserts before
+  a later reuse of an earlier helper are not falsely flagged vacuous.
+
+  Args:
+    sites: All tracked assertion sites for the verifier in site-index order.
+    site_index: Position of the target site in `sites`.
+
+  Returns:
+    A Z3 boolean expression satisfied iff some instance of `sites[site_index]`
+    is reachable after every earlier dynamic instance holds.
+
+  Raises:
+    IndexError: If `site_index` is negative or >= `len(sites)`.
+  """
+  return _fold_first_expr(sites, site_index, require_violation=False)
 
 
 def extract_message_hint(msg_val: ir.Value) -> str:

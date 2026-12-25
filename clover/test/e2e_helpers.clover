@@ -21,21 +21,23 @@ import e2e_base_helpers
 MAX_CONFINED_VALUE: int = 100
 
 
-def has_min_rank(t: tensor, min_rank: int) -> bool:
+def has_min_rank(t: value[tensor], min_rank: int) -> bool:
   """Returns True if `t` is ranked and has rank >= `min_rank`."""
-  return e2e_base_helpers.is_ranked(t) and len(t.shape) >= min_rank
+  return e2e_base_helpers.is_ranked(t) and len(t.type.shape) >= min_rank
 
 
-def is_ranked_1d(t: tensor) -> bool:
+def is_ranked_1d(t: value[tensor]) -> bool:
   """Returns True if `t` is ranked and has rank 1."""
-  return e2e_base_helpers.is_ranked(t) and len(t.shape) == 1
+  return e2e_base_helpers.is_ranked(t) and len(t.type.shape) == 1
 
 
-def shapes_match(a: tensor, b: tensor) -> bool:
+def shapes_match(a: value[tensor], b: value[tensor]) -> bool:
   """Returns True if both tensors are ranked and have identical shapes."""
   return (
-      a.shape is not None
-      and b.shape is not None
-      and len(a.shape) == len(b.shape)
-      and all(a.shape[i] == b.shape[i] for i in range(len(a.shape)))
+      a.type.shape is not None
+      and b.type.shape is not None
+      and len(a.type.shape) == len(b.type.shape)
+      and all(
+          a.type.shape[i] == b.type.shape[i] for i in range(len(a.type.shape))
+      )
   )

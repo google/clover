@@ -20,7 +20,7 @@ attributes, attribute presence and constraints, group sizes, and struct member
 types via `cpp_emitter.verbatim`.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import types as py_types
 from typing import Any
@@ -253,6 +253,172 @@ def _required_value_mlir_type(
   if not isinstance(clover_type, types_mod.TypeRef):
     return None
   return namespaces.lookup_value_struct_mlir_type(emitter, clover_type.name_val)
+
+
+_EXTENDED_FLOAT_TYPE_CLASSES: Mapping[fp.FloatFormat, tuple[str, str]] = (
+    py_types.MappingProxyType({
+        fp.FloatFormat.F4_E2M1FN: ('mlir::Float4E2M1FNType', 'f4E2M1FN'),
+        fp.FloatFormat.F6_E2M3FN: ('mlir::Float6E2M3FNType', 'f6E2M3FN'),
+        fp.FloatFormat.F6_E3M2FN: ('mlir::Float6E3M2FNType', 'f6E3M2FN'),
+        fp.FloatFormat.F8_E3M4: ('mlir::Float8E3M4Type', 'f8E3M4'),
+        fp.FloatFormat.F8_E4M3: ('mlir::Float8E4M3Type', 'f8E4M3'),
+        fp.FloatFormat.F8_E4M3B11FNUZ: (
+            'mlir::Float8E4M3B11FNUZType',
+            'f8E4M3B11FNUZ',
+        ),
+        fp.FloatFormat.F8_E4M3FN: ('mlir::Float8E4M3FNType', 'f8E4M3FN'),
+        fp.FloatFormat.F8_E4M3FNUZ: ('mlir::Float8E4M3FNUZType', 'f8E4M3FNUZ'),
+        fp.FloatFormat.F8_E5M2: ('mlir::Float8E5M2Type', 'f8E5M2'),
+        fp.FloatFormat.F8_E5M2FNUZ: ('mlir::Float8E5M2FNUZType', 'f8E5M2FNUZ'),
+        fp.FloatFormat.F8_E8M0FNU: ('mlir::Float8E8M0FNUType', 'f8E8M0FNU'),
+    })
+)
+
+
+def _value_type_guard_spec(
+    emitter: Any, inner_type: types_mod.Type
+) -> tuple[Callable[[str], str], str, str] | None:
+  """Returns prologue guard spec for a `ValueType`'s inner type, if constrained.
+
+  Note that `ValueType.to_mlir_type()` erases wildcard scalar and complex inner
+  types (`int<*>`, `si*`, `ui*`, `f*`, `complex<*>`, `complex<f*>`,
+  `complex<i*>`) to `!clover.value<!clover.clover_type<ANY>>`, so the wildcard
+  branches below only fire when `StructMetadata` is constructed directly in
+  Python rather than parsed from serialized MLIR IR.
+
+  Args:
+    emitter: Active C++ emitter instance used for namespace qualification and
+      value-struct lookup.
+    inner_type: The Clover `Type` wrapped by `ValueType`.
+
+  Returns:
+    A `(fail_cond_fn, singular_desc, plural_desc)` tuple where `fail_cond_fn(t)`
+    produces a verbatim-escaped C++ failure predicate interpolating `t` at most
+    once, or `None` when `inner_type` is intentionally unconstrained
+    (`RuntimeType` or `AnyType`).
+
+  Raises:
+    ValueError: If `inner_type` is an unsupported `FloatFormat`, an unresolved
+      `TypeRef` not mapping to a built-in value struct, or an unhandled concrete
+      `Type` subclass.
+  """
+  match inner_type:
+    case types_mod.BoolType():
+      return (
+          lambda t: f'!{t}.isSignlessInteger(1)',
+          'a 1-bit signless integer (i1)',
+          '1-bit signless integers (i1)',
+      )
+    case types_mod.StringType():
+      str_cpp = namespaces.qualify_cpp_name(emitter, 'mlir::clover::StringType')
+      return (
+          lambda t: f'!llvm::isa<{str_cpp}>({t})',
+          'a Clover string',
+          'Clover strings',
+      )
+    case types_mod.ComplexType(element_type=elem_type):
+      complex_cpp = namespaces.qualify_cpp_name(emitter, 'mlir::ComplexType')
+      elem_spec = (
+          _value_type_guard_spec(emitter, elem_type)
+          if elem_type is not None
+          else None
+      )
+      if elem_spec is None:
+        return (
+            lambda t: f'!llvm::isa<{complex_cpp}>({t})',
+            'a complex value',
+            'complex values',
+        )
+      elem_fail, _, elem_plural = elem_spec
+      elem_cond = elem_fail('c.getElementType()')
+      type_cpp = namespaces.qualify_cpp_name(emitter, 'mlir::Type')
+      return (
+          lambda t: (
+              f'[]({type_cpp} ty) {{{{ auto c ='
+              f' llvm::dyn_cast<{complex_cpp}>(ty); return !c ||'
+              f' ({elem_cond}); }}({t})'
+          ),
+          f'a complex value of {elem_plural}',
+          f'complex values of {elem_plural}',
+      )
+    case types_mod.QuantizedType():
+      quant_cpp = namespaces.qualify_cpp_name(
+          emitter, 'mlir::quant::QuantizedType'
+      )
+      return (
+          lambda t: f'!llvm::isa<{quant_cpp}>({t})',
+          'a quantized value',
+          'quantized values',
+      )
+    case types_mod.IntegerType(width=width, signed=signed):
+      if width is None:
+        if bool(signed):
+          return (
+              lambda t: f'!{t}.isSignedInteger()',
+              'a signed integer',
+              'signed integers',
+          )
+        if inner_type.is_unsigned:
+          return (
+              lambda t: f'!{t}.isUnsignedInteger()',
+              'an unsigned integer',
+              'unsigned integers',
+          )
+        # Matches `builtins.ISINSTANCE_TYPE_CLASSES['int']` (which accepts
+        # signless `i1`); keep aligned if C++ `int` later excludes `i1`.
+        int_cpp = namespaces.qualify_cpp_name(emitter, 'mlir::IntegerType')
+        return (
+            lambda t: f'!llvm::isa<{int_cpp}>({t})',
+            'an integer',
+            'integers',
+        )
+      type_method, desc = _int_type_predicate(inner_type)
+      article = (
+          'an' if width in (8, 11, 18) or str(width).startswith('8') else 'a'
+      )
+      return (lambda t: f'!{t}.{type_method}', f'{article} {desc}', f'{desc}s')
+    case types_mod.FloatType(fmt=fmt):
+      if fmt is None:
+        float_cpp = namespaces.qualify_cpp_name(emitter, 'mlir::FloatType')
+        return (
+            lambda t: f'!llvm::isa<{float_cpp}>({t})',
+            'a floating-point value',
+            'floating-point values',
+        )
+      spec = _FLOAT_ATTR_PREDICATES.get(fmt)
+      if spec is not None:
+        type_method, attr_desc = spec
+        desc = attr_desc.removesuffix(' attribute')
+        return (lambda t: f'!{t}.{type_method}', f'a {desc}', f'{desc}s')
+      ext_spec = _EXTENDED_FLOAT_TYPE_CLASSES.get(fmt)
+      if ext_spec is not None:
+        cpp_cls, label = ext_spec
+        qualified_cls = namespaces.qualify_cpp_name(emitter, cpp_cls)
+        return (
+            lambda t: f'!llvm::isa<{qualified_cls}>({t})',
+            f'an {label} float',
+            f'{label} floats',
+        )
+      raise ValueError(f'Unsupported FloatFormat for prologue guard: {fmt}')
+    case types_mod.TypeRef(name_val=name):
+      guard_spec = namespaces.lookup_value_struct_mlir_type(emitter, name)
+      if guard_spec is None:
+        raise ValueError(
+            f'Unsupported ValueType inner TypeRef for prologue guard: {name!r}'
+        )
+      cpp_type, singular_desc, plural_desc = guard_spec
+      qualified_type = namespaces.qualify_cpp_name(emitter, cpp_type)
+      return (
+          lambda t: f'!llvm::isa<{qualified_type}>({t})',
+          singular_desc,
+          plural_desc,
+      )
+    case types_mod.RuntimeType() | types_mod.AnyType():
+      return None
+    case _:
+      raise ValueError(
+          f'Unsupported ValueType inner type for prologue guard: {inner_type}'
+      )
 
 
 def emit_attr_guards(
@@ -522,6 +688,56 @@ def emit_segment_sizes_guard(
   )
 
 
+def _emit_member_type_guard(
+    op_val: ir.Value,
+    *,
+    member_name: str,
+    getter: str,
+    ods_getter: str | None,
+    fail_cond_fn: Callable[[str], str],
+    is_optional: bool = False,
+    is_variadic: bool = False,
+    value_type_name: str = 'mlir::Value',
+    singular_desc: str = 'a tensor',
+    plural_desc: str = 'tensors',
+) -> None:
+  """Emits a fallible prologue type guard for an operand/result member."""
+  if is_variadic:
+    effective_getter = ods_getter or getter
+    verbatim.emit_for_each_guard_return_error(
+        f'{value_type_name} element',
+        f'{{}}.{effective_getter}',
+        [op_val],
+        fail_cond_fn('element.getType()'),
+        [],
+        op_val,
+        f'{member_name} must be {plural_desc}',
+    )
+    return
+
+  if ods_getter:
+    val_expr = verbatim.emit_deref_first('{}', ods_getter)
+    presence_check = f'!{{}}.{ods_getter}.empty() &&'
+  else:
+    val_expr = f'{{}}.{getter}'
+    presence_check = f'{{}}.{getter} &&'
+
+  type_check = fail_cond_fn(f'{val_expr}.getType()')
+  if is_optional:
+    cond_fmt = f'{presence_check} {type_check}'
+    cond_args = [op_val, op_val]
+  else:
+    cond_fmt = type_check
+    cond_args = [op_val]
+
+  verbatim.emit_guard_return_error(
+      cond_fmt,
+      cond_args,
+      op_val,
+      f'{member_name} must be {singular_desc}',
+  )
+
+
 def emit_tensor_member_guard(
     op_val: ir.Value,
     *,
@@ -550,39 +766,17 @@ def emit_tensor_member_guard(
     singular_desc: Singular type phrase for diagnostics (e.g. `'a tensor'`).
     plural_desc: Plural type phrase for diagnostics (e.g. `'tensors'`).
   """
-  if is_variadic:
-    effective_getter = ods_getter or getter
-    verbatim.emit_for_each_guard_return_error(
-        f'{value_type_name} element',
-        f'{{}}.{effective_getter}',
-        [op_val],
-        f'!llvm::isa<{tensor_type_name}>(element.getType())',
-        [],
-        op_val,
-        f'{member_name} must be {plural_desc}',
-    )
-    return
-
-  if ods_getter:
-    val_expr = verbatim.emit_deref_first('{}', ods_getter)
-    presence_check = f'!{{}}.{ods_getter}.empty() &&'
-  else:
-    val_expr = f'{{}}.{getter}'
-    presence_check = f'{{}}.{getter} &&'
-
-  isa_check = f'!llvm::isa<{tensor_type_name}>({val_expr}.getType())'
-  if is_optional:
-    cond_fmt = f'{presence_check} {isa_check}'
-    cond_args = [op_val, op_val]
-  else:
-    cond_fmt = isa_check
-    cond_args = [op_val]
-
-  verbatim.emit_guard_return_error(
-      cond_fmt,
-      cond_args,
+  _emit_member_type_guard(
       op_val,
-      f'{member_name} must be {singular_desc}',
+      member_name=member_name,
+      getter=getter,
+      ods_getter=ods_getter,
+      fail_cond_fn=lambda t: f'!llvm::isa<{tensor_type_name}>({t})',
+      is_optional=is_optional,
+      is_variadic=is_variadic,
+      value_type_name=value_type_name,
+      singular_desc=singular_desc,
+      plural_desc=plural_desc,
   )
 
 
@@ -744,6 +938,30 @@ def emit_verifier_prologue(
     elif isinstance(member_type, types_mod.ListType):
       is_variadic = True
       inner_type = member_type.element_type
+
+    if isinstance(inner_type, types_mod.ValueType):
+      val_guard = _value_type_guard_spec(emitter, inner_type.inner_type)
+      if val_guard is None:
+        continue
+      fail_cond_fn, singular_desc, plural_desc = val_guard
+      value_name = (
+          namespaces.qualify_cpp_name(emitter, 'mlir::Value')
+          if is_variadic
+          else 'mlir::Value'
+      )
+      _emit_member_type_guard(
+          emitter.fn_args[0],
+          member_name=member_name,
+          getter=getter,
+          ods_getter=ods_getter,
+          fail_cond_fn=fail_cond_fn,
+          is_optional=is_optional,
+          is_variadic=is_variadic,
+          value_type_name=value_name,
+          singular_desc=singular_desc,
+          plural_desc=plural_desc,
+      )
+      continue
 
     guard_spec = _required_value_mlir_type(emitter, inner_type)
     if guard_spec is None:

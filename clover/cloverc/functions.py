@@ -200,8 +200,8 @@ def _validate_class_body(
   ]
   if len(verify_stmt) != 1:
     raise ValueError(
-        f'Verifier class {node.name} does not define exactly one "verify" '
-        f'  method. @ {ctx.get_location_str(node)}'
+        f'Verifier class {node.name} does not define exactly one "verify"'
+        f' method. @ {ctx.get_location_str(node)}'
     )
 
   const_stmts: list[ast.Assign | ast.AnnAssign] = []
@@ -250,23 +250,59 @@ def _verifier_op_struct(
         f'Verifier class {node.name} does not inherit from clover.Verifier'
         f' @ {ctx.get_location_str(node)}'
     )
+  total_bases = len(base_names)
   base_names.remove('clover.Verifier')
   if len(base_names) != 1:
+    noun = 'base' if total_bases == 1 else 'bases'
     raise ValueError(
-        f'Verifier class {node.name} has {len(base_names)} bases, expected 2: '
-        f'{"clover.Verifier"} and {base_names}'
+        f'Verifier class {node.name} has {total_bases} {noun}, expected 2:'
+        ' clover.Verifier and one target op class @'
+        f' {ctx.get_location_str(node)}'
     )
   op_class = base_names[0]
 
-  enclosing_class_type = ctx.current_scope.get_type(op_class)
-  if enclosing_class_type is None:
-    raise ValueError(f'Could not find symbol for enclosing class {op_class}')
+  try:
+    enclosing_class_type = ctx.current_scope.get_type(op_class)
+  except ValueError as e:
+    raise ValueError(
+        f'Target op class {op_class!r} was not found in the TableGen JSON'
+        f' schema @ {ctx.get_location_str(node)}'
+    ) from e
   if not isinstance(enclosing_class_type, types_mod.StructType):
     raise ValueError(
-        f'Enclosing class {op_class} is not a struct type: '
-        f'{enclosing_class_type}'
+        f'Enclosing class {op_class} is not a struct type:'
+        f' {enclosing_class_type} @ {ctx.get_location_str(node)}'
     )
   return enclosing_class_type
+
+
+def _has_value_to_bare_any(
+    expected: types_mod.Type, actual: types_mod.Type
+) -> bool:
+  """Returns whether `actual` supplies a `ValueType` for a bare `AnyType`.
+
+  `ValueType(AnyType())` (`value[Any]`) is intentionally allowed because it
+  preserves SSA value semantics rather than erasing the wrapper.
+
+  Args:
+    expected: The target Clover type annotation.
+    actual: The supplied Clover value type.
+
+  Returns:
+    True if `actual` matches a `ValueType` (including inside `list` or
+    `optional`) against a bare `AnyType` position in `expected`.
+  """
+  if isinstance(expected, types_mod.AnyType):
+    return types_mod.contains_value_type(actual)
+  if isinstance(expected, types_mod.ListType) and isinstance(
+      actual, types_mod.ListType
+  ):
+    return _has_value_to_bare_any(expected.element_type, actual.element_type)
+  if isinstance(expected, types_mod.OptionalType) and isinstance(
+      actual, types_mod.OptionalType
+  ):
+    return _has_value_to_bare_any(expected.inner_type, actual.inner_type)
+  return False
 
 
 def collect_captured_entries(
@@ -385,17 +421,31 @@ def emit_call(converter: Any, node: ast.Call) -> None:
     _emit_getattr(converter, node)
     return
 
+  if node.keywords:
+    kw_names = ', '.join(
+        kw.arg if kw.arg is not None else '**kwargs' for kw in node.keywords
+    )
+    raise ValueError(
+        f'Keyword arguments ({kw_names}) are not supported in function calls;'
+        f' pass arguments positionally @ {converter._get_location(node)}'
+    )
+
   resolved_func = converter._visit_node(node.func)
   func_val = cast(ir.Value, resolved_func.value)
   func_type = resolved_func.type
-  callee_name = ir.StringAttr(getattr(func_val, 'attributes')['sym_name']).value
 
   if not isinstance(func_type, types_mod.FunctionType):
     raise ValueError(
-        f'Called object is not a function @ {converter._get_location(node)}'
+        f'Called object is not a function (got {func_type}) @'
+        f' {converter._get_location(node)}'
     )
+  callee_name = ir.StringAttr(getattr(func_val, 'attributes')['sym_name']).value
   expected_inputs = builtins.get_expected_inputs(
-      callee_name, len(node.args), func_type, converter._get_location(node)
+      callee_name,
+      len(node.args),
+      func_type,
+      converter._get_location(node),
+      wrap_ssa_values=converter.ctx.wrap_ssa_values,
   )
 
   # `all()` and `any()` unroll their statically-sized sequence argument into
@@ -421,6 +471,13 @@ def emit_call(converter: Any, node: ast.Call) -> None:
           f'but got {arg_type} instead of {expected_type} for arg #{i} @'
           f' {converter._get_location(node)}'
       )
+    if callee_name not in builtins.BUILTIN_FN_MAP:
+      reject_value_to_bare_any(
+          expected_type,
+          arg_type,
+          f'Function {callee_name} arg #{i}',
+          converter.ctx.get_ir_location(node),
+      )
     assert arg_value is not None, (
         f'Expected SSA value for node: {ast.dump(arg)} @'
         f' {converter._get_location(arg)}'
@@ -444,6 +501,42 @@ def emit_call(converter: Any, node: ast.Call) -> None:
     )
     captured_args.append(cap_val)
 
+  # TODO: Handle this or any builtin out-of-line.
+  isinstance_target: types_mod.Type | None = None
+  if callee_name == 'isinstance':
+    subject_type = arg_types[0]
+    unwrapped_subject, is_opt_subject = unwrap_optionals(subject_type)
+    if isinstance(unwrapped_subject, types_mod.ValueType):
+      if is_opt_subject:
+        raise ValueError(
+            'Cannot call isinstance() directly on optional SSA value'
+            f' {subject_type}; check `is not None` and inspect its MLIR type'
+            ' via `.type` (e.g., `x is not None and isinstance(x.type, ...)`)'
+            f' @ {converter.ctx.get_ir_location(node)}'
+        )
+      raise ValueError(
+          f'Cannot call isinstance() directly on SSA value {subject_type};'
+          ' inspect its MLIR type via `.type` (e.g., `isinstance(x.type, ...)`)'
+          f' @ {converter.ctx.get_ir_location(node)}'
+      )
+
+    target_type_meta = arg_types[1]
+    if not isinstance(target_type_meta, types_mod.TypeMetaType):
+      raise ValueError(
+          'isinstance() second argument must be a type @'
+          f' {converter._get_location(node)}'
+      )
+    target_type = target_type_meta.represented_type
+    if (
+        target_type is None
+        or ir_utils.defining_op_name(args[1]) != 'clover.get_global_symbol'
+    ):
+      raise ValueError(
+          'isinstance() second argument must be a valid static type symbol @'
+          f' {converter._get_location(node)}'
+      )
+    isinstance_target = target_type
+
   constant_value = comptime_eval.eval_expr(node, converter.resolved_nodes)
   if constant_value is scope_mod.NOT_CONSTANT:
     converter._resolve_node(
@@ -459,33 +552,34 @@ def emit_call(converter: Any, node: ast.Call) -> None:
   else:
     converter._resolve_constant(node, constant_value, func_type.output())
 
-  # TODO: Handle this or any builtin out-of-line.
   if callee_name == 'isinstance':
-    target_type_meta = arg_types[1]
-    if not isinstance(target_type_meta, types_mod.TypeMetaType):
-      raise ValueError(
-          'isinstance() second argument must be a type @'
-          f' {converter._get_location(node)}'
-      )
-    target_type = target_type_meta.represented_type
-    if target_type is None:
-      raise ValueError(
-          'isinstance() second argument must be a valid type @'
-          f' {converter._get_location(node)}'
-      )
-
+    assert isinstance_target is not None
     subject_node = node.args[0]
     subject_type = arg_types[0]
     if isinstance(subject_type, types_mod.TypeMetaType):
-      new_type = types_mod.TypeMetaType(target_type)
+      new_type = types_mod.TypeMetaType(isinstance_target)
     else:
-      new_type = target_type
+      new_type = isinstance_target
 
     # Record narrowing for the subject node so `assert`, `if`, `and`, etc.
     # refine its type in the appropriate control-flow branch.
-    if isinstance(
-        subject_type, types_mod.RuntimeType
-    ) or subject_type.describes(new_type):
+    if (
+        isinstance(subject_type, types_mod.RuntimeType)
+        or (
+            isinstance(subject_type, types_mod.TypeMetaType)
+            and isinstance(new_type, types_mod.TypeMetaType)
+            and (
+                subject_type.represented_type is None
+                or isinstance(
+                    subject_type.represented_type, types_mod.RuntimeType
+                )
+                or types_mod.describes_exact_int(
+                    subject_type.represented_type, isinstance_target
+                )
+            )
+        )
+        or subject_type.describes(new_type)
+    ):
       converter.node_narrowings[node] = ([(subject_node, new_type)], [])
   elif func_type.narrowed_params:
     call_when_true: narrowing.NarrowingList = []
@@ -493,11 +587,11 @@ def emit_call(converter: Any, node: ast.Call) -> None:
       if param_idx < len(node.args):
         arg_node = node.args[param_idx]
         arg_type = arg_types[param_idx]
-        # A `type_meta` parameter is annotated as `RuntimeType("type_meta")`,
-        # so `isinstance(param, int)` inside the helper narrows `param` to
-        # `IntegerType()`. When the caller passes a `TypeMetaType` expression
-        # (such as `t.element_type`), re-wrap the narrowed type in
-        # `TypeMetaType` so the caller's attribute stays a `TypeMetaType`.
+        # A helper with an `Any`-annotated parameter narrows `param` directly
+        # (e.g. to `IntegerType()` via `isinstance(param, int)`). When the
+        # caller passes a `TypeMetaType` expression (such as
+        # `t.type.element_type`), re-wrap the narrowed type in `TypeMetaType`
+        # so the caller's attribute stays a `TypeMetaType`.
         if isinstance(arg_type, types_mod.TypeMetaType) and not isinstance(
             narrowed_type, types_mod.TypeMetaType
         ):
@@ -532,7 +626,19 @@ def emit_function_def(converter: Any, node: ast.FunctionDef) -> None:
     converter.scope.add_type(node.name, builtin_sym.type)
     return
 
-  # TODO: kwargs and other missing stuff.
+  if (
+      node.args.defaults
+      or node.args.posonlyargs
+      or node.args.kwonlyargs
+      or node.args.vararg is not None
+      or node.args.kwarg is not None
+  ):
+    raise ValueError(
+        f'Function {node.name} uses unsupported parameter syntax (default'
+        ' values, positional-only arguments, keyword-only arguments, *args, or'
+        f' **kwargs) @ {converter._get_location(node)}'
+    )
+
   args: list[tuple[str, types_mod.Type]] = []
   for arg in node.args.args:
     if arg.arg == 'self':
@@ -756,6 +862,13 @@ def emit_function_def(converter: Any, node: ast.FunctionDef) -> None:
                 f'Function {node.name} expected return type {return_type}, '
                 f'but got {return_val_type} @ {converter._get_location(node)}'
             )
+        assert return_val_type is not None
+        reject_value_to_bare_any(
+            return_type,
+            return_val_type,
+            f'Function {node.name} return value',
+            converter.ctx.get_ir_location(last_node),
+        )
 
         assert return_val is not None
         if not isinstance(return_val, ir.Value):
@@ -892,3 +1005,45 @@ def emit_return(converter: Any, node: ast.Return) -> None:
 def module_symbol_prefix(module_path: types_mod.ModulePath) -> str:
   """Returns the MLIR symbol prefix for top-level functions in `module_path`."""
   return symbols.module_symbol_prefix(module_path)
+
+
+def reject_value_to_bare_any(
+    expected: types_mod.Type,
+    actual: types_mod.Type,
+    context: str,
+    loc: ir.Location,
+) -> None:
+  """Raises `ValueError` when `actual` supplies a `ValueType` for bare `Any`.
+
+  Args:
+    expected: The target Clover type annotation.
+    actual: The supplied Clover value type.
+    context: Short phrase naming the call argument, return value, or target.
+    loc: Source location for the diagnostic.
+
+  Raises:
+    ValueError: If `actual` erases a `ValueType` into a bare `AnyType`.
+  """
+  if _has_value_to_bare_any(expected, actual):
+    raise ValueError(
+        f'{context} cannot accept SSA value type {actual} as bare `Any`'
+        f' ({expected}); use `value[Any]` (or inspect `.type`) instead @ {loc}'
+    )
+
+
+def unwrap_optionals(
+    clover_type: types_mod.Type,
+) -> tuple[types_mod.Type, bool]:
+  """Peels all outer `OptionalType` wrappers from `clover_type`.
+
+  Args:
+    clover_type: The Clover type to unwrap.
+
+  Returns:
+    A `(inner, was_optional)` pair where `inner` is not an `OptionalType`.
+  """
+  was_optional = False
+  while isinstance(clover_type, types_mod.OptionalType):
+    clover_type = clover_type.inner_type
+    was_optional = True
+  return clover_type, was_optional

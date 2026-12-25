@@ -114,6 +114,7 @@ def _check_parsed_mlir_with_z3(
   try:
 
     def pin_tensor(z3_val: Any, mlir_type: ir.Type) -> None:
+      z3_val = z3_utils.unwrap_value_expr(z3_val)
       unwrapped = (
           tensor_sort.unwrap_fn(z3_val)
           if z3_val.sort() == gen.opaque_runtime_sort

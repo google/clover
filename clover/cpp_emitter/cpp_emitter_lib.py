@@ -15,7 +15,7 @@
 
 """Emits C++ code from the Clover MLIR dialect."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 import functools
 from typing import Any, Union, cast
 
@@ -350,7 +350,18 @@ class CppEmitter:
         verbatim.emit_raw_line(comment)
 
     handler = self.handlers.get(op.name, self.visit_unhandled)
-    result = handler(op)
+    try:
+      result = handler(op)
+    except ValueError as err:
+      if ' (at ' not in str(err):
+        loc = extract_source_location(op.location)
+        if loc is not None:
+          snippet = extract_source_snippet(op.location)
+          ctx = f'{loc[0]}:{loc[1]}'
+          if snippet:
+            ctx = f'{ctx}: {snippet}'
+          raise ValueError(f'{err} (at {ctx})') from err
+      raise
     if result is not None:
       return result
     return ir.WalkResult.ADVANCE
@@ -643,6 +654,43 @@ class CppEmitter:
     if pred not in pred_to_emitc_val:
       raise ValueError(f'Unsupported predicate: {pred}')
 
+    if pred in (clover_attrs.ComparePred.EQ, clover_attrs.ComparePred.NE):
+      lhs_is_str = member_access.is_str_global_symbol_val(op.operands[0])
+      rhs_is_str = member_access.is_str_global_symbol_val(op.operands[1])
+      if lhs_is_str and rhs_is_str:
+        self.value_map[op.result] = self.get_value(
+            emitc.ConstantOp(
+                value=ir.BoolAttr.get(pred == clover_attrs.ComparePred.EQ),
+                result=op.result.type,
+            )
+        )
+        return
+      other_ir: ir.Value | None = None
+      if lhs_is_str and types_mod.TypeMetaType.matches(
+          str(op.operands[1].type)
+      ):
+        other_ir = op.operands[1]
+      elif rhs_is_str and types_mod.TypeMetaType.matches(
+          str(op.operands[0].type)
+      ):
+        other_ir = op.operands[0]
+      if other_ir is not None:
+        other_emitc = self._get_emitc_value(other_ir)
+        str_type_cpp = namespaces.qualify_cpp_name(
+            self, 'mlir::clover::StringType'
+        )
+        is_str = emitc.CallOpaqueOp(
+            result=[op.result.type],
+            callee=f'llvm::isa_and_present<{str_type_cpp}>',
+            arg_operands=[other_emitc],
+        ).results[0]
+        if pred == clover_attrs.ComparePred.NE:
+          res = self.get_value(emitc.LogicalNotOp(op.result.type, is_str))
+        else:
+          res = self.get_value(is_str)
+        self.value_map[op.result] = res
+        return
+
     lhs = self._get_emitc_value(op.operands[0])
     rhs = self._get_emitc_value(op.operands[1])
     self.value_map[op.result] = self.get_value(
@@ -847,6 +895,7 @@ def _analyze_fallible_helpers(
     helper_funcs: Sequence[func.FuncOp],
     verifier_funcs: Sequence[func.FuncOp],
     struct_parents: Mapping[str, str | None] | None = None,
+    enum_names: Set[str] = frozenset(),
 ) -> tuple[set[str], set[str]]:
   """Classifies fallible helpers and those needing an implicit op receiver arg."""
   helper_map = {_clean_sym(f.name.value): f for f in helper_funcs}
@@ -878,7 +927,7 @@ def _analyze_fallible_helpers(
   module_has_verifier_with_op_receiver = any(
       symbols.is_verifier_func(f)
       and 'clover_base_op' in f.attributes
-      and _has_op_receiver_arg(f, struct_parents)
+      and _has_op_receiver_arg(f, struct_parents, enum_names)
       for f in verifier_funcs
   )
 
@@ -886,7 +935,7 @@ def _analyze_fallible_helpers(
   if module_has_verifier_with_op_receiver:
     for name, f in helper_map.items():
       if name in fallible_helpers and not _has_op_receiver_arg(
-          f, struct_parents
+          f, struct_parents, enum_names
       ):
         clean = _clean_sym(f.name.value)
         fallible_helpers_needing_op_arg.update(
@@ -908,6 +957,7 @@ def _classify_func_op_receiver(
     fallible_helpers: set[str],
     fallible_helpers_needing_op_arg: set[str],
     struct_parents: Mapping[str, str | None] | None = None,
+    enum_names: Set[str] = frozenset(),
 ) -> tuple[bool, bool, bool]:
   """Returns `(is_fallible, needs_op_arg, has_op_receiver)` for `input_func`."""
   clean_func_name = _clean_sym(input_func.name.value)
@@ -922,11 +972,11 @@ def _classify_func_op_receiver(
   )
   if is_verifier:
     has_op_receiver = 'clover_base_op' in input_func.attributes and (
-        _has_op_receiver_arg(input_func, struct_parents)
+        _has_op_receiver_arg(input_func, struct_parents, enum_names)
     )
   elif is_fallible:
     has_op_receiver = needs_op_arg or _has_op_receiver_arg(
-        input_func, struct_parents
+        input_func, struct_parents, enum_names
     )
   else:
     has_op_receiver = False
@@ -941,6 +991,7 @@ def _emit_function(
     emit_assert_notes: bool,
     emit_mutation_hooks: bool,
     emit_source_locations: bool,
+    enum_names: Set[str] = frozenset(),
     fallible_helpers: set[str],
     fallible_helpers_needing_op_arg: set[str],
     is_verifier: bool,
@@ -959,6 +1010,7 @@ def _emit_function(
       fallible_helpers=fallible_helpers,
       fallible_helpers_needing_op_arg=fallible_helpers_needing_op_arg,
       struct_parents=struct_parents,
+      enum_names=enum_names,
   )
 
   clover_result_types = ir.FunctionType(input_func.type).results
@@ -1006,8 +1058,9 @@ def _emit_function(
       namespaces.map_type(emitter, arg.type) for arg in clover_args
   ]
   if needs_op_arg:
+    verbatim.emit_raw_line('template <typename CloverOpT>')
     emitc_input_types = [
-        ir.Type.parse('!emitc.opaque<"auto">')
+        ir.Type.parse('!emitc.opaque<"CloverOpT">')
     ] + emitc_input_types
 
   if is_verifier or (is_fallible and not returns_failure_or):
@@ -1081,6 +1134,57 @@ def _emit_helper_functions(
   verbatim.emit_raw_line('}  // namespace')
 
 
+_MLIR_VALUE_OR_TYPE_OPAQUES = frozenset({
+    '!emitc.opaque<"Type">',
+    '!emitc.opaque<"Value">',
+    '!emitc.opaque<"mlir::Type">',
+    '!emitc.opaque<"mlir::Value">',
+})
+
+
+def _isinstance_subject_is_mlir(
+    ir_type: ir.Type,
+    struct_parents: Mapping[str, str | None] | None = None,
+) -> bool:
+  """Returns whether `ir_type` lowers to `mlir::Value` or `mlir::Type`."""
+  type_str = str(ir_type)
+  if type_str in _MLIR_VALUE_OR_TYPE_OPAQUES:
+    return True
+  try:
+    clover_t = types_mod.parse_clover_type(type_str)
+  except ValueError:
+    return False
+  if isinstance(
+      clover_t,
+      (
+          types_mod.AnyType,
+          types_mod.CloverType,
+          types_mod.RuntimeType,
+          types_mod.TypeMetaType,
+          types_mod.ValueType,
+      ),
+  ):
+    return True
+  return isinstance(clover_t, types_mod.TypeRef) and (
+      namespaces.is_value_struct_name(struct_parents, clover_t.name_val)
+  )
+
+
+def _skips_str_type_header(
+    use: ir.OpOperand,
+    struct_parents: Mapping[str, str | None] | None = None,
+) -> bool:
+  """Returns whether a `@str` use does not emit `mlir::clover::StringType`."""
+  if builtins.is_isinstance_target_use(use):
+    return not _isinstance_subject_is_mlir(
+        use.owner.operands[0].type, struct_parents
+    )
+  if member_access.is_str_compare_use(use):
+    other_idx = 1 - use.operand_number
+    return member_access.is_str_global_symbol_val(use.owner.operands[other_idx])
+  return False
+
+
 def _emit_includes(
     module: ir.Module,
     headers: Sequence[str],
@@ -1088,19 +1192,29 @@ def _emit_includes(
     emit_mutation_hooks: bool,
     emit_assert_notes: bool = False,
     op_receiver_funcs: Sequence[func.FuncOp] = (),
+    self_header: str | None = None,
+    emitted_funcs: Sequence[func.FuncOp] | None = None,
+    struct_parents: Mapping[str, str | None] | None = None,
+    verified_structs: set[str] | None = None,
 ) -> None:
   """Emits file banner lines and `#include` directives for `module`."""
   for line in namespaces.format_banner_lines(banner_note):
     verbatim.emit_raw_line(line)
+  if self_header:
+    utils.validate_include_header(self_header, '--self_header')
+    emitc.IncludeOp(include=self_header, is_standard_include=False)
+    verbatim.emit_raw_line()
   emitc.IncludeOp(include='algorithm', is_standard_include=True)
   emitc.IncludeOp(include='cassert', is_standard_include=True)
   emitc.IncludeOp(include='cmath', is_standard_include=True)
+  emitc.IncludeOp(include='cstddef', is_standard_include=True)
   emitc.IncludeOp(include='cstdint', is_standard_include=True)
   emitc.IncludeOp(include='limits', is_standard_include=True)
   emitc.IncludeOp(include='optional', is_standard_include=True)
   emitc.IncludeOp(include='string', is_standard_include=True)
   emitc.IncludeOp(include='vector', is_standard_include=True)
   for header in headers:
+    utils.validate_include_header(header, 'header')
     emitc.IncludeOp(include=header, is_standard_include=False)
   emitc.IncludeOp(
       include='llvm/ADT/STLExtras.h',
@@ -1113,6 +1227,7 @@ def _emit_includes(
       is_standard_include=False,
   )
   has_assert_notes = False
+  has_clover_string = False
   has_constant_int = False
   has_quantized = False
   has_standalone_format = False
@@ -1135,7 +1250,8 @@ def _emit_includes(
         break
 
   def scan_for_includes(op: ir.Operation) -> ir.WalkResult:
-    nonlocal has_constant_int, has_quantized, has_standalone_format
+    nonlocal has_clover_string, has_constant_int, has_quantized
+    nonlocal has_standalone_format
     if (
         op.name == 'clover.format'
         and not formatting.only_used_as_assert_message(op)
@@ -1156,11 +1272,41 @@ def _emit_includes(
       sym = _clean_sym(raw_sym)
       if sym == 'quantized':
         has_quantized = True
+      elif member_access.is_str_global_symbol_val(op.result):
+        uses = list(op.result.uses)
+        if not uses or any(
+            not _skips_str_type_header(u, struct_parents) for u in uses
+        ):
+          has_clover_string = True
+    elif op.name == 'clover.declare_struct':
+      sym_attr = op.attributes.get('sym_name')
+      struct_name = (
+          ir.StringAttr(sym_attr).value if sym_attr is not None else None
+      )
+      if verified_structs is not None and struct_name not in verified_structs:
+        return ir.WalkResult.ADVANCE
+      members_attr = op.attributes.get('members')
+      if isinstance(members_attr, ir.ArrayAttr):
+        for member in members_attr:
+          if not isinstance(member, ir.DictAttr) or 'type' not in member:
+            continue
+          member_type_str = str(member['type'])
+          if '!clover.value<!clover.string>' in member_type_str:
+            has_clover_string = True
+          if '!clover.value<!clover.imported_mlir_type>' in member_type_str:
+            has_quantized = True
     return ir.WalkResult.ADVANCE
 
-  # Walk (rather than scan top-level blocks) so ops nested in `scf.if` /
-  # `scf.for` regions are found too.
-  module.operation.walk(scan_for_includes)
+  if emitted_funcs is None:
+    # Walk (rather than scan top-level blocks) so ops nested in `scf.if` /
+    # `scf.for` regions are found too.
+    module.operation.walk(scan_for_includes)
+  else:
+    for top_op in module.body.operations:
+      if top_op.name == 'clover.declare_struct':
+        scan_for_includes(top_op.operation)
+    for f in emitted_funcs:
+      f.operation.walk(scan_for_includes)
   if has_standalone_format:
     emitc.IncludeOp(
         include=(
@@ -1208,6 +1354,16 @@ def _emit_includes(
         include='clover/testing/differential/mutation_hook.h',
         is_standard_include=False,
     )
+  if has_clover_string:
+    # Callers compiling generated C++ that references `mlir::clover::StringType`
+    # must depend on the Clover `ir:ir` target (not added to
+    # `clover_verifier_library` unconditionally so standalone verifiers do not
+    # pull in the Clover dialect; note `ir:ir` is currently scoped to Clover
+    # subpackages).
+    emitc.IncludeOp(
+        include='clover/ir/types.h',
+        is_standard_include=False,
+    )
 
 
 def _get_direct_callees(func_op: func.FuncOp) -> set[str]:
@@ -1246,6 +1402,7 @@ def _has_direct_assert(func_op: func.FuncOp) -> bool:
 def _has_op_receiver_arg(
     func_op: func.FuncOp,
     struct_parents: Mapping[str, str | None] | None = None,
+    enum_names: Set[str] = frozenset(),
 ) -> bool:
   """Returns whether `func_op`'s first argument is an op receiver (not a value)."""
   if not func_op.entry_block.arguments:
@@ -1253,8 +1410,10 @@ def _has_op_receiver_arg(
   first_arg_type_str = str(func_op.entry_block.arguments[0].type)
   if types_mod.TypeRef.matches(first_arg_type_str):
     name = types_mod.TypeRef.parse(first_arg_type_str).name_val
+    if name in enum_names:
+      return False
     return not namespaces.is_value_struct_name(struct_parents, name)
-  return 'typeref' in first_arg_type_str or 'opaque' in first_arg_type_str
+  return first_arg_type_str.startswith('!emitc.opaque<')
 
 
 def emit_cpp(
@@ -1267,6 +1426,7 @@ def emit_cpp(
     emit_source_locations: bool = False,
     emit_mutation_hooks: bool = False,
     emit_assert_notes: bool = False,
+    self_header: str | None = None,
 ):
   """Emits C++ code from the given IR code."""
   if not headers:
@@ -1292,9 +1452,10 @@ def emit_cpp(
       and not symbols.is_shadowed_symbol(f.name.value)
   ]
   struct_parents = namespaces.collect_struct_parents(module)
+  enum_names = namespaces.collect_enum_names(module)
   verifier_funcs = [f for f in funcs if symbols.is_verifier_func(f)]
   fallible_helpers, fallible_helpers_needing_op_arg = _analyze_fallible_helpers(
-      helper_funcs, verifier_funcs, struct_parents
+      helper_funcs, verifier_funcs, struct_parents, enum_names
   )
   op_receiver_funcs = [
       f
@@ -1305,6 +1466,7 @@ def emit_cpp(
           fallible_helpers=fallible_helpers,
           fallible_helpers_needing_op_arg=fallible_helpers_needing_op_arg,
           struct_parents=struct_parents,
+          enum_names=enum_names,
       )[2]
   ] + [
       f
@@ -1315,9 +1477,15 @@ def emit_cpp(
           fallible_helpers=fallible_helpers,
           fallible_helpers_needing_op_arg=fallible_helpers_needing_op_arg,
           struct_parents=struct_parents,
+          enum_names=enum_names,
       )[2]
   ]
 
+  verified_structs = {
+      ir.StringAttr(f.attributes['clover_base_op']).value
+      for f in verifier_funcs
+      if 'clover_base_op' in f.attributes
+  }
   _emit_includes(
       module,
       headers,
@@ -1325,6 +1493,10 @@ def emit_cpp(
       emit_mutation_hooks,
       emit_assert_notes=emit_assert_notes,
       op_receiver_funcs=op_receiver_funcs,
+      self_header=self_header,
+      emitted_funcs=helper_funcs + verifier_funcs,
+      struct_parents=struct_parents,
+      verified_structs=verified_structs,
   )
 
   verbatim.emit_raw_line()
@@ -1349,6 +1521,7 @@ def emit_cpp(
         emit_assert_notes=emit_assert_notes,
         emit_mutation_hooks=emit_mutation_hooks,
         emit_source_locations=emit_source_locations,
+        enum_names=enum_names,
         fallible_helpers=fallible_helpers,
         fallible_helpers_needing_op_arg=fallible_helpers_needing_op_arg,
         is_verifier=is_verifier,
@@ -1369,4 +1542,4 @@ def emit_cpp(
   verbatim.emit_raw_line()
   verbatim.emit_raw_line('// NOLINTEND(readability/fn_size)')
   verbatim.emit_raw_line()
-  verbatim.emit_raw_line(f'}} // namespace {resolved_target}')
+  verbatim.emit_raw_line(f'}}  // namespace {resolved_target}')

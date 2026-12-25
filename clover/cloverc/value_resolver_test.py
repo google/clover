@@ -1133,6 +1133,223 @@ class ValueResolverTest(absltest.TestCase):
           v_tensor, other_t, self.scope, self.loc
       )
 
+  def test_resolve_annotation_value_type(self):
+    tensor_t = types_mod.StructType('tensor')
+    self.scope.add_type('tensor', tensor_t)
+    self.scope.add_type('int', types_mod.IntegerType())
+
+    annot_int = ast.parse('value[int]', mode='eval').body
+    self.assertEqual(
+        value_resolver.resolve_annotation(
+            annot_int,
+            kind='Parameter',
+            loc_str='test.clover:1:1',
+            scope=self.scope,
+            visit_node_cb=lambda n: self.fail(f'unexpected visit: {n}'),
+        ),
+        types_mod.ValueType(types_mod.IntegerType()),
+    )
+    annot_tensor = ast.parse('value[tensor]', mode='eval').body
+    self.assertEqual(
+        value_resolver.resolve_annotation(
+            annot_tensor,
+            kind='Parameter',
+            loc_str='test.clover:2:1',
+            scope=self.scope,
+            visit_node_cb=lambda n: self.fail(f'unexpected visit: {n}'),
+        ),
+        types_mod.ValueType(tensor_t),
+    )
+
+    # Invalid nested `ValueType` preserves source location formatting.
+    annot_nested = ast.parse('value[value[int]]', mode='eval').body
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot nest ValueType.*@ test\.clover:3:1'
+    ):
+      value_resolver.resolve_annotation(
+          annot_nested,
+          kind='Parameter',
+          loc_str='test.clover:3:1',
+          scope=self.scope,
+          visit_node_cb=lambda n: self.fail(f'unexpected visit: {n}'),
+      )
+
+    # Tuple and slice subscripts in `value[...]` are rejected upfront.
+    for bad_expr in ('value[int, float]', 'value[1:2]'):
+      bad_annot = ast.parse(bad_expr, mode='eval').body
+      with self.assertRaisesRegex(ValueError, r'single type argument'):
+        value_resolver.resolve_annotation(
+            annot=bad_annot,
+            kind='Param x',
+            loc_str='test.clover:4:1',
+            scope=self.scope,
+            visit_node_cb=lambda n: self.fail(f'unexpected visit: {n}'),
+        )
+
+  def _make_dummy_call(self, clover_type: types_mod.Type, callee: str):
+    return clover_ops.call(
+        result=clover_type.to_mlir_type(),
+        callee=callee,
+        args=[],
+        loc=self.loc,
+    )
+
+  def _assert_val_cast(
+      self, src_val, dst_type, expected_mlir, *, narrowed=None
+  ):
+    res = value_resolver.coerce_struct_value(
+        src_val, dst_type, self.scope, self.loc, narrowed_type=narrowed
+    )
+    cast_op = ir_utils.get_operation(res)
+    self.assertIsInstance(cast_op, ir.Operation)
+    assert isinstance(cast_op, ir.Operation)
+    self.assertEqual(cast_op.name, 'clover.cast')
+    self.assertEqual(str(res.type), expected_mlir)
+    return res, cast_op
+
+  def _register_value_hierarchy(self):
+    shaped_t = types_mod.StructType('shaped')
+    tensor_t = types_mod.StructType('tensor', parent=shaped_t)
+    other_t = types_mod.StructType('other')
+    self.scope.add_type('shaped', shaped_t)
+    self.scope.add_type('tensor', tensor_t)
+    self.scope.add_type('other', other_t)
+    return shaped_t, tensor_t, other_t
+
+  def test_coerce_value_type_hierarchy_and_two_step_cast(self):
+    shaped_t, tensor_t, _ = self._register_value_hierarchy()
+    val_shaped = types_mod.ValueType(shaped_t)
+    val_tensor = types_mod.ValueType(tensor_t)
+    val_rt = types_mod.ValueType(types_mod.RuntimeType())
+    val_any = types_mod.ValueType(types_mod.AnyType())
+    val_bool = types_mod.ValueType(types_mod.BoolType())
+
+    v_tensor = self._make_dummy_call(val_tensor, 'make_val_tensor')
+    v_shaped = self._make_dummy_call(val_shaped, 'make_val_shaped')
+    v_rt = self._make_dummy_call(val_rt, 'make_val_rt')
+    v_any = self._make_dummy_call(val_any, 'make_val_any')
+
+    # Exact matches (struct, Any, runtime_type) are no-ops.
+    for val, target in (
+        (v_tensor, val_tensor),
+        (v_any, val_any),
+        (v_rt, val_rt),
+    ):
+      self.assertEqual(
+          value_resolver.coerce_struct_value(val, target, self.scope, self.loc),
+          val,
+      )
+
+    self._assert_val_cast(
+        v_tensor, val_shaped, '!clover.value<!clover.typeref<shaped>>'
+    )
+    self._assert_val_cast(
+        v_shaped, val_tensor, '!clover.value<!clover.typeref<tensor>>'
+    )
+    self._assert_val_cast(v_rt, val_bool, '!clover.value<i1>')
+    self._assert_val_cast(v_any, val_bool, '!clover.value<i1>')
+    self._assert_val_cast(
+        v_any, val_tensor, '!clover.value<!clover.typeref<tensor>>'
+    )
+    self._assert_val_cast(
+        v_rt, val_any, '!clover.value<!clover.clover_type<ANY>>'
+    )
+    self._assert_val_cast(
+        v_tensor, val_any, '!clover.value<!clover.clover_type<ANY>>'
+    )
+
+    # Two-step cast: Value(RuntimeType) -> Value(tensor) -> Value(shaped).
+    _, outer_cast = self._assert_val_cast(
+        v_rt,
+        val_shaped,
+        '!clover.value<!clover.typeref<shaped>>',
+        narrowed=val_tensor,
+    )
+    step1 = outer_cast.operands[0]
+    step1_op = ir_utils.get_operation(step1)
+    self.assertIsInstance(step1_op, ir.Operation)
+    assert isinstance(step1_op, ir.Operation)
+    self.assertEqual(step1_op.name, 'clover.cast')
+    self.assertEqual(str(step1.type), '!clover.value<!clover.typeref<tensor>>')
+    self.assertEqual(step1_op.operands[0], v_rt)
+
+  def test_coerce_value_type_wildcards_and_i1(self):
+    val_i32 = types_mod.ValueType(types_mod.IntegerType(32))
+    val_wild_int = types_mod.ValueType(types_mod.IntegerType())
+    val_f16 = types_mod.ValueType(types_mod.FloatType.parse('f16'))
+    val_wild_float = types_mod.ValueType(types_mod.FloatType(None))
+    val_cplx_f16 = types_mod.ValueType(
+        types_mod.ComplexType(types_mod.FloatType.parse('f16'))
+    )
+    val_wild_cplx = types_mod.ValueType(types_mod.ComplexType())
+    any_mlir = '!clover.value<!clover.clover_type<ANY>>'
+
+    self._assert_val_cast(
+        self._make_dummy_call(val_i32, 'make_val_i32'), val_wild_int, any_mlir
+    )
+    self._assert_val_cast(
+        self._make_dummy_call(val_f16, 'make_val_f16'), val_wild_float, any_mlir
+    )
+    self._assert_val_cast(
+        self._make_dummy_call(val_cplx_f16, 'make_val_cplx_f16'),
+        val_wild_cplx,
+        any_mlir,
+    )
+
+    # `value[i1]` (narrowed `IntegerType(1)`) casts to `value[int]` (`ANY`),
+    # whereas `value[bool]` is rejected.
+    v_i1 = self._make_dummy_call(
+        types_mod.ValueType(types_mod.BoolType()), 'make_val_i1'
+    )
+    self._assert_val_cast(
+        v_i1,
+        val_wild_int,
+        any_mlir,
+        narrowed=types_mod.ValueType(types_mod.IntegerType(1)),
+    )
+    with self.assertRaisesRegex(ValueError, 'Cannot coerce SSA value'):
+      value_resolver.coerce_struct_value(
+          v_i1,
+          val_wild_int,
+          self.scope,
+          self.loc,
+          narrowed_type=types_mod.ValueType(types_mod.BoolType()),
+      )
+
+    # Chained narrowing: wildcard `ANY` with narrowed `value[i32]` -> `i32`.
+    v_wild = self._make_dummy_call(val_wild_int, 'make_val_wild_int')
+    self._assert_val_cast(
+        v_wild, val_i32, '!clover.value<i32>', narrowed=val_i32
+    )
+
+  def test_coerce_value_type_rejects_incompatible_sources(self):
+    _, tensor_t, other_t = self._register_value_hierarchy()
+    val_tensor = types_mod.ValueType(tensor_t)
+    val_other = types_mod.ValueType(other_t)
+    val_bool = types_mod.ValueType(types_mod.BoolType())
+    val_any = types_mod.ValueType(types_mod.AnyType())
+    val_rt = types_mod.ValueType(types_mod.RuntimeType())
+    val_i32 = types_mod.ValueType(types_mod.IntegerType(32))
+
+    bare_tensor = self._make_dummy_call(tensor_t, 'make_bare_tensor')
+    v_tensor = self._make_dummy_call(val_tensor, 'make_val_tensor')
+    v_i32 = self._make_dummy_call(val_i32, 'make_val_i32')
+
+    for target in (val_tensor, val_bool, val_any):
+      with self.assertRaisesRegex(ValueError, 'non-ValueType'):
+        value_resolver.coerce_struct_value(
+            bare_tensor, target, self.scope, self.loc
+        )
+
+    for src, target in (
+        (v_tensor, val_other),
+        (v_tensor, val_rt),
+        (v_i32, types_mod.ValueType(types_mod.FloatType())),
+        (v_i32, types_mod.ValueType(types_mod.IntegerType(32, signed=True))),
+    ):
+      with self.assertRaisesRegex(ValueError, 'Cannot coerce SSA value'):
+        value_resolver.coerce_struct_value(src, target, self.scope, self.loc)
+
 
 if __name__ == '__main__':
   absltest.main()

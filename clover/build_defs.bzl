@@ -28,6 +28,27 @@ load(
     "snapshot_workspace_path",
 )
 
+# Resolve macro-emitted labels relative to Clover's repository so callers in
+# external Bzlmod modules do not resolve them in the caller's repository.
+_BUILTIN_DIALECT_TD_FILES = Label(
+    "@llvm-project//mlir:BuiltinDialectTdFiles",
+)
+_CLANG_FORMAT = Label("@llvm-project//clang:clang-format")
+_CLOVER_OPT = Label("//clover/clover_opt:clover-opt")
+_CLOVER_TBLGEN = Label("//clover/tools:clover-tblgen")
+_CLOVERC = Label("//clover/cloverc:cloverc")
+_CPP_EMITTER = Label("//clover/cpp_emitter:cpp_emitter")
+_LLVM_SUPPORT = Label("@llvm-project//llvm:Support")
+_MLIR_ASM_PARSER = Label("@llvm-project//mlir:AsmParser")
+_MLIR_IR = Label("@llvm-project//mlir:IR")
+_MLIR_QUANT_OPS = Label("@llvm-project//mlir:QuantOps")
+_MLIR_SUPPORT = Label("@llvm-project//mlir:Support")
+_MUTATION_HOOK = Label(
+    "//clover/testing/differential:mutation_hook",
+)
+_SNAPSHOT_TEST_SH = Label("//clover/tools:snapshot_test.sh")
+_UPDATE_SNAPSHOT_SH = Label("//clover/tools:update_snapshot.sh")
+
 CloverLibraryInfo = provider(
     doc = "Propagates Clover module files and metadata across dependencies.",
     fields = {
@@ -175,6 +196,8 @@ def _clover_verifier_gen_impl(ctx):
     clover_compile_args.add("--json_schema", ctx.file.json_schema)
     clover_compile_args.add("--clover_ignore_environment")
     clover_compile_args.add("--clover_no_implicit_search")
+    if ctx.attr.wrap_ssa_values:
+        clover_compile_args.add("--wrap_ssa_values")
     for name, path in sorted(seen_module_pairs.keys()):
         clover_compile_args.add("--clover_module=%s=%s" % (name, path))
     clover_compile_args.add("--output_file", raw_mlir)
@@ -237,6 +260,16 @@ def _clover_verifier_gen_impl(ctx):
     if not header_guard:
         header_guard = snapshot_header_guard(ctx.outputs.hdr_out.short_path)
     cpp_emit_args.add("--output_header_guard", header_guard)
+    self_header = ctx.attr.self_header
+    if not self_header:
+        hdr_short_path = ctx.outputs.hdr_out.short_path
+        if hdr_short_path.startswith("../"):
+            # Strip external repo prefix `../<repo>/` so `#include` stays
+            # workspace-relative when loaded from an external Bzlmod repo.
+            parts = hdr_short_path.split("/", 2)
+            hdr_short_path = parts[2] if len(parts) == 3 else hdr_short_path
+        self_header = hdr_short_path
+    cpp_emit_args.add("--self_header", self_header)
 
     ctx.actions.run(
         executable = ctx.executable._cpp_emitter,
@@ -331,24 +364,39 @@ _clover_verifier_gen = rule(
             doc = "Target dialect op header included in the generated verifier C++.",
             mandatory = True,
         ),
+        "self_header": attr.string(
+            doc = (
+                "Optional workspace-relative path of the generated header to" +
+                " #include first in the emitted .cc file."
+            ),
+            default = "",
+        ),
+        "wrap_ssa_values": attr.bool(
+            doc = (
+                "Temporary migration flag: if True, pass --wrap_ssa_values to" +
+                " cloverc to wrap all SSA operand/result types (including" +
+                " tensor/shaped and runtime_type) in ValueType."
+            ),
+            default = False,
+        ),
         "_clang_format": attr.label(
-            default = Label("@llvm-project//clang:clang-format"),
+            default = _CLANG_FORMAT,
             allow_single_file = True,
             executable = True,
             cfg = "exec",
         ),
         "_clover_opt": attr.label(
-            default = Label("//clover/clover_opt:clover-opt"),
+            default = _CLOVER_OPT,
             executable = True,
             cfg = "exec",
         ),
         "_cloverc": attr.label(
-            default = Label("//clover/cloverc:cloverc"),
+            default = _CLOVERC,
             executable = True,
             cfg = "exec",
         ),
         "_cpp_emitter": attr.label(
-            default = Label("//clover/cpp_emitter:cpp_emitter"),
+            default = _CPP_EMITTER,
             executable = True,
             cfg = "exec",
         ),
@@ -369,6 +417,7 @@ def clover_verifier_library(
         emit_assert_notes = False,
         emit_mutation_hooks = False,
         build_cc = True,
+        wrap_ssa_values = False,
         **kwargs):
     """Generates a C++ verifier library from a Clover DSL file and TableGen ops.
 
@@ -414,6 +463,11 @@ def clover_verifier_library(
         build_cc: Whether to emit the `cc_library` target `<name>`. Set to
             `False` to emit only `<name>.h`, `<name>.cc`, and
             `<name>.clover.mlir` for compilation inside an existing `cc_library`.
+        wrap_ssa_values: Temporary migration flag. If `True`, wrap all SSA
+            operand and result types (including `tensor`/`shaped` and
+            `runtime_type`) in `ValueType` and use the migrated standard
+            library. Defaults to `False` so unmigrated external dialects keep
+            building until migrated.
         **kwargs: Common rule attributes (such as `visibility`, `testonly`, and
             `tags`) forwarded to generated targets.
     """
@@ -443,6 +497,7 @@ def clover_verifier_library(
         snapshot_src_label = native.package_relative_label(snapshot_src)
 
         header_guard = snapshot_header_guard(snapshot_hdr_label)
+        self_header = snapshot_workspace_path(snapshot_hdr_label)
 
         update_target_label = "//" + native.package_name() + ":" + name + "_update_snapshot"
         test_target_label = "//" + native.package_name() + ":" + name + "_snapshot_test"
@@ -457,6 +512,7 @@ def clover_verifier_library(
     else:
         banner_note = None
         header_guard = None
+        self_header = None
         snapshot_hdr_label = None
         snapshot_src_label = None
         update_target_label = None
@@ -477,6 +533,12 @@ def clover_verifier_library(
     mlir_out = name + ".clover.mlir"
     hdr_out = name + ".h"
 
+    if has_snapshot and build_cc:
+        fail(
+            "clover_verifier_library requires build_cc = False when" +
+            " snapshot_hdr/snapshot_src are set.",
+        )
+
     _clover_verifier_gen(
         name = name + "_gen",
         banner_note = banner_note or "",
@@ -490,20 +552,22 @@ def clover_verifier_library(
         json_schema = json_label,
         mlir_out = mlir_out,
         op_header = op_header,
+        self_header = self_header or "",
+        wrap_ssa_values = wrap_ssa_values,
         **kwargs
     )
 
     if build_cc:
         verifier_deps = op_deps + [
-            "@llvm-project//llvm:Support",
-            "@llvm-project//mlir:AsmParser",
-            "@llvm-project//mlir:IR",
-            "@llvm-project//mlir:QuantOps",
-            "@llvm-project//mlir:Support",
+            _LLVM_SUPPORT,
+            _MLIR_ASM_PARSER,
+            _MLIR_IR,
+            _MLIR_QUANT_OPS,
+            _MLIR_SUPPORT,
         ]
         if emit_mutation_hooks:
             verifier_deps = verifier_deps + [
-                "//clover/testing/differential:mutation_hook",
+                _MUTATION_HOOK,
             ]
 
         cc_library(
@@ -518,7 +582,7 @@ def clover_verifier_library(
     if has_snapshot:
         sh_test(
             name = name + "_snapshot_test",
-            srcs = ["//clover/tools:snapshot_test.sh"],
+            srcs = [_SNAPSHOT_TEST_SH],
             args = [
                 "--update_target=" + update_target_label,
                 "$(rootpath :" + hdr_out + ")",
@@ -538,7 +602,7 @@ def clover_verifier_library(
 
         sh_binary(
             name = name + "_update_snapshot",
-            srcs = ["//clover/tools:update_snapshot.sh"],
+            srcs = [_UPDATE_SNAPSHOT_SH],
             args = [
                 "$(rootpath :" + hdr_out + ")",
                 snapshot_workspace_path(snapshot_hdr_label),
@@ -617,18 +681,16 @@ def gentbl_json_library(name, td_file, deps, out_file = None, **kwargs):
 
     td_path = _resolve_td_file_path(td_file)
     deps = deps + [
-        "@llvm-project//mlir:BuiltinDialectTdFiles",
+        _BUILTIN_DIALECT_TD_FILES,
     ]
     include_paths = []
     for dep in deps:
-        target_label = Label(dep)
-        package_path = paths.join(
-            target_label.workspace_root,
-            target_label.package,
+        target_label = native.package_relative_label(dep)
+        package_path = (
+            paths.join(target_label.workspace_root, target_label.package) if target_label.workspace_root else target_label.package
         )
-        include_paths.append(package_path)
-        package_path = paths.join(package_path, "include")
-        include_paths.append(package_path)
+        include_paths.append(package_path or ".")
+        include_paths.append(paths.join(package_path, "include"))
 
     include_str = " ".join(["-I" + x for x in include_paths])
 
@@ -638,7 +700,7 @@ def gentbl_json_library(name, td_file, deps, out_file = None, **kwargs):
     # mlir-tblgen has no JSON backend, so use clover-tblgen, which always emits
     # the equivalent of `llvm-tblgen -dump-json`.
     args = " ".join([
-        "$(location //clover/tools:clover-tblgen)",
+        "$(location %s)" % _CLOVER_TBLGEN,
         include_str,
         td_path,
         "> $(location {})".format(out_file),
@@ -650,7 +712,7 @@ def gentbl_json_library(name, td_file, deps, out_file = None, **kwargs):
         cmd = args,
         srcs = deps,
         tools = [
-            "//clover/tools:clover-tblgen",
+            _CLOVER_TBLGEN,
         ],
         **kwargs
     )

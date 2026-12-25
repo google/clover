@@ -77,6 +77,7 @@ py_binary(
     data = [
         "@llvm-project//mlir:mlir-translate",
     ],
+    visibility = ["//clover:users"],
     deps = [
         ":cpp_emitter_lib",
         ":namespaces",
@@ -161,6 +162,7 @@ py_library(
         ":namespaces",
         ":verbatim",
         "@abseil-py//absl/logging",
+        "//clover:emitter_common",
         "//clover:types",
         "//deps/mlir:emitc_dialect",
         "//deps/mlir:ir",
@@ -242,6 +244,7 @@ py_library(
         ":namespaces",
         ":verbatim",
         "@abseil-py//absl/logging",
+        "//clover:clover_attrs_py",
         "//clover:floating_point",
         "//clover:types",
         "//clover:utils",

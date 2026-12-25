@@ -21,16 +21,33 @@
 
 set -euo pipefail
 
+usage() {
+  cat <<EOF
+Usage: $0 [--update_target=<label>] <generated_file> <snapshot_file> [...]
+
+Compares one or more (<generated_file>, <snapshot_file>) pairs and exits non-zero
+with a unified diff if any file has drifted.
+EOF
+}
+
 update_target=""
 pairs=()
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
     --update_target=*)
       update_target="${1#*=}"
       shift
       ;;
     --update_target)
+      if [[ $# -lt 2 ]]; then
+        echo "Error: --update_target requires a target label argument" >&2
+        exit 1
+      fi
       update_target="$2"
       shift 2
       ;;
@@ -41,8 +58,8 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ $((${#pairs[@]} % 2)) -ne 0 ]]; then
-  echo "Error: pairs must consist of generated and snapshot file pairs" >&2
+if [[ ${#pairs[@]} -eq 0 || $((${#pairs[@]} % 2)) -ne 0 ]]; then
+  echo "Error: Expected one or more pairs of <generated_file> <snapshot_file>" >&2
   exit 1
 fi
 

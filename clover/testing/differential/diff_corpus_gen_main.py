@@ -119,6 +119,12 @@ _PROBE_BUDGET = flags.DEFINE_integer(
     'Maximum number of spec-blind boundary-probe valid records per op.',
     lower_bound=0,
 )
+_RUNTIME_CONSTRAINTS_HEADER = flags.DEFINE_string(
+    'runtime_constraints_header',
+    None,
+    'Optional header specializing clover::testing::RuntimeConstraintVerifier,'
+    ' included after diff_harness.h and before the dispatch table.',
+)
 _SAMPLES_PER_OP = flags.DEFINE_integer(
     'samples_per_op',
     _DEFAULT_SAMPLES_PER_OP,
@@ -364,10 +370,10 @@ def _check_sampler_unviolable(
     site: assertions.AssertionSite,
 ) -> None:
   """Raises if a `sampler-unviolable` site can be violated after its prefix."""
-  prefix_switches = [s.switch for s in gen.assertion_sites[:i]]
+  prefix_switches = assertions.prefix_switches_for_site(gen.assertion_sites, i)
   gen.solver.push()
   gen.solver.add(*prefix_switches)
-  gen.solver.add(site.violate_expr())
+  gen.solver.add(assertions.violate_first_expr(gen.assertion_sites, i))
   res = gen.solver.check()
   gen.solver.pop()
   if res == z3.sat:
@@ -380,39 +386,35 @@ def _check_sampler_unviolable(
 def _satisfiable_violation(
     gen: z3_emitter_lib.Z3InputGenerator,
     i: int,
-    site: assertions.AssertionSite,
 ) -> z3.BoolRef:
-  """Returns the first instance violation of `site` satisfiable after its prefix.
+  """Returns the first instance violation of site `i` satisfiable after prefix.
 
   Falls back to the whole-site violation when no single instance is satisfiable
   (or the site has no instances).
 
   Args:
     gen: The op's Z3 generator.
-    i: Position of `site` in `gen.assertion_sites`.
-    site: The assert site to violate.
+    i: Position of the target site in `gen.assertion_sites`.
 
   Returns:
     The violation expression to assert.
   """
-  violation_expr = site.violate_expr()
-  if site.instances:
-    prefix_switches = [s.switch for s in gen.assertion_sites[:i]]
-    for inst in site.instances:
-      inst_violation = (
-          z3.And(inst.guard, z3.Not(inst.condition))
-          if inst.guard is not None
-          else z3.Not(inst.condition)
-      )
-      gen.solver.push()
-      gen.solver.add(*prefix_switches)
-      gen.solver.add(inst_violation)
-      if gen.solver.check() == z3.sat:
-        violation_expr = inst_violation
-        gen.solver.pop()
-        break
+  prefix_switches = assertions.prefix_switches_for_site(gen.assertion_sites, i)
+  has_candidates = False
+  for candidate in assertions.iter_violate_first_candidates(
+      gen.assertion_sites, i
+  ):
+    has_candidates = True
+    gen.solver.push()
+    gen.solver.add(*prefix_switches)
+    gen.solver.add(candidate)
+    if gen.solver.check() == z3.sat:
       gen.solver.pop()
-  return violation_expr
+      return candidate
+    gen.solver.pop()
+  if not has_candidates:
+    return z3.BoolVal(False)
+  return assertions.violate_first_expr(gen.assertion_sites, i)
 
 
 def _type_probe_record(
@@ -437,7 +439,8 @@ def _type_probe_record(
     schema: The op's sampler schema.
     site: The violated assert site.
     upstream_expected: Upstream's expected diagnostic substring.
-    active_suffix: Later assert switches still held.
+    active_suffix: Relaxable assert switches still held (all other sites when
+      tracked, or later sites when untracked).
     primary_mlir: MLIR module of the primary single-fault record.
 
   Returns:
@@ -479,17 +482,42 @@ def _type_probe_record(
 
 
 def _check_on_fresh_solver(
-    gen: z3_emitter_lib.Z3InputGenerator, seed: int
+    gen: z3_emitter_lib.Z3InputGenerator,
+    seed: int,
+    active_suffix: Sequence[z3.BoolRef] = (),
 ) -> _FreshSolverCheck:
-  """Re-checks `gen.solver`'s assertions on a fresh solver with a larger rlimit."""
+  """Re-checks `gen.solver`'s assertions on a fresh solver with a larger rlimit.
+
+  Preserves `active_suffix` (relaxing only switches that appear in an unsat
+  core) before falling back to an unconstrained check on `unknown`, so suffix
+  constraints remain enforced when the incremental solver hits its rlimit.
+
+  Args:
+    gen: The op's Z3 generator whose assertions are copied to the fresh solver.
+    seed: Random seed for the fresh solver.
+    active_suffix: Relaxable assert switches to hold when satisfiable (all other
+      sites when tracked, or later sites when untracked).
+
+  Returns:
+    The fresh solver's check status and model (if satisfiable).
+  """
   fresh_solver = z3.Solver()
   _configure_solver(fresh_solver, seed=seed, rlimit=_FRESH_SOLVER_RLIMIT)
   fresh_solver.add(*gen.solver.assertions())
-  fresh_res = fresh_solver.check()
-  return _FreshSolverCheck(
-      model=fresh_solver.model() if fresh_res == z3.sat else None,
-      status=fresh_res,
-  )
+  suffix = list(active_suffix)
+  while True:
+    fresh_res = fresh_solver.check(*suffix)
+    if fresh_res == z3.sat:
+      return _FreshSolverCheck(model=fresh_solver.model(), status=fresh_res)
+    if fresh_res == z3.unsat:
+      relaxed = _relax_switches(fresh_solver.unsat_core(), suffix)
+      if relaxed is None:
+        return _FreshSolverCheck(model=None, status=fresh_res)
+      suffix = relaxed
+    elif suffix:
+      suffix = []
+    else:
+      return _FreshSolverCheck(model=None, status=fresh_res)
 
 
 def _single_fault_records_for_site(
@@ -505,8 +533,11 @@ def _single_fault_records_for_site(
 ) -> _SingleFaultBatch:
   """Generates single-fault records violating `site` with its prefix held.
 
-  Later asserts are held too, except those that an unsat core shows conflict
-  with the violation.
+  Earlier-executed instances are held as hard constraints (per dynamic instance
+  for tracked sites, or via whole-site prefix switches when untracked). Other
+  whole-site switches (all other sites when tracked, or later sites when
+  untracked) are held softly unless an unsat core shows they conflict with the
+  violation.
 
   Args:
     module: The Clover IR module.
@@ -525,15 +556,15 @@ def _single_fault_records_for_site(
   Raises:
     RuntimeError: If no single-fault sample can be generated.
   """
-  violation_expr = _satisfiable_violation(gen, i, site)
+  violation_expr = _satisfiable_violation(gen, i)
   case_id = f'{op_name}_single_fault_{site.index}'
   records: list[corpus_io.CorpusRecord] = []
   gen.solver.push()
-  prefix_switches = [s.switch for s in gen.assertion_sites[:i]]
+  prefix_switches = assertions.prefix_switches_for_site(gen.assertion_sites, i)
   gen.solver.add(*prefix_switches)
   gen.solver.add(violation_expr)
 
-  active_suffix = [s.switch for s in gen.assertion_sites[i + 1 :]]
+  active_suffix = assertions.relaxable_switches_for_site(gen.assertion_sites, i)
   num_primary = 0
   last_res = None
   while True:
@@ -575,11 +606,9 @@ def _single_fault_records_for_site(
         break
       active_suffix = relaxed
     else:
-      if active_suffix:
-        active_suffix = []
-        continue
-      # Still unknown without suffix switches: retry on a fresh solver.
-      fresh_check = _check_on_fresh_solver(gen, seed)
+      # Retry on a fresh solver while still holding `active_suffix` before
+      # relaxing suffix switches.
+      fresh_check = _check_on_fresh_solver(gen, seed, active_suffix)
       last_res = fresh_check.status
       if fresh_check.model is not None:
         spec = boundary_probes.model_to_spec(
@@ -680,16 +709,14 @@ def _dual_fault_record(
   site_j = gen.assertion_sites[j]
   record = None
   gen.solver.push()
-  prefix_switches = [s.switch for s in gen.assertion_sites[:i]]
+  prefix_switches = assertions.prefix_switches_for_site(gen.assertion_sites, i)
   gen.solver.add(*prefix_switches)
-  gen.solver.add(site_i.violate_expr())
+  gen.solver.add(assertions.violate_first_expr(gen.assertion_sites, i))
   gen.solver.add(site_j.violate_expr())
 
-  active_other = [
-      s.switch
-      for k_idx, s in enumerate(gen.assertion_sites)
-      if k_idx > i and k_idx != j
-  ]
+  active_other = assertions.relaxable_switches_for_site(
+      gen.assertion_sites, i, exclude_index=j
+  )
   while True:
     res = gen.solver.check(*active_other)
     if res == z3.sat:
@@ -1136,6 +1163,7 @@ def main(argv: Sequence[str]) -> None:
           _VERIFIER_HEADER.value,
           _OUTPUT_DISPATCH_INC.value,
           harness_header=_HARNESS_HEADER.value,
+          runtime_constraints_header=_RUNTIME_CONSTRAINTS_HEADER.value,
       )
       with open(_OUTPUT_MAIN_CC.value, 'w', encoding='utf-8') as f:
         f.write(main_code)

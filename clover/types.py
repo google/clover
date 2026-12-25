@@ -285,7 +285,9 @@ class ComplexType(Type):
       return False
     if self.element_type is None:
       return True
-    return self.element_type == other.element_type
+    return other.element_type is not None and describes_exact_int(
+        self.element_type, other.element_type
+    )
 
   @override
   def concretize(self) -> ComplexType:
@@ -735,28 +737,85 @@ DEFAULT_INT_WIDTH = 64
 DEFAULT_INT_TYPE = IntegerType(width=DEFAULT_INT_WIDTH, signed=True)
 
 
-def _describes_container_elem(expected: Type, actual: Type) -> bool:
-  """Checks container element compatibility without covariant struct subtyping.
+def describes_exact_int(expected: Type, actual: Type) -> bool:
+  """Checks `expected.describes(actual)` without treating `iN` as `siN`/`uiN`.
 
-  Container types (`list[T]`, `optional[T]`) are invariant in `StructType`
-  identity because `!clover.list<!clover.typeref<tensor>>` and
-  `!clover.list<!clover.typeref<shaped>>` (and their Z3 sorts) are distinct
-  representations without elementwise container cast operations.
+  `IntegerType` overloads `signed=None` to mean both signless `iN` (when
+  `width` is set) and wildcard signedness (in `describes()`). Concrete
+  `IntegerType` parameters inside `ComplexType`, `TypeMetaType`, and `ValueType`
+  must match signedness strictly so `i32` does not accept `si32` or `ui32`.
+
+  Args:
+    expected: The expected element or inner type.
+    actual: The candidate element or inner type.
+
+  Returns:
+    Whether `expected` describes `actual` with strict signedness for concrete
+    integers.
+  """
+  if isinstance(expected, IntegerType) and expected.width is not None:
+    return expected == actual
+  return expected.describes(actual)
+
+
+def _describes_container_elem(expected: Type, actual: Type) -> bool:
+  """Checks container element compatibility without representation drift.
+
+  Container types (`list[T]`, `optional[T]`) are invariant in MLIR element
+  representation because Clover IR has no elementwise container cast operations.
+  Beyond invariant `StructType` identity, `ValueType` elements reject matching
+  `AnyType` against non-`AnyType` and wildcard scalar/complex inner types
+  (erased to `ANY`) against concrete inner types.
 
   Args:
     expected: The expected container element type.
     actual: The actual container element type.
 
   Returns:
-    Whether `expected` describes `actual` under invariant struct matching.
+    Whether `expected` describes `actual` with invariant element matching.
   """
+  if isinstance(expected, ValueType) and isinstance(actual, ValueType):
+    eff_expected = expected.inner_type
+    eff_actual = actual.inner_type
+    if isinstance(eff_expected, AnyType) and not isinstance(
+        eff_actual, AnyType
+    ):
+      return False
+    if _is_wildcard_value_inner(eff_expected) and not _is_wildcard_value_inner(
+        eff_actual
+    ):
+      return False
+  else:
+    eff_expected = expected
+    eff_actual = actual
   if (
-      isinstance(expected, StructType)
-      and isinstance(actual, StructType)
-      and expected.mnemonic() != actual.mnemonic()
+      isinstance(eff_expected, StructType)
+      and isinstance(eff_actual, StructType)
+      and eff_expected.mnemonic() != eff_actual.mnemonic()
   ):
     return False
   return expected.describes(actual)
+
+
+def contains_value_type(clover_type: Type) -> bool:
+  """Returns whether `clover_type` is or directly wraps a `ValueType`.
+
+  Recurses through `ListType` and `OptionalType` only; `StructType` members are
+  not inspected.
+
+  Args:
+    clover_type: The Clover type to inspect.
+
+  Returns:
+    True if `clover_type` is a `ValueType` or a list/optional containing one.
+  """
+  if isinstance(clover_type, ValueType):
+    return True
+  if isinstance(clover_type, ListType):
+    return contains_value_type(clover_type.element_type)
+  if isinstance(clover_type, OptionalType):
+    return contains_value_type(clover_type.inner_type)
+  return False
 
 
 def is_shaped_struct(clover_type: Type) -> TypeGuard[StructType]:
@@ -1685,6 +1744,151 @@ class UnresolvedListType(Type):
     return False
 
 
+_ALLOWED_VALUE_INNER_TYPES: tuple[type[Type], ...] = (
+    AnyType,
+    BoolType,
+    ComplexType,
+    FloatType,
+    IntegerType,
+    QuantizedType,
+    RuntimeType,
+    StringType,
+    StructType,
+    TypeRef,
+)
+
+
+def _is_wildcard_value_inner(inner_type: Type) -> bool:
+  """Returns whether `inner_type` is an unparameterized scalar/complex constraint."""
+  if isinstance(inner_type, IntegerType):
+    return inner_type.width is None
+  if isinstance(inner_type, FloatType):
+    return inner_type.fmt is None
+  if isinstance(inner_type, ComplexType):
+    return inner_type.element_type is None or _is_wildcard_value_inner(
+        inner_type.element_type
+    )
+  return False
+
+
+@register_type('value')
+class ValueType(Type):
+  """Represents an MLIR SSA value whose type constraint is `inner_type`.
+
+  Attributes:
+    inner_type: The Clover type constraint on the underlying MLIR value's type.
+  """
+
+  def __init__(self, inner_type: Type):
+    """Initializes a `ValueType` wrapping `inner_type`."""
+    if isinstance(inner_type, ValueType):
+      raise ValueError(f'Cannot nest ValueType inside ValueType: {inner_type}')
+    if not isinstance(inner_type, _ALLOWED_VALUE_INNER_TYPES):
+      raise ValueError(f'Invalid inner type for ValueType: {inner_type}')
+    self.inner_type: Type = inner_type
+
+  @override
+  def name(self) -> str:
+    return f'value<{self.inner_type.name()}>'
+
+  @override
+  def mnemonic(self) -> str:
+    return f'value<{self.inner_type.mnemonic()}>'
+
+  @override
+  @classmethod
+  def matches(cls, type_str: str) -> bool:
+    return type_str.startswith('!clover.value<') and type_str.endswith('>')
+
+  @override
+  @classmethod
+  def parse(cls, type_str: str) -> ValueType:
+    if not cls.matches(type_str):
+      raise ValueError(f'Invalid value type string: {type_str}')
+    inner_type_str = type_str[len('!clover.value<') : -1].strip()
+    return ValueType(parse_clover_type(inner_type_str))
+
+  @override
+  def __str__(self) -> str:
+    return self.name()
+
+  @override
+  def __eq__(self, other: Any) -> bool:
+    if not isinstance(other, ValueType):
+      return NotImplemented
+    return self.inner_type == other.inner_type
+
+  @override
+  def __hash__(self) -> int:
+    return hash((ValueType, self.inner_type))
+
+  @override
+  def to_mlir_type(self) -> ir.Type:
+    """Lowers this value type to `!clover.value<...>`.
+
+    Wildcard scalar and complex constraints (`int<*>`, `si*`, `ui*`, `f*`,
+    `complex<*>`, `complex<f*>`, `complex<i*>`) are intentionally erased to
+    `!clover.value<!clover.clover_type<ANY>>` rather than narrowed to defaults
+    like `si64` or `f32`. That erasure drops the scalar/complex category across
+    the MLIR boundary (round-tripping as `ValueType(AnyType())`), so op schemas
+    and prologue guards must not rely on serialized wildcard `ValueType` inner
+    types to emit category checks.
+    """
+    if _is_wildcard_value_inner(self.inner_type):
+      return ir.Type.parse('!clover.value<!clover.clover_type<ANY>>')
+    return ir.Type.parse(f'!clover.value<{self.inner_type.to_mlir_type()}>')
+
+  @override
+  def describes(self, other: Type) -> bool:
+    return isinstance(other, ValueType) and describes_exact_int(
+        self.inner_type, other.inner_type
+    )
+
+  @override
+  def can_compare_with(self, other: Type) -> bool:
+    return False
+
+  @override
+  def concretize(self) -> ValueType:
+    """Concretizes struct members while preserving wildcard value constraints.
+
+    Unlike `ListType` and `OptionalType`, wildcard scalar, complex, and
+    quantized inner types (such as `int<*>` in `value[int]`) represent MLIR
+    value-type constraints rather than defaulted storage types, so leaving them
+    unconcretized prevents `value[int]` from silently narrowing to
+    `value[si64]`. `StructType` inner types still concretize their members (for
+    example, `shaped.shape` element types).
+    """
+    if isinstance(self.inner_type, StructType):
+      return ValueType(self.inner_type.concretize())
+    return self
+
+  def get_member(self, name: str) -> Type:
+    """Returns the Clover type of the named member on this SSA value.
+
+    Only `.type` is exposed on `ValueType`.
+
+    Args:
+      name: Member attribute name to look up.
+
+    Returns:
+      The Clover type for the member.
+
+    Raises:
+      ValueError: If `name` is not `'type'`.
+    """
+    if name == 'type':
+      return TypeMetaType(self.inner_type)
+    raise ValueError(
+        f'Member {name} not found in {self.name()}; inspect the SSA value\'s'
+        f' type via `.type` (e.g., `x.type.{name}`)'
+    )
+
+  def get_member_type(self, name: str) -> Type:
+    """Returns the Clover type of the named member (alias for `get_member`)."""
+    return self.get_member(name)
+
+
 _CLOVER_TYPE_ALIASES = {
     'float': 'f32',
     'int': 'i64',
@@ -1700,6 +1904,70 @@ def parse_clover_type(type_str: str) -> Type:
     if type_cls.matches(type_str):
       return type_cls.parse(type_str)
   raise ValueError(f'Unsupported type: {type_str}')
+
+
+def _lub_exact_int(t1: Type, t2: Type) -> Type:
+  """Computes `compute_lub(t1, t2)` without collapsing mixed signedness to `iN`.
+
+  Used by `ComplexType` and `ValueType` so mixed-signedness integers (such as
+  `si32` and `ui32`, or `i32` and `si32`) widen to `IntegerType(None, None)`
+  rather than signless `iN`, matching `describes_exact_int`.
+
+  Args:
+    t1: The first element or inner type.
+    t2: The second element or inner type.
+
+  Returns:
+    The least upper bound of `t1` and `t2`, widened to `IntegerType(None, None)`
+    when both are integers with differing signedness.
+  """
+  if (
+      isinstance(t1, IntegerType)
+      and isinstance(t2, IntegerType)
+      and t1.signed != t2.signed
+  ):
+    return IntegerType(None, None)
+  return compute_lub(t1, t2)
+
+
+def _lub_struct_type(s1: StructType, s2: StructType) -> StructType | None:
+  """Computes the LUB of two `StructType`s via their lowest common ancestor."""
+  if s1 == s2:
+    return s1
+  s2_ancestors = {a.mnemonic(): a for a in s2.ancestors()}
+  common = next(
+      (a for a in s1.ancestors() if a.mnemonic() in s2_ancestors),
+      None,
+  )
+  if common is None:
+    return None
+  common_s2 = s2_ancestors[common.mnemonic()]
+  member_keys = sorted(
+      set(common.transitive_members()) | set(common_s2.transitive_members())
+  )
+  lub_members: dict[str, Type] = {}
+  for k in member_keys:
+    if not (s1.has_member(k) and s2.has_member(k)):
+      return None
+    m1 = s1.get_member(k)
+    m2 = s2.get_member(k)
+    if isinstance(m1, StructType) and isinstance(m2, StructType):
+      lub = _lub_struct_type(m1, m2)
+      if lub is None:
+        return None
+    else:
+      try:
+        lub = compute_lub(m1, m2)
+      except ValueError:
+        return None
+    if (
+        common.parent is not None
+        and common.parent.has_member(k)
+        and common.parent.get_member(k) == lub
+    ):
+      continue
+    lub_members[k] = lub
+  return common.with_members(lub_members)
 
 
 # TODO: Refactor compute_lub to support an open type system.
@@ -1722,6 +1990,12 @@ def compute_lub(t1: Type, t2: Type) -> Type:
     return t1
 
   if isinstance(t1, TypeMetaType) and isinstance(t2, TypeMetaType):
+    if isinstance(t1.represented_type, StructType) and isinstance(
+        t2.represented_type, StructType
+    ):
+      lub_struct = _lub_struct_type(t1.represented_type, t2.represented_type)
+      if lub_struct is not None:
+        return TypeMetaType(lub_struct)
     return TypeMetaType(None)
 
   if isinstance(t1, StringType) and isinstance(t2, StringType):
@@ -1740,7 +2014,7 @@ def compute_lub(t1: Type, t2: Type) -> Type:
     if t1.element_type is None or t2.element_type is None:
       return ComplexType(None)
     try:
-      elem_lub = compute_lub(t1.element_type, t2.element_type)
+      elem_lub = _lub_exact_int(t1.element_type, t2.element_type)
     except ValueError:
       return ComplexType(None)
     if isinstance(elem_lub, (FloatType, IntegerType)):
@@ -1789,6 +2063,9 @@ def compute_lub(t1: Type, t2: Type) -> Type:
     return t1
   if isinstance(t1, UnresolvedListType) and isinstance(t2, ListType):
     return t2
+
+  if isinstance(t1, ValueType) and isinstance(t2, ValueType):
+    return ValueType(_lub_exact_int(t1.inner_type, t2.inner_type))
 
   if isinstance(t1, AnyType) or isinstance(t2, AnyType):
     if t1.is_unresolved() or t2.is_unresolved():

@@ -89,11 +89,15 @@ def _is_optional_unwrap(
       return False
     member_type = struct_type.transitive_members().get(member_name)
     return isinstance(member_type, types_mod.OptionalType)
-  if isinstance(operand_type, (types_mod.RuntimeType, types_mod.AnyType)):
-    # Narrowed `runtime_type` / `Any` values keep `!clover.runtime_type` as
-    # their SSA type even after `isinstance(x, shaped)` (or another struct), so
-    # inspect in-scope structs to recognize narrowed accesses to optional
-    # members such as `.shape`.
+  if isinstance(
+      operand_type,
+      (types_mod.RuntimeType, types_mod.AnyType, types_mod.TypeMetaType),
+  ):
+    # Narrowed `runtime_type` / `Any` values keep `!clover.runtime_type` and
+    # `v.type` keeps `!clover.clover_type<TYPE_META>` as their SSA types even
+    # after `isinstance(v.type, shaped)` (or another struct), so inspect
+    # in-scope structs to recognize narrowed accesses to optional members such
+    # as `.shape`.
     curr: scope_mod.Scope | None = scope
     while curr is not None:
       for candidate in curr.types.values():
@@ -198,15 +202,138 @@ class SymbolFlowKind(enum.Enum):
   CARRIED = enum.auto()
 
 
+def _is_fallible_shaped_member_access(op: Any) -> bool:
+  """Returns True if `op` reads `.shape`/`.element_type` on a dynamic type.
+
+  In `cpp_emitter`, `.shape` and `.element_type` on `TypeMetaType`,
+  `RuntimeType`, or `AnyType` operands cast unconditionally via
+  `llvm::cast<mlir::ShapedType>`, so they must only execute when guarded.
+
+  Args:
+    op: The op to inspect.
+
+  Returns:
+    True if `op` reads `.shape` or `.element_type` from a `TypeMetaType`,
+    `RuntimeType`, or `AnyType` operand.
+  """
+  if op.name != 'clover.get_instance_member' or not op.operands:
+    return False
+  member_name = ir.StringAttr(op.attributes['member_name']).value
+  if member_name not in ('shape', 'element_type'):
+    return False
+  try:
+    operand_type = types_mod.parse_clover_type(str(op.operands[0].type))
+  except ValueError:
+    return False
+  return isinstance(
+      operand_type,
+      (types_mod.TypeMetaType, types_mod.RuntimeType, types_mod.AnyType),
+  )
+
+
+def _is_fallible_binop_cast_or_call(op: ir.Operation | ir.OpView) -> bool:
+  """Returns True if `op` is a fallible binop, narrowing cast, or call."""
+  if op.name == 'clover.binop':
+    if 'kind' not in op.attributes:
+      return False
+    kind = clover_attrs.BinOpKind(
+        cast(ir.IntegerAttr, op.attributes['kind']).value
+    )
+    return kind in (
+        clover_attrs.BinOpKind.DIV,
+        clover_attrs.BinOpKind.FLOORDIV,
+        clover_attrs.BinOpKind.MOD,
+    )
+  if op.name == 'clover.cast' and op.results:
+    try:
+      dst_type = types_mod.parse_clover_type(str(op.results[0].type))
+    except ValueError:
+      return False
+    if isinstance(dst_type, (types_mod.StructType, types_mod.TypeRef)):
+      return True
+    if isinstance(dst_type, types_mod.ValueType) and not isinstance(
+        dst_type.inner_type, (types_mod.RuntimeType, types_mod.AnyType)
+    ):
+      return True
+    return False
+  if op.name == 'clover.call':
+    callee = ir.FlatSymbolRefAttr(op.attributes['callee']).value
+    if callee in ('isinstance', 'abs'):
+      return False
+    if callee == 'len' and len(op.operands) == 1:
+      try:
+        arg_type = types_mod.parse_clover_type(str(op.operands[0].type))
+        if isinstance(arg_type, (types_mod.ListType, types_mod.StringType)):
+          return False
+      except ValueError:
+        pass
+    return True
+  return False
+
+
+def _type_compatible_for_carried(
+    init_type: types_mod.Type, final_type: types_mod.Type
+) -> bool:
+  """Checks that `final_type` is compatible with loop-carried `init_type`."""
+  if init_type == final_type:
+    return True
+  if isinstance(init_type, types_mod.TypeMetaType):
+    if not isinstance(final_type, types_mod.TypeMetaType):
+      return False
+    if init_type.represented_type is None:
+      return True
+    if final_type.represented_type is None:
+      return False
+    return _type_compatible_for_carried(
+        init_type.represented_type, final_type.represented_type
+    )
+  if isinstance(init_type, types_mod.ValueType):
+    return init_type.describes(final_type)
+  if isinstance(init_type, types_mod.OptionalType):
+    if isinstance(final_type, types_mod.OptionalType):
+      return _type_compatible_for_carried(
+          init_type.inner_type, final_type.inner_type
+      )
+    if isinstance(final_type, types_mod.NoneType):
+      return True
+    return _type_compatible_for_carried(init_type.inner_type, final_type)
+  if isinstance(init_type, types_mod.ListType):
+    if not isinstance(final_type, types_mod.ListType):
+      return False
+    return _type_compatible_for_carried(
+        init_type.element_type, final_type.element_type
+    )
+  if isinstance(init_type, types_mod.StructType):
+    if not (
+        isinstance(final_type, types_mod.StructType)
+        and init_type.describes(final_type)
+    ):
+      return False
+    for member_name, init_member in init_type.transitive_members().items():
+      if not final_type.has_member(member_name):
+        return False
+      if not _type_compatible_for_carried(
+          init_member, final_type.get_member(member_name)
+      ):
+        return False
+    return True
+  if isinstance(init_type, types_mod.RuntimeType):
+    return True
+  return types_mod.describes_exact_int(init_type, final_type)
+
+
 def block_has_fallible_op(
     block: ir.Block, scope: scope_mod.Scope | None = None
 ) -> bool:
   """Returns True if block or any nested op contains a fallible op.
 
   Fallible ops must not run unless guarded (e.g. by short-circuiting `and` /
-  `or`): `clover.get_element` (bounds-checked) and unwraps of optional values
-  (an absent `Optional<...>` operand or `std::optional<T>` must not be
-  dereferenced).
+  `or`): `clover.get_element` (bounds-checked), unwraps of optional values (an
+  absent `Optional<...>` operand or `std::optional<T>` must not be
+  dereferenced), shaped-only member accesses (`.shape`, `.element_type`) on
+  `TypeMetaType` / `RuntimeType` / `AnyType` (which cast to `mlir::ShapedType`),
+  `/`/`//`/`%` binops, narrowing `clover.cast` ops, and non-pure `clover.call`
+  ops.
 
   Args:
     block: The block to inspect.
@@ -215,7 +342,12 @@ def block_has_fallible_op(
       SSA values are recognized.
   """
   for op in block.operations:
-    if op.name == 'clover.get_element' or _is_optional_unwrap(op, scope):
+    if (
+        op.name == 'clover.get_element'
+        or _is_optional_unwrap(op, scope)
+        or _is_fallible_shaped_member_access(op)
+        or _is_fallible_binop_cast_or_call(op)
+    ):
       return True
     for region in op.regions:
       if any(block_has_fallible_op(b, scope) for b in region.blocks):
@@ -231,7 +363,17 @@ def classify_assigned_symbol(
     carried_label: str = 'loop-carried',
 ) -> SymbolFlowKind:
   """Classifies whether an assigned identifier is CARRIED or BODY_LOCAL."""
-  match scope.get_local_symbol(name):
+  resolved = scope.get_local_symbol(name)
+  if resolved is not None and ir_utils.is_non_materializable_type_meta(
+      resolved
+  ):
+    msg = (
+        f'Cannot reassign outer local symbol `{name}` of type'
+        f' `{resolved.type}` inside a {construct_label}: type'
+        f' metadata values cannot be {carried_label}'
+    )
+    raise ValueError(f'{msg} @ {loc}')
+  match resolved:
     case None:
       return SymbolFlowKind.BODY_LOCAL
     case scope_mod.ResolvedNode(type=types_mod.FunctionType()):
@@ -243,12 +385,6 @@ def classify_assigned_symbol(
       msg = (
           f'Cannot reassign imported module `{name}` inside a'
           f' {construct_label}: modules cannot be {carried_label}'
-      )
-    case scope_mod.ResolvedNode(type=types_mod.TypeMetaType() as node_type):
-      msg = (
-          f'Cannot reassign outer local symbol `{name}` of type `{node_type}`'
-          f' inside a {construct_label}: type metadata values cannot be'
-          f' {carried_label}'
       )
     case scope_mod.ResolvedNode(value=ir.Value() | ir.OpView()):
       return SymbolFlowKind.CARRIED
@@ -614,6 +750,11 @@ def emit_if(converter: Any, node: ast.If) -> None:
     )
 
   resolved_test = converter._visit_node(node.test)
+  if resolved_test.type != types_mod.BoolType():
+    raise ValueError(
+        f'If condition must be a boolean, got {resolved_test.type} (use an'
+        f' explicit comparison like "is not None" or "!= 0") @ {loc}'
+    )
   cond = cast(ir.Value, resolved_test.value)
   when_true, when_false = narrowing.get_narrowings(
       converter.node_narrowings, node.test
@@ -644,14 +785,16 @@ def emit_if(converter: Any, node: ast.If) -> None:
     leaked_symbols = get_leaked_symbols(
         converter.scope, then_symbols, else_symbols
     )
-    result_types, yield_values_then, yield_values_else = prepare_yields(
-        converter,
-        node,
-        leaked_symbols,
-        then_symbols,
-        else_symbols,
-        then_block,
-        else_block,
+    result_types, symbol_types, yield_values_then, yield_values_else = (
+        prepare_yields(
+            converter,
+            node,
+            leaked_symbols,
+            then_symbols,
+            else_symbols,
+            then_block,
+            else_block,
+        )
     )
 
     has_else = bool(node.orelse) or bool(leaked_symbols)
@@ -674,13 +817,9 @@ def emit_if(converter: Any, node: ast.If) -> None:
       if branch_node.poison_error is not None and name not in leaked_set:
         converter.scope.add_symbol(name, branch_node)
 
-  for name, result_val in zip(leaked_symbols, if_op.results):
-    node_item = then_symbols.get(name) or else_symbols[name]
-    symbol_type = (
-        types_mod.DEFAULT_INT_TYPE
-        if isinstance(node_item.type, types_mod.IntegerType)
-        else node_item.type
-    )
+  for name, result_val, symbol_type in zip(
+      leaked_symbols, if_op.results, symbol_types
+  ):
     converter.scope.add_symbol(
         name, scope_mod.ResolvedNode(result_val, symbol_type)
     )
@@ -696,6 +835,12 @@ def emit_if_exp(converter: Any, node: ast.IfExp) -> None:
   loc = converter._get_location(node)
 
   resolved_test = converter._visit_node(node.test)
+  if resolved_test.type != types_mod.BoolType():
+    raise ValueError(
+        'Conditional expression test must be a boolean, got'
+        f' {resolved_test.type} (use an explicit comparison like "is not None"'
+        f' or "!= 0") @ {loc}'
+    )
   cond = cast(ir.Value, resolved_test.value)
   when_true, when_false = narrowing.get_narrowings(
       converter.node_narrowings, node.test
@@ -712,6 +857,11 @@ def emit_if_exp(converter: Any, node: ast.IfExp) -> None:
       with converter.ctx.scope_guard(), converter.ctx.insertion_guard(block):
         narrowing.apply_narrowings(converter.scope, narrowings)
         resolved_branch = converter._visit_node(branch)
+        if ir_utils.is_non_materializable_type_meta(resolved_branch):
+          raise ValueError(
+              f'Abstract type metadata `{resolved_branch.type}` cannot be'
+              f' returned from conditional expression @ {loc}'
+          )
         branch_type = resolved_branch.type
         if isinstance(branch_type, types_mod.IntegerType):
           branch_type = types_mod.DEFAULT_INT_TYPE
@@ -728,7 +878,12 @@ def emit_if_exp(converter: Any, node: ast.IfExp) -> None:
     else_type = visit_branch(node.orelse, else_block, when_false)
 
     if then_type != else_type:
-      raise ValueError(f'Type mismatch: {then_type} vs {else_type} @ {loc}')
+      if isinstance(then_type, types_mod.TypeMetaType) and isinstance(
+          else_type, types_mod.TypeMetaType
+      ):
+        then_type = types_mod.compute_lub(then_type, else_type)
+      else:
+        raise ValueError(f'Type mismatch: {then_type} vs {else_type} @ {loc}')
 
     mlir_type = then_type.to_mlir_type()
     if_op = scf.IfOp(cond, [mlir_type], has_else=node.orelse is not None)
@@ -858,7 +1013,15 @@ def emit_runtime_for(
     yield_values: list[ir.Value] = []
     for name, init_type in zip(carried_names, init_types):
       final_node = converter.scope.get_symbol(name)
-      if final_node.type != init_type:
+      if ir_utils.is_non_materializable_type_meta(final_node):
+        raise ValueError(
+            f'Abstract type metadata `{final_node.type}` for loop-carried'
+            f' symbol `{name}` cannot be yielded @ {loc}'
+        )
+      is_compatible_type_meta = isinstance(
+          init_type, types_mod.TypeMetaType
+      ) and _type_compatible_for_carried(init_type, final_node.type)
+      if final_node.type != init_type and not is_compatible_type_meta:
         raise ValueError(
             f'Type mismatch for loop-carried symbol {name}: '
             f'{final_node.type} vs {init_type} @ {loc}'
@@ -866,7 +1029,11 @@ def emit_runtime_for(
       yield_val = narrowing.materialize_symbol_value(final_node, loc)
       yield_values.append(
           value_resolver.coerce_struct_value(
-              yield_val, init_type, converter.scope, loc
+              yield_val,
+              init_type,
+              converter.scope,
+              loc,
+              narrowed_type=final_node.type,
           )
       )
     scf.YieldOp(yield_values, loc=loc)
@@ -1013,10 +1180,17 @@ def prepare_yields(
     else_symbols: Mapping[str, scope_mod.ResolvedNode],
     then_block: ir.Block,
     else_block: ir.Block,
-) -> tuple[list[ir.Type], list[ir.Value], list[ir.Value]]:
+) -> tuple[
+    list[ir.Type], list[types_mod.Type], list[ir.Value], list[ir.Value]
+]:
   """Checks types of leaked symbols and prepares yield values for both branches."""
   loc = converter._get_location(node)
-  result_types, yield_values_then, yield_values_else = [], [], []
+  result_types, symbol_types, yield_values_then, yield_values_else = (
+      [],
+      [],
+      [],
+      [],
+  )
 
   def yield_val(
       b: ir.Block, r: scope_mod.ResolvedNode, target_type: types_mod.Type
@@ -1030,24 +1204,38 @@ def prepare_yields(
   for s in leaked_symbols:
     then_node = then_symbols.get(s) or converter.scope.get_symbol(s)
     else_node = else_symbols.get(s) or converter.scope.get_symbol(s)
+    if ir_utils.is_non_materializable_type_meta(
+        then_node
+    ) or ir_utils.is_non_materializable_type_meta(else_node):
+      raise ValueError(
+          f'Abstract type metadata for leaked symbol `{s}` cannot be joined'
+          f' across branches @ {loc}'
+      )
     then_type, else_type = then_node.type, else_node.type
     if then_type is None or else_type is None:
       raise ValueError(f'Symbol {s} has no type @ {loc}')
     if then_type != else_type:
-      raise ValueError(
-          f'Type mismatch for leaked symbol {s}: '
-          f'{then_type} vs {else_type} @ {loc}'
+      if isinstance(then_type, types_mod.TypeMetaType) and isinstance(
+          else_type, types_mod.TypeMetaType
+      ):
+        symbol_type = types_mod.compute_lub(then_type, else_type)
+      else:
+        raise ValueError(
+            f'Type mismatch for leaked symbol {s}: '
+            f'{then_type} vs {else_type} @ {loc}'
+        )
+    else:
+      symbol_type = (
+          types_mod.DEFAULT_INT_TYPE
+          if isinstance(then_type, types_mod.IntegerType)
+          else then_type
       )
-    symbol_type = (
-        types_mod.DEFAULT_INT_TYPE
-        if isinstance(then_type, types_mod.IntegerType)
-        else then_type
-    )
     result_types.append(symbol_type.to_mlir_type())
+    symbol_types.append(symbol_type)
     yield_values_then.append(yield_val(then_block, then_node, symbol_type))
     yield_values_else.append(yield_val(else_block, else_node, symbol_type))
 
-  return result_types, yield_values_then, yield_values_else
+  return result_types, symbol_types, yield_values_then, yield_values_else
 
 
 def resolve_for_iter(

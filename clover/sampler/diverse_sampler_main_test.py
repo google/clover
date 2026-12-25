@@ -266,6 +266,36 @@ class DiverseSamplerMainTest(absltest.TestCase):
     ):
       diverse_sampler_main.main(['prog'])
 
+  def test_list_ops_and_mnemonic_resolution_and_unknown_op(self) -> None:
+    """Verifies `--list_ops`, MLIR mnemonic resolution, and unknown op error."""
+    ir_path = self._write_ir_file()
+    buf = io.StringIO()
+    with (
+        flagsaver.flagsaver(clover_ir_file=ir_path, list_ops=True),
+        contextlib.redirect_stdout(buf),
+    ):
+      diverse_sampler_main.main(['prog'])
+    self.assertIn('test.AxisOp (test.axis)', buf.getvalue())
+
+    out_file = self.create_tempfile()
+    with flagsaver.flagsaver(
+        clover_ir_file=ir_path,
+        num_samples=1,
+        op_name='test.axis',
+        output_jsonl=out_file.full_path,
+    ):
+      diverse_sampler_main.main(['prog'])
+    parsed = json.loads(out_file.read_text().splitlines()[0])
+    self.assertEqual(parsed['op_name'], 'test.AxisOp')
+
+    with (
+        flagsaver.flagsaver(
+            clover_ir_file=ir_path, num_samples=1, op_name='test.NoSuchOp'
+        ),
+        self.assertRaisesRegex(ValueError, 'Unknown op .*test.AxisOp'),
+    ):
+      diverse_sampler_main.main(['prog'])
+
 
 if __name__ == '__main__':
   absltest.main()

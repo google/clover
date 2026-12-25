@@ -43,6 +43,21 @@ class EmitterContext:
   qualify_cpp_name: Callable[[str], str] = lambda s: s
 
 
+def _ap_int_fits_int64_expr(var_name: str, *, negated: bool = False) -> str:
+  """Returns the C++ expression checking whether `var_name` fits in `int64_t`."""
+  if negated:
+    return (
+        f'{var_name}.getBitWidth() == 0 || (is_unsigned ?'
+        f' {var_name}.getActiveBits() > 63 : ({var_name}.getBitWidth() > 64 &&'
+        f' {var_name}.getSignificantBits() > 64))'
+    )
+  return (
+      f'{var_name}.getBitWidth() > 0 && (is_unsigned ?'
+      f' {var_name}.getActiveBits() <= 63 : ({var_name}.getBitWidth() <= 64 ||'
+      f' {var_name}.getSignificantBits() <= 64))'
+  )
+
+
 def _emit_constant_int_match(
     dst_var: ir.Value,
     operand: ir.Value,
@@ -57,11 +72,15 @@ def _emit_constant_int_match(
   In MLIR C++, a tensor `mlir::Value` operand is a compile-time constant iff
   `mlir::matchPattern(operand, mlir::m_Constant(&attr))` succeeds and populates
   an `mlir::DenseIntElementsAttr`. For scalar `constant_int()`, the constant
-  attribute must be a uniform splat (`attr.isSplat()`, i.e. every element shares
-  a single constant value). When both conditions hold, this helper extracts that
-  `llvm::APInt` splat value, sign-extends it to `int64_t` (`getSExtValue()`),
-  and assigns it to the `std::optional<int64_t>` destination variable `dst_var`
-  (which otherwise remains `std::nullopt`).
+  attribute must be a non-empty uniform splat (`attr.isSplat()` and an
+  overflow-checked `attr.getType().tryGetNumElements()` that is present and
+  `> 0`, avoiding `getNumElements()` overflow inside `getSplatValue()`). When
+  those hold and the `llvm::APInt` splat value is non-zero-bit
+  (`getBitWidth() > 0`) and fits cleanly in signed `int64_t` (unsigned
+  `getActiveBits() <= 63`, zero-extended via `getZExtValue()`; signed/signless
+  `getBitWidth() <= 64 || getSignificantBits() <= 64`, sign-extended via
+  `getSExtValue()`), this helper assigns it to the `std::optional<int64_t>`
+  destination variable `dst_var` (which otherwise remains `std::nullopt`).
 
   Args:
     dst_var: Destination `ir.Value` holding the `std::optional<int64_t>`.
@@ -71,13 +90,25 @@ def _emit_constant_int_match(
     m_constant_fn: Qualified C++ pattern matcher for `mlir::m_Constant`.
     ap_int_type: Qualified C++ type for `llvm::APInt`.
   """
+  fits_expr = _ap_int_fits_int64_expr('splat')
   fmt = (
       f'{{{{\n  {dense_attr_type} attr;\n  if ({match_pattern_fn}'
       + '({}, '
       + f'{m_constant_fn}'
       + '(&attr)) && attr.isSplat()) {{\n'
-      + '    {} = '
-      + f'attr.getSplatValue<{ap_int_type}>().getSExtValue();\n'
+      + '    const std::optional<int64_t> num_elements ='
+      + ' attr.getType().tryGetNumElements();\n'
+      + '    if (num_elements.has_value() && *num_elements > 0) {{\n'
+      + f'      const {ap_int_type} splat ='
+      + f' attr.getSplatValue<{ap_int_type}>();\n'
+      + '      const bool is_unsigned ='
+      + ' attr.getElementType().isUnsignedInteger();\n'
+      + f'      if ({fits_expr}) {{{{\n'
+      + '        {} = is_unsigned ?'
+      + ' static_cast<int64_t>(splat.getZExtValue()) :'
+      + ' splat.getSExtValue();\n'
+      + '      }\n'
+      + '    }\n'
       + '  }\n'
       + '}'
   )
@@ -97,12 +128,13 @@ def _emit_constant_ints_match(
 
   In MLIR C++, a tensor `mlir::Value` operand is inspected for a compile-time
   constant integer tensor of any rank via
-  `mlir::matchPattern(operand, mlir::m_Constant(&attr))`. When it matches, each
-  `llvm::APInt` element is extracted (zero-extended if the attribute element
-  type is unsigned, or sign-extended otherwise) in row-major order into a
-  `std::vector<int64_t>`, and moved into the
-  `std::optional<std::vector<int64_t>>` destination variable `dst_var` (which
-  otherwise remains `std::nullopt`).
+  `mlir::matchPattern(operand, mlir::m_Constant(&attr))`. Element count is
+  checked overflow-safely via `attr.getType().tryGetNumElements()` and capped at
+  `4096`. Each `llvm::APInt` element must have `getBitWidth() > 0` and fit
+  cleanly in signed `int64_t` (unsigned `getActiveBits() <= 63`, zero-extended;
+  signed/signless `getBitWidth() <= 64 || getSignificantBits() <= 64`,
+  sign-extended); otherwise extraction bails out and leaves `dst_var` at
+  `std::nullopt`.
 
   Args:
     dst_var: Destination `ir.Value` holding the
@@ -113,21 +145,37 @@ def _emit_constant_ints_match(
     m_constant_fn: Qualified C++ pattern matcher for `mlir::m_Constant`.
     ap_int_type: Qualified C++ type for `llvm::APInt`.
   """
+  does_not_fit_expr = _ap_int_fits_int64_expr('value', negated=True)
   fmt = (
-      f'{{{{\n  {dense_attr_type} attr;\n  if ({match_pattern_fn}'
+      f'{{{{\n  {dense_attr_type} attr;\n'
+      + '  constexpr int64_t kMaxConstantIntsElements = 4096;\n'
+      + f'  if ({match_pattern_fn}'
       + '({}, '
       + f'{m_constant_fn}'
       + '(&attr))) {{\n'
-      + '    std::vector<int64_t> values;\n'
-      + '    const bool is_unsigned ='
+      + '    const std::optional<int64_t> num_elements ='
+      + ' attr.getType().tryGetNumElements();\n'
+      + '    if (num_elements.has_value() && *num_elements >= 0 &&'
+      + ' *num_elements <= kMaxConstantIntsElements) {{\n'
+      + '      std::vector<int64_t> values;\n'
+      + '      values.reserve(static_cast<size_t>(*num_elements));\n'
+      + '      const bool is_unsigned ='
       + ' attr.getElementType().isUnsignedInteger();\n'
-      + f'    for (const {ap_int_type}& value :'
-      f' attr.getValues<{ap_int_type}>()) {{{{\n'
-      + '      values.push_back(is_unsigned ?'
+      + '      bool fits_int64 = true;\n'
+      + f'      for (const {ap_int_type}& value :'
+      + f' attr.getValues<{ap_int_type}>()) {{{{\n'
+      + f'        if ({does_not_fit_expr}) {{{{\n'
+      + '          fits_int64 = false;\n'
+      + '          break;\n'
+      + '        }\n'
+      + '        values.push_back(is_unsigned ?'
       + ' static_cast<int64_t>(value.getZExtValue()) :'
       + ' value.getSExtValue());\n'
+      + '      }\n'
+      + '      if (fits_int64) {{\n'
+      + '        {} = std::move(values);\n'
+      + '      }\n'
       + '    }\n'
-      + '    {} = std::move(values);\n'
       + '  }\n'
       + '}'
   )
@@ -149,7 +197,22 @@ def _get_value(val) -> ir.Value:
 def handle_constant_int(
     ctx: EmitterContext, op: ir.Operation, args: list[ir.Value]
 ) -> ir.Value:
-  """Handles constant_int() builtin."""
+  """Handles constant_int() builtin.
+
+  Matches a non-empty splat `DenseIntElementsAttr` operand via `m_Constant` and
+  extracts its `llvm::APInt` splat into `std::optional<int64_t>` (zero-extended
+  when unsigned and `getActiveBits() <= 63`, sign-extended when signed/signless
+  and `getBitWidth() <= 64 || getSignificantBits() <= 64`), staying
+  `std::nullopt` on 0-element splats, `i0`/`si0`, or out-of-range values.
+
+  Args:
+    ctx: The emitter context.
+    op: The `clover.call @constant_int` op.
+    args: The EmitC values of the call's arguments (the tensor operand).
+
+  Returns:
+    The EmitC value of the `std::optional<int64_t>`.
+  """
   operand = _get_value(args[0])
   dense_attr = ctx.qualify_cpp_name('mlir::DenseIntElementsAttr')
   match_pat = ctx.qualify_cpp_name('mlir::matchPattern')
@@ -173,10 +236,12 @@ def handle_constant_ints(
   """Handles constant_ints() builtin.
 
   Matches a constant `DenseIntElementsAttr` operand of any rank via `m_Constant`
-  and extracts its elements in row-major order (zero-extended for unsigned
-  types, where `ui64` values above `INT64_MAX` wrap negative through
-  `static_cast<int64_t>`, and sign-extended otherwise) into a
-  `std::optional<std::vector<int64_t>>`, which stays `std::nullopt` otherwise.
+  when `tryGetNumElements()` succeeds and is within `<= 4096` elements, then
+  extracts its elements in row-major order into
+  `std::optional<std::vector<int64_t>>`. Bails out to `std::nullopt` on
+  overflowing shape products, element counts > 4096, 0-bit integer types,
+  unsigned values >= 2^63 (`getActiveBits() > 63`), or signed/signless values
+  outside `[INT64_MIN, INT64_MAX]`.
 
   Args:
     ctx: The emitter context.
@@ -222,8 +287,18 @@ ISINSTANCE_TYPE_CLASSES = {
     'int': 'mlir::IntegerType',
     'quantized': 'mlir::quant::QuantizedType',
     'shaped': 'mlir::ShapedType',
+    'str': 'mlir::clover::StringType',
     'tensor': 'mlir::TensorType',
 }
+
+
+def is_isinstance_target_use(use: ir.OpOperand) -> bool:
+  """Returns whether `use` is the type argument of `clover.call @isinstance`."""
+  return (
+      use.owner.name == 'clover.call'
+      and use.operand_number == 1
+      and str(use.owner.attributes.get('callee', '')) == '@isinstance'
+  )
 
 
 def handle_isinstance(
@@ -252,12 +327,17 @@ def handle_isinstance(
 
     arg_emitc_val = _get_value(args[0])
     arg_emitc_type_str = str(arg_emitc_val.type)
-
-    if arg_emitc_type_str in (
+    type_name_cpp = ctx.qualify_cpp_name('mlir::Type')
+    is_mlir_value = arg_emitc_type_str in (
         '!emitc.opaque<"mlir::Value">',
         '!emitc.opaque<"Value">',
-    ):
-      type_name_cpp = ctx.qualify_cpp_name('mlir::Type')
+    )
+    is_mlir_type = arg_emitc_type_str in (
+        '!emitc.opaque<"mlir::Type">',
+        '!emitc.opaque<"Type">',
+    )
+
+    if is_mlir_value:
       type_val = emitc.MemberCallOpaqueOp(
           receiver=arg_emitc_val,
           callee=ir.StringAttr.get('getType'),
@@ -268,11 +348,32 @@ def handle_isinstance(
     else:
       val_to_check = arg_emitc_val
 
-    if cpp_type_class:
+    # `bool` maps to MLIR's signless `i1` (`def I1 : I<1>;`).
+    if type_name == 'bool' and (is_mlir_value or is_mlir_type):
+      if is_mlir_type:
+        var_val = emitc_utils.declare_emitc_var(op.result.type)
+        verbatim.emit_ternary_assign(
+            var_val,
+            '{}',
+            [val_to_check],
+            '{}.isSignlessInteger(1)',
+            [val_to_check],
+            'false',
+        )
+        return _get_value(emitc.LoadOp(op.result.type, var_val))
+      member_op = emitc.MemberOp(
+          result=op.result.type,
+          member='isSignlessInteger(1)',
+          operand=val_to_check,
+      )
+      return member_op.result
+
+    if cpp_type_class and (is_mlir_value or is_mlir_type):
       qualified_class = ctx.qualify_cpp_name(cpp_type_class)
+      isa_fn = 'llvm::isa_and_present' if is_mlir_type else 'llvm::isa'
       call_op = emitc.CallOpaqueOp(
           result=[op.result.type],
-          callee=f'llvm::isa<{qualified_class}>',
+          callee=f'{isa_fn}<{qualified_class}>',
           arg_operands=[val_to_check],
       )
       return call_op.results[0]
@@ -282,7 +383,7 @@ def handle_isinstance(
     except ValueError:
       parsed_type = None
 
-    if parsed_type is not None:
+    if parsed_type is not None and (is_mlir_value or is_mlir_type):
       target_val = _get_value(args[1])
       cmp_op = emitc.CmpOp(
           result=op.result.type,

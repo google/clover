@@ -350,15 +350,28 @@ class JsonExtractorTest(absltest.TestCase):
     scope.add_type("int", cloverc_types.IntegerType())
     scope.add_type("float", cloverc_types.FloatType())
 
-    extractor = json_extractor.JsonExtractor({}, scope, dialect_prefix="test")
+    extractor = json_extractor.JsonExtractor(
+        {
+            "SI64": {"!superclasses": ["BuildableType", "SI"], "bitwidth": 64},
+            "F32": {"!superclasses": ["BuildableType", "F"]},
+        },
+        scope,
+        dialect_prefix="test",
+    )
     extractor.json_to_better_name["int_json"] = "int"
     extractor.json_to_better_name["float_json"] = "float"
 
     record = json_extractor.OpRecord(
         json_name="MyOp",
         cpp_name="test.MyOp",
-        args=[json_extractor.OpArg(name="arg1", type="int_json")],
-        results=[json_extractor.OpArg(name="result1", type="float_json")],
+        args=[
+            json_extractor.OpArg(name="arg1", type="int_json"),
+            json_extractor.OpArg(name="op_arg", type="SI64"),
+        ],
+        results=[
+            json_extractor.OpArg(name="result1", type="float_json"),
+            json_extractor.OpArg(name="op_result", type="F32"),
+        ],
     )
     extractor.process_op(record)
 
@@ -368,14 +381,32 @@ class JsonExtractorTest(absltest.TestCase):
     self.assertEqual(op_type.mnemonic(), "test.MyOp")
     self.assertEqual(op_type.get_member("arg1").mnemonic(), "i*")
     self.assertEqual(op_type.get_member("result1").mnemonic(), "f32")
+    self.assertEqual(op_type.get_member("op_arg").mnemonic(), "value<si64>")
+    self.assertEqual(op_type.get_member("op_result").mnemonic(), "value<f32>")
     self.assertTrue(scope.get_symbol("test.MyOp"))
 
     # Verify that the declare_struct op was emitted.
     module_str = str(self.module)
     self.assertIn("clover.declare_struct", module_str)
     self.assertIn('sym_name = "test.MyOp"', module_str)
-    self.assertIn('{name = "arg1", type = si64}', module_str)
-    self.assertIn('{name = "result1", type = f32}', module_str)
+    self.assertIn(
+        '{is_attr = true, is_optional = false, name = "arg1", type = si64}',
+        module_str,
+    )
+    self.assertIn(
+        '{is_attr = true, is_optional = false, name = "result1", type = f32}',
+        module_str,
+    )
+    self.assertIn(
+        '{is_optional = false, is_variadic = false, name = "op_arg",'
+        ' ods_operand_index = 0 : i64, type = !clover.value<si64>}',
+        module_str,
+    )
+    self.assertIn(
+        '{is_optional = false, is_variadic = false, name = "op_result",'
+        ' ods_result_index = 0 : i64, type = !clover.value<f32>}',
+        module_str,
+    )
 
   def test_process_op_operand_result_count_and_segment_metadata(self):
     """Verifies process_op records count, segment, and optionality metadata."""
@@ -403,7 +434,7 @@ class JsonExtractorTest(absltest.TestCase):
         },
     }
     extractor = json_extractor.JsonExtractor(
-        schema, scope, dialect_prefix="test"
+        schema, scope, dialect_prefix="test", wrap_ssa_values=True
     )
     extractor.json_to_better_name["MyAttr"] = "i32"
     record = json_extractor.OpRecord(
@@ -431,30 +462,32 @@ class JsonExtractorTest(absltest.TestCase):
     self.assertIn("num_results = 2 : i64", module_str)
     self.assertIn(
         '{is_optional = false, is_variadic = false, name = "required_op",'
-        " ods_operand_index = 0 : i64, type = !clover.runtime_type}",
+        " ods_operand_index = 0 : i64, type ="
+        " !clover.value<!clover.runtime_type>}",
         module_str,
     )
     self.assertIn(
         '{cpp_type = "::mlir::Value", is_optional = true, is_variadic = false,'
         ' name = "opt_op", ods_operand_index = 1 : i64, type ='
-        " !clover.optional<!clover.runtime_type>}",
+        " !clover.optional<!clover.value<!clover.runtime_type>>}",
         module_str,
     )
     self.assertIn(
         '{cpp_type = "::mlir::Operation::operand_range", is_optional = false,'
         ' is_variadic = true, name = "variadic_op", ods_operand_index = 2 :'
-        " i64, type = !clover.list<!clover.runtime_type>}",
+        " i64, type = !clover.list<!clover.value<!clover.runtime_type>>}",
         module_str,
     )
     self.assertIn(
         '{is_optional = false, is_variadic = false, name = "required_res",'
-        " ods_result_index = 0 : i64, type = !clover.runtime_type}",
+        " ods_result_index = 0 : i64, type ="
+        " !clover.value<!clover.runtime_type>}",
         module_str,
     )
     self.assertIn(
         '{cpp_type = "::mlir::Value", is_optional = true, is_variadic = false,'
         ' name = "opt_res", ods_result_index = 1 : i64, type ='
-        " !clover.optional<!clover.runtime_type>}",
+        " !clover.optional<!clover.value<!clover.runtime_type>>}",
         module_str,
     )
 
@@ -472,7 +505,7 @@ class JsonExtractorTest(absltest.TestCase):
         "I32": {"!superclasses": []},
     }
     extractor = json_extractor.JsonExtractor(
-        schema, scope, dialect_prefix="test"
+        schema, scope, dialect_prefix="test", wrap_ssa_values=True
     )
     extractor.process_op(record)
 
@@ -480,9 +513,13 @@ class JsonExtractorTest(absltest.TestCase):
     op_type = scope.get_type("test.MyOp")
     self.assertIsInstance(op_type, cloverc_types.StructType)
     self.assertEqual(op_type.mnemonic(), "test.MyOp")
-    self.assertIsInstance(op_type.get_member("arg1"), cloverc_types.RuntimeType)
-    self.assertIsInstance(
-        op_type.get_member("result1"), cloverc_types.RuntimeType
+    self.assertEqual(
+        op_type.get_member("arg1"),
+        cloverc_types.ValueType(cloverc_types.RuntimeType()),
+    )
+    self.assertEqual(
+        op_type.get_member("result1"),
+        cloverc_types.ValueType(cloverc_types.RuntimeType()),
     )
 
   def test_process_op_unknown_arg_raises(self):
@@ -1663,10 +1700,14 @@ class JsonExtractorTest(absltest.TestCase):
     scope = cloverc_scope.Scope(parent=None)
     builtins.init_builtins(scope)
     extractor = json_extractor.JsonExtractor(
-        schema, scope, dialect_prefix="test"
+        schema, scope, dialect_prefix="test", wrap_ssa_values=True
     )
-    tensor_list = cloverc_types.ListType(scope.get_type("tensor"))
-    self.assertEqual(extractor.resolve_type("anonymous_1"), tensor_list)
+    tensor_val = cloverc_types.ValueType(scope.get_type("tensor"))
+    tensor_list = cloverc_types.ListType(tensor_val)
+    self.assertEqual(
+        extractor.resolve_type("anonymous_1"),
+        cloverc_types.ListType(scope.get_type("tensor")),
+    )
 
     extractor.process_op(
         json_extractor.OpRecord(
@@ -1727,7 +1768,7 @@ class JsonExtractorTest(absltest.TestCase):
     scope = cloverc_scope.Scope(parent=None)
     builtins.init_builtins(scope)
     extractor = json_extractor.JsonExtractor(
-        schema, scope, dialect_prefix="test"
+        schema, scope, dialect_prefix="test", wrap_ssa_values=True
     )
     tensor = scope.get_type("tensor")
     optional_tensor = cloverc_types.OptionalType(tensor)
@@ -1749,8 +1790,13 @@ class JsonExtractorTest(absltest.TestCase):
     )
     struct_type = scope.get_type("test.SliceOp")
     assert isinstance(struct_type, cloverc_types.StructType)
-    self.assertEqual(struct_type.get_member("dynamic_shape"), optional_tensor)
-    self.assertEqual(struct_type.get_member("aux"), optional_tensor)
+    optional_val_tensor = cloverc_types.OptionalType(
+        cloverc_types.ValueType(tensor)
+    )
+    self.assertEqual(
+        struct_type.get_member("dynamic_shape"), optional_val_tensor
+    )
+    self.assertEqual(struct_type.get_member("aux"), optional_val_tensor)
     struct_op = list(self.module.body.operations)[-1].operation
     for member in map(
         ir.DictAttr, ir.ArrayAttr(struct_op.attributes["members"])
@@ -2624,6 +2670,245 @@ class JsonExtractorTest(absltest.TestCase):
           expected_named_constrained[corpus_name],
           f"Mismatch in constrained records for {corpus_name}",
       )
+
+  def test_process_op_wraps_ssa_values_not_attrs(self):
+    """Wraps SSA operands/results per `wrap_ssa_values`, leaving attrs bare."""
+    schema = {
+        "I1": {"!superclasses": ["BuildableType", "I"], "bitwidth": 1},
+        "I32": {"!superclasses": ["BuildableType", "I"], "bitwidth": 32},
+        "BoolAttr": {
+            "!superclasses": ["Attr"],
+            "storageType": "::mlir::BoolAttr",
+            "valueType": {"def": "I1"},
+        },
+        "I32Attr": {
+            "!superclasses": ["Attr"],
+            "storageType": "::mlir::IntegerAttr",
+            "valueType": {"def": "I32"},
+        },
+        "Clover_StringType": {
+            "!superclasses": ["TypeDef"],
+            "typeName": "clover.string",
+        },
+        "OptI1": {
+            "!superclasses": ["Optional"],
+            "baseType": {"def": "I1"},
+        },
+        "VarI1": {
+            "!superclasses": ["Variadic"],
+            "baseType": {"def": "I1"},
+        },
+        "AnyTensor": {
+            "!superclasses": ["TensorOf"],
+        },
+        "OptTensor": {
+            "!superclasses": ["Optional"],
+            "baseType": {"def": "AnyTensor"},
+        },
+        "VarTensor": {
+            "!superclasses": ["Variadic"],
+            "baseType": {"def": "AnyTensor"},
+        },
+        "AnyType": {
+            "!superclasses": ["TypeConstraint"],
+        },
+        "OptAny": {
+            "!superclasses": ["Optional"],
+            "baseType": {"def": "AnyType"},
+        },
+        "VarAny": {
+            "!superclasses": ["Variadic"],
+            "baseType": {"def": "AnyType"},
+        },
+    }
+    for wrap_ssa_values in (False, True):
+      with self.subTest(wrap_ssa_values=wrap_ssa_values):
+        case_scope = cloverc_scope.Scope(parent=None)
+        builtins.init_builtins(case_scope, wrap_ssa_values=wrap_ssa_values)
+        extractor = json_extractor.JsonExtractor(
+            schema,
+            case_scope,
+            dialect_prefix="test",
+            wrap_ssa_values=wrap_ssa_values,
+        )
+        record = json_extractor.OpRecord(
+            json_name="Test_ScalarOp",
+            cpp_name="test.ScalarOp",
+            args=[
+                json_extractor.OpArg("cond", "I1"),
+                json_extractor.OpArg("msg", "Clover_StringType"),
+                json_extractor.OpArg("opt_cond", "OptI1"),
+                json_extractor.OpArg("var_cond", "VarI1"),
+                json_extractor.OpArg("flag", "BoolAttr"),
+                json_extractor.OpArg("axis", "I32Attr"),
+                json_extractor.OpArg("t", "AnyTensor"),
+                json_extractor.OpArg("opt_t", "OptTensor"),
+                json_extractor.OpArg("var_t", "VarTensor"),
+                json_extractor.OpArg("any_v", "AnyType"),
+                json_extractor.OpArg("opt_any", "OptAny"),
+                json_extractor.OpArg("var_any", "VarAny"),
+            ],
+            results=[
+                json_extractor.OpArg("out", "I1"),
+                json_extractor.OpArg("opt_out", "OptI1"),
+                json_extractor.OpArg("var_out", "VarI1"),
+                json_extractor.OpArg("out_t", "AnyTensor"),
+                json_extractor.OpArg("out_any", "AnyType"),
+            ],
+        )
+        extractor.process_op(record)
+        op_type = case_scope.get_type("test.ScalarOp")
+        self.assertIsInstance(op_type, cloverc_types.StructType)
+        self.assertEqual(
+            op_type.get_member("cond"),
+            cloverc_types.ValueType(cloverc_types.BoolType()),
+        )
+        self.assertEqual(
+            op_type.get_member("msg"),
+            cloverc_types.ValueType(cloverc_types.StringType()),
+        )
+        self.assertEqual(
+            op_type.get_member("opt_cond"),
+            cloverc_types.OptionalType(
+                cloverc_types.ValueType(cloverc_types.BoolType())
+            ),
+        )
+        self.assertEqual(
+            op_type.get_member("var_cond"),
+            cloverc_types.ListType(
+                cloverc_types.ValueType(cloverc_types.BoolType())
+            ),
+        )
+        self.assertEqual(
+            op_type.get_member("out"),
+            cloverc_types.ValueType(cloverc_types.BoolType()),
+        )
+        self.assertEqual(
+            op_type.get_member("opt_out"),
+            cloverc_types.OptionalType(
+                cloverc_types.ValueType(cloverc_types.BoolType())
+            ),
+        )
+        self.assertEqual(
+            op_type.get_member("var_out"),
+            cloverc_types.ListType(
+                cloverc_types.ValueType(cloverc_types.BoolType())
+            ),
+        )
+        # Attributes stay unwrapped.
+        self.assertEqual(op_type.get_member("flag"), cloverc_types.BoolType())
+        self.assertEqual(
+            op_type.get_member("axis"),
+            cloverc_types.IntegerType(width=32, signed=None),
+        )
+        tensor_base = case_scope.get_type("tensor")
+        runtime_base = cloverc_types.RuntimeType()
+        expected_t = (
+            cloverc_types.ValueType(tensor_base)
+            if wrap_ssa_values
+            else tensor_base
+        )
+        expected_rt = (
+            cloverc_types.ValueType(runtime_base)
+            if wrap_ssa_values
+            else runtime_base
+        )
+        self.assertEqual(op_type.get_member("t"), expected_t)
+        self.assertEqual(
+            op_type.get_member("opt_t"), cloverc_types.OptionalType(expected_t)
+        )
+        self.assertEqual(
+            op_type.get_member("var_t"), cloverc_types.ListType(expected_t)
+        )
+        self.assertEqual(op_type.get_member("any_v"), expected_rt)
+        self.assertEqual(
+            op_type.get_member("opt_any"),
+            cloverc_types.OptionalType(expected_rt),
+        )
+        self.assertEqual(
+            op_type.get_member("var_any"), cloverc_types.ListType(expected_rt)
+        )
+        self.assertEqual(op_type.get_member("out_t"), expected_t)
+        self.assertEqual(op_type.get_member("out_any"), expected_rt)
+
+  def test_wrap_ssa_value_type_nested_optional_and_attr_result_guard(self):
+    i32 = cloverc_types.IntegerType(width=32, signed=None)
+    wrapped_i32 = cloverc_types.ValueType(i32)
+
+    # Nested Optional<Optional<T>> unwraps unconditionally.
+    self.assertEqual(
+        json_extractor._wrap_ssa_value_type(
+            cloverc_types.OptionalType(cloverc_types.OptionalType(i32)),
+        ),
+        cloverc_types.OptionalType(cloverc_types.OptionalType(wrapped_i32)),
+    )
+    # Variadic flag is preserved across Optional unwrapping.
+    self.assertEqual(
+        json_extractor._wrap_ssa_value_type(
+            cloverc_types.OptionalType(cloverc_types.ListType(i32)),
+            is_variadic=True,
+        ),
+        cloverc_types.OptionalType(cloverc_types.ListType(wrapped_i32)),
+    )
+    # List<Optional<T>> with is_variadic=True unwraps inner Optional<T>.
+    self.assertEqual(
+        json_extractor._wrap_ssa_value_type(
+            cloverc_types.ListType(cloverc_types.OptionalType(i32)),
+            is_variadic=True,
+        ),
+        cloverc_types.ListType(cloverc_types.OptionalType(wrapped_i32)),
+    )
+    # Optional<T> unwraps instead of raising ValueError.
+    self.assertEqual(
+        json_extractor._wrap_ssa_value_type(cloverc_types.OptionalType(i32)),
+        cloverc_types.OptionalType(wrapped_i32),
+    )
+    # `tensor` and `RuntimeType` remain unwrapped unless `wrap_all=True`.
+    rt = cloverc_types.RuntimeType()
+    tensor = cloverc_types.StructType("tensor")
+    self.assertEqual(json_extractor._wrap_ssa_value_type(rt), rt)
+    self.assertEqual(json_extractor._wrap_ssa_value_type(tensor), tensor)
+    self.assertEqual(
+        json_extractor._wrap_ssa_value_type(rt, wrap_all=True),
+        cloverc_types.ValueType(rt),
+    )
+    self.assertEqual(
+        json_extractor._wrap_ssa_value_type(tensor, wrap_all=True),
+        cloverc_types.ValueType(tensor),
+    )
+
+    # Non-variadic ListType cannot be wrapped as a single SSA ValueType.
+    with self.assertRaises(ValueError):
+      json_extractor._wrap_ssa_value_type(
+          cloverc_types.ListType(i32), is_variadic=False
+      )
+
+    # Op result referencing an AttrRecord does not crash in _analyze_op.
+    scope = cloverc_scope.Scope(parent=None)
+    builtins.init_builtin_types(scope)
+    raw = {
+        "I32Attr": {
+            "!superclasses": ["Attr"],
+            "storageType": "int32_t",
+        },
+    }
+    extractor = json_extractor.JsonExtractor(raw, scope, dialect_prefix="test")
+    record = json_extractor.OpRecord(
+        json_name="Test_AttrResOp",
+        cpp_name="test.AttrResOp",
+        args=[],
+        results=[json_extractor.OpArg("res_attr", "I32Attr")],
+    )
+    extractor.process_op(record)
+    op_type = scope.get_type("test.AttrResOp")
+    self.assertIsInstance(op_type, cloverc_types.StructType)
+    self.assertNotIsInstance(
+        op_type.get_member("res_attr"), cloverc_types.ValueType
+    )
+    self.assertIn(
+        '{is_attr = true, is_optional = false, name = "res_attr",',
+        str(self.module),
+    )
 
 
 if __name__ == "__main__":

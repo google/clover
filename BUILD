@@ -18,11 +18,13 @@ load("@rules_python//python:pip.bzl", "compile_pip_requirements")
 
 exports_files([
     "AUTHORS",
+    "CODE_OF_CONDUCT.md",
     "CONTRIBUTING.md",
     "LICENSE",
     "README.md",
     "requirements.in",
     "requirements_lock.txt",
+    "SECURITY.md",
 ])
 
 # Generates //:requirements.update and //:requirements.test (tagged requires-network by rules_python).
@@ -36,10 +38,12 @@ build_test(
     name = "root_files_test",
     targets = [
         ":AUTHORS",
+        ":CODE_OF_CONDUCT.md",
         ":CONTRIBUTING.md",
         ":LICENSE",
         ":README.md",
         ":requirements.in",
         ":requirements_lock.txt",
+        ":SECURITY.md",
     ],
 )

@@ -49,7 +49,7 @@ module {
     {name = "inputs", type = !clover.list<!clover.typeref<tensor>>},
     {name = "axes", type = !clover.optional<!clover.list<i32>>},
     {name = "scales", type = !clover.list<f32>},
-    {name = "val", type = !clover.attribute<"::mlir::TypedAttr">},
+    {name = "val", type = !clover.attribute<::mlir::TypedAttr>},
     {name = "keep_dims", type = i1},
     {name = "pad", type = !clover.typeref<Padding>},
     {name = "axis", type = i32},
@@ -1130,7 +1130,7 @@ class SchemaTest(z3_emitter_test_lib.Z3EmitterTestBase):
 
   def test_sample_to_dict_non_struct_arg0_and_nested_attributes(self):
     """Tests `sample_to_dict` on scalar `arg0` and nested `AttributeType`s."""
-    attr_t = '!clover.attribute<"::mlir::TypedAttr">'
+    attr_t = '!clover.attribute<::mlir::TypedAttr>'
     ir_text = f"""
     module {{
       "clover.declare_builtin_type"() {{sym_name = "f32"}} : () -> ()
@@ -1466,7 +1466,7 @@ class SchemaTest(z3_emitter_test_lib.Z3EmitterTestBase):
     self.assertEqual(schema_lib.canonicalize_element_type_str('int'), 'i64')
     self.assertEqual(
         schema_lib.canonicalize_element_type_str('complex<i1>'),
-        'complex<bool>',
+        'complex<i1>',
     )
     self.assertEqual(
         schema_lib.canonicalize_element_type_str('quantized<i8, f32>'),
@@ -1509,6 +1509,758 @@ class SchemaTest(z3_emitter_test_lib.Z3EmitterTestBase):
         'quantized<i8, f32>',
     )
 
+  def test_value_type_emits_type_meta_variables(self):
+    """`ValueType` members emit `TENSOR_ELEM_TYPE` vars for `.type`."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+      "clover.declare_builtin_type"() {sym_name = "f32"} : () -> ()
+      "clover.declare_builtin_type"() {sym_name = "str"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.ValueSchemaOp",
+        members = [
+          {name = "cond", type = !clover.value<i1>},
+          {name = "msg", type = !clover.value<!clover.string>},
+          {name = "any_val", type = !clover.value<!clover.runtime_type>}
+        ]
+      } : () -> ()
+      func.func @verify_test.ValueSchemaOp(
+          %arg0: !clover.typeref<test.ValueSchemaOp>
+      ) attributes {clover_base_op = "test.ValueSchemaOp"} {
+        func.return
+      }
+    }
+    """
+    mod = ir.Module.parse(ir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(mod, 'test.ValueSchemaOp')
+    sc = schema_lib.build_schema(gen)
+    self.assertIn('cond.type', sc.by_path)
+    self.assertEqual(
+        sc.by_path['cond.type'].kind, schema_lib.VariableKind.TENSOR_ELEM_TYPE
+    )
+    self.assertEqual(sc.by_path['cond.type'].enum_values, ('bool',))
+    self.assertEqual(sc.by_path['msg.type'].enum_values, ('str',))
+    self.assertTrue(sc.by_path['msg.type'].allow_string)
+    self.assertIn('any_val.type', sc.by_path)
+    self.assertEqual(
+        sc.by_path['any_val.type'].kind,
+        schema_lib.VariableKind.TENSOR_ELEM_TYPE,
+    )
+    self.assertNotIn('cond', sc.by_path)
+    self.assertNotIn('msg', sc.by_path)
+
+    # Positive sampling (`restrict_elem_types_to_declared=True`).
+    schema_lib.add_domain_axioms(gen, sc)
+    self.assertEqual(gen.solver.check(), z3.sat)
+    flat = schema_lib.extract_flat_assignment(gen, sc, gen.solver.model())
+    self.assertEqual(flat['msg.type'], 'str')
+    self.assertEqual(flat['cond.type'], 'bool')
+    sample = schema_lib.sample_to_dict(gen, gen.solver.model())
+    self.assertEqual(sample['cond'], {'type': 'bool'})
+    self.assertEqual(sample['msg'], {'type': 'str'})
+
+    # Negative sampling (`restrict_elem_types_to_declared=False`).
+    neg_gen = z3_emitter_lib.Z3InputGenerator(mod, 'test.ValueSchemaOp')
+    neg_sc = schema_lib.build_schema(neg_gen)
+    schema_lib.add_domain_axioms(
+        neg_gen, neg_sc, restrict_elem_types_to_declared=False
+    )
+    self.assertEqual(neg_gen.solver.check(), z3.sat)
+
+  def test_value_type_containers_and_skips(self):
+    """Covers optional/list ValueType and skipped nominal inner types."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+      "clover.declare_enum"() {sym_name = "MyMode", values = ["A", "B"]} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.OtherOp",
+        members = []
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.RichValOp",
+        members = [
+          {name = "opt_b", type = !clover.optional<!clover.value<i1>>},
+          {name = "list_i32", type = !clover.list<!clover.value<i32>>},
+          {name = "q_val", type = !clover.value<!clover.imported_mlir_type>},
+          {name = "cplx_val", type = !clover.value<complex<f32>>},
+          {name = "enum_inner", type = !clover.value<!clover.typeref<MyMode>>},
+          {name = "struct_inner", type = !clover.value<!clover.typeref<test.OtherOp>>}
+        ]
+      } : () -> ()
+      func.func @verify_test.RichValOp(
+          %arg0: !clover.typeref<test.RichValOp>
+      ) attributes {clover_base_op = "test.RichValOp"} {
+        func.return
+      }
+    }
+    """
+    mod = ir.Module.parse(ir_text, context=self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        mod, 'test.RichValOp', bounds={'len(list_i32)': 2}
+    )
+    sc = schema_lib.build_schema(
+        gen, allowed_elem_types=(clover_types.BoolType(),)
+    )
+    self.assertIn('opt_b.is_some', sc.by_path)
+    self.assertIn('opt_b.type', sc.by_path)
+    self.assertIn('len(list_i32)', sc.by_path)
+    self.assertIn('list_i32[0].type', sc.by_path)
+    # QuantizedType has no match in `allowed_elem_types=(BoolType(),)` so it
+    # must fall back to its concretized mnemonic instead of `self._dtypes`.
+    self.assertEqual(
+        sc.by_path['q_val.type'].enum_values, ('quantized<si8, f32>',)
+    )
+    self.assertEqual(sc.by_path['cplx_val.type'].enum_values, ('complex<f32>',))
+    # EnumType and StructType inside ValueType are skipped.
+    self.assertNotIn('enum_inner.type', sc.by_path)
+    self.assertNotIn('struct_inner.type', sc.by_path)
+
+    schema_lib.add_domain_axioms(gen, sc)
+    self.assertEqual(gen.solver.check(), z3.sat)
+    sample = schema_lib.sample_to_dict(gen, gen.solver.model())
+    self.assertEqual(sample['cplx_val'], {'type': 'complex<f32>'})
+    self.assertIn('quantized', sample['q_val']['type'])
+
+  def test_value_type_wildcard_fallback(self):
+    """Wildcard int/float/complex fall back cleanly under declared dtypes."""
+    wild_mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "test.WildValOp",
+            members = [
+              {name = "i_any", type = !clover.value<i32>},
+              {name = "si_any", type = !clover.value<si32>},
+              {name = "ui_any", type = !clover.value<ui32>},
+              {name = "f_any", type = !clover.value<f32>},
+              {name = "c_any", type = !clover.value<complex<f32>>}
+            ]
+          } : () -> ()
+          func.func @verify_test.WildValOp(
+              %arg0: !clover.typeref<test.WildValOp>
+          ) attributes {clover_base_op = "test.WildValOp"} {
+            func.return
+          }
+        }
+        """,
+        context=self.ctx,
+    )
+    wild_gen = z3_emitter_lib.Z3InputGenerator(wild_mod, 'test.WildValOp')
+    wild_struct = clover_types.StructType(
+        'test.WildValOp',
+        members={
+            'i_any': clover_types.ValueType(
+                clover_types.IntegerType(width=None, signed=None)
+            ),
+            'si_any': clover_types.ValueType(
+                clover_types.IntegerType(width=None, signed=True)
+            ),
+            'ui_any': clover_types.ValueType(
+                clover_types.IntegerType(width=None, signed=False)
+            ),
+            'f_any': clover_types.ValueType(clover_types.FloatType(fmt=None)),
+            'c_any': clover_types.ValueType(
+                clover_types.ComplexType(element_type=None)
+            ),
+        },
+    )
+    wild_gen.name_to_clover_type['test.WildValOp'] = wild_struct
+    wild_gen.inputs[0] = wild_gen.inputs[0].__class__(
+        wild_gen.inputs[0].expr, wild_struct
+    )
+    wild_sc = schema_lib.build_schema(
+        wild_gen, allowed_elem_types=(clover_types.BoolType(),)
+    )
+    self.assertEqual(wild_sc.by_path['i_any.type'].enum_values, ('si64',))
+    self.assertEqual(wild_sc.by_path['si_any.type'].enum_values, ('si64',))
+    self.assertEqual(wild_sc.by_path['ui_any.type'].enum_values, ('ui64',))
+    self.assertEqual(wild_sc.by_path['f_any.type'].enum_values, ('f32',))
+    self.assertEqual(
+        wild_sc.by_path['c_any.type'].enum_values, ('complex<f32>',)
+    )
+    wild_gen.solver.reset()
+    for m_name, m_type in wild_struct.members.items():
+      wild_gen.solver.add(
+          *domain.domain_constraints(
+              wild_gen, getattr(wild_gen.inputs[0].expr.members, m_name), m_type
+          )
+      )
+    schema_lib.add_domain_axioms(wild_gen, wild_sc)
+    self.assertEqual(wild_gen.solver.check(), z3.sat)
+
+  def test_complex_i1_and_quantized_negative_sampling(self):
+    """Enforces compound i1 and expressed-float bounds in negative sampling."""
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str('complex<i1>'),
+        'complex<i1>',
+    )
+    self.assertEqual(
+        schema_lib.canonicalize_element_type_str('quantized<i1, f32>'),
+        'quantized<i1, f32>',
+    )
+    gen = self._make_rich_gen()
+    tm = gen.type_meta_sort
+    complex_i1 = z3_types.type_meta_str_to_z3(tm, 'complex<i1>')
+    self.assertEqual(gen.solver.check(tm.is_Complex(complex_i1)), z3.sat)
+    self.assertEqual(
+        gen.solver.check(complex_i1 == tm.Complex(tm.Bool)), z3.unsat
+    )
+    v_q = z3.Const('v_q', tm)
+    v_qp = z3.Const('v_qp', tm)
+    v_c = z3.Const('v_c', tm)
+    op_sc = schema_lib.OpSchema(
+        op_name='test.RichOp',
+        by_path={
+            'q.type': schema_lib.Variable(
+                path='q.type',
+                kind=schema_lib.VariableKind.TENSOR_ELEM_TYPE,
+                z3_expr=v_q,
+                enum_values=('quantized',),
+            ),
+            'qp.type': schema_lib.Variable(
+                path='qp.type',
+                kind=schema_lib.VariableKind.TENSOR_ELEM_TYPE,
+                z3_expr=v_qp,
+                enum_values=('quantized<i8, f32>',),
+                allow_parameterized_quantized=True,
+            ),
+            'c.type': schema_lib.Variable(
+                path='c.type',
+                kind=schema_lib.VariableKind.TENSOR_ELEM_TYPE,
+                z3_expr=v_c,
+                enum_values=('complex<i1>',),
+            ),
+        },
+    )
+    schema_lib.add_domain_axioms(
+        gen, op_sc, restrict_elem_types_to_declared=False
+    )
+    self.assertEqual(gen.solver.check(), z3.sat)
+    f32_tm = z3_types.type_meta_str_to_z3(tm, 'f32')
+    q_i8_f32 = z3_types.type_meta_str_to_z3(tm, 'quantized<i8, f32>')
+    q_i8_f4 = z3_types.type_meta_str_to_z3(tm, 'quantized<i8, f4E2M1FN>')
+    self.assertEqual(
+        gen.solver.check(v_q == tm.Quantized(tm.Any, f32_tm)), z3.unsat
+    )
+    self.assertEqual(gen.solver.check(v_q == q_i8_f32), z3.unsat)
+    self.assertEqual(
+        gen.solver.check(v_q == tm.Quantized(tm.Any, tm.Any)), z3.sat
+    )
+    self.assertEqual(
+        gen.solver.check(v_qp == tm.Quantized(tm.Any, f32_tm)), z3.unsat
+    )
+    self.assertEqual(gen.solver.check(v_qp == q_i8_f32), z3.sat)
+    # f4E2M1FN min scale (0.5) exceeds bridge _DEFAULT_QUANT_SCALE (0.1).
+    self.assertEqual(gen.solver.check(v_qp == q_i8_f4), z3.unsat)
+    self.assertEqual(gen.solver.check(v_c == complex_i1), z3.sat)
+
+  def test_parameterized_quantized_wildcard_storage_clamping(self):
+    """Clamps wildcard quant storage to 8 bits and rejects 64-bit storage."""
+    q_mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "test.QuantParamOp",
+            members = [
+              {name = "q_conc", type = !clover.value<!clover.imported_mlir_type>},
+              {name = "q_si_wild", type = !clover.value<!clover.imported_mlir_type>},
+              {name = "q_ui_wild", type = !clover.value<!clover.imported_mlir_type>},
+              {name = "q_i_wild", type = !clover.value<!clover.imported_mlir_type>},
+              {name = "q_unparam", type = !clover.value<!clover.imported_mlir_type>}
+            ]
+          } : () -> ()
+          func.func @verify_test.QuantParamOp(
+              %arg0: !clover.typeref<test.QuantParamOp>
+          ) attributes {clover_base_op = "test.QuantParamOp"} {
+            func.return
+          }
+        }
+        """,
+        context=self.ctx,
+    )
+    q_gen = z3_emitter_lib.Z3InputGenerator(q_mod, 'test.QuantParamOp')
+    q_struct = clover_types.StructType(
+        'test.QuantParamOp',
+        members={
+            'q_conc': clover_types.ValueType(
+                clover_types.QuantizedType(
+                    storage_type=clover_types.IntegerType(width=8, signed=True),
+                    expressed_type=clover_types.FloatType(),
+                )
+            ),
+            'q_si_wild': clover_types.ValueType(
+                clover_types.QuantizedType(
+                    storage_type=clover_types.IntegerType(
+                        width=None, signed=True
+                    ),
+                    expressed_type=clover_types.FloatType(),
+                )
+            ),
+            'q_ui_wild': clover_types.ValueType(
+                clover_types.QuantizedType(
+                    storage_type=clover_types.IntegerType(
+                        width=None, signed=False
+                    ),
+                    expressed_type=clover_types.FloatType(),
+                )
+            ),
+            'q_i_wild': clover_types.ValueType(
+                clover_types.QuantizedType(
+                    storage_type=clover_types.IntegerType(
+                        width=None, signed=None
+                    ),
+                    expressed_type=clover_types.FloatType(),
+                )
+            ),
+            'q_unparam': clover_types.ValueType(clover_types.QuantizedType()),
+        },
+    )
+    q_gen.name_to_clover_type['test.QuantParamOp'] = q_struct
+    q_gen.inputs[0] = q_gen.inputs[0].__class__(q_gen.inputs[0].expr, q_struct)
+    q_sc = schema_lib.build_schema(
+        q_gen, allowed_elem_types=(clover_types.BoolType(),)
+    )
+    self.assertEqual(
+        q_sc.by_path['q_si_wild.type'].enum_values, ('quantized<si8, f32>',)
+    )
+    self.assertEqual(
+        q_sc.by_path['q_ui_wild.type'].enum_values, ('quantized<ui8, f32>',)
+    )
+    self.assertEqual(
+        q_sc.by_path['q_i_wild.type'].enum_values, ('quantized<i8, f32>',)
+    )
+    for var_name in (
+        'q_conc.type',
+        'q_si_wild.type',
+        'q_ui_wild.type',
+        'q_i_wild.type',
+        'q_unparam.type',
+    ):
+      self.assertTrue(q_sc.by_path[var_name].allow_parameterized_quantized)
+
+    # Positive sampling must be SAT and emit MLIR-valid quantized types.
+    q_gen.solver.reset()
+    for m_name, m_type in q_struct.members.items():
+      q_gen.solver.add(
+          *domain.domain_constraints(
+              q_gen, getattr(q_gen.inputs[0].expr.members, m_name), m_type
+          )
+      )
+    q_gen.solver.push()
+    schema_lib.add_domain_axioms(q_gen, q_sc)
+    self.assertEqual(q_gen.solver.check(), z3.sat)
+    pos_sample = schema_lib.sample_to_dict(q_gen, q_gen.solver.model())
+    quant_ctx = ir.Context()
+    quant_ctx.load_all_available_dialects()
+    for m_name in q_struct.members:
+      q_parsed = clover_types.QuantizedType.parse(pos_sample[m_name]['type'])
+      self.assertIsNotNone(q_parsed.storage_type)
+      self.assertIsNotNone(q_parsed.expressed_type)
+      prefix = 'u' if q_parsed.storage_type.is_unsigned else 'i'
+      mlir_q = (
+          f'!quant.uniform<{prefix}{q_parsed.storage_type.width}:'
+          f'{q_parsed.expressed_type.mnemonic()}, 0.1>'
+      )
+      self.assertIsNotNone(ir.Type.parse(mlir_q, context=quant_ctx))
+    q_gen.solver.pop()
+
+    # Negative sampling must keep every enum_values entry SAT while rejecting
+    # >32-bit storage for each wildcard signedness.
+    schema_lib.add_domain_axioms(
+        q_gen, q_sc, restrict_elem_types_to_declared=False
+    )
+    self.assertEqual(q_gen.solver.check(), z3.sat)
+    for var_name in (
+        'q_conc.type',
+        'q_si_wild.type',
+        'q_ui_wild.type',
+        'q_i_wild.type',
+        'q_unparam.type',
+    ):
+      var = q_sc.by_path[var_name]
+      for ev in var.enum_values or ():
+        ev_tm = z3_types.type_meta_str_to_z3(q_gen.type_meta_sort, str(ev))
+        self.assertEqual(q_gen.solver.check(var.z3_expr == ev_tm), z3.sat)
+    for var_name, bad_q in (
+        ('q_si_wild.type', 'quantized<si64, f32>'),
+        ('q_ui_wild.type', 'quantized<ui64, f32>'),
+        ('q_i_wild.type', 'quantized<i64, f32>'),
+    ):
+      bad_tm = z3_types.type_meta_str_to_z3(q_gen.type_meta_sort, bad_q)
+      self.assertEqual(
+          q_gen.solver.check(q_sc.by_path[var_name].z3_expr == bad_tm),
+          z3.unsat,
+          bad_q,
+      )
+
+  def test_wildcard_quantized_filters_overwide_allowed_elem_types(self):
+    """Excludes >32-bit quantized dtypes when matching wildcard storage."""
+    f32 = clover_types.FloatType(clover_types.fp.FloatFormat.F32)
+    q_si64 = clover_types.QuantizedType(
+        storage_type=clover_types.IntegerType(width=64, signed=True),
+        expressed_type=f32,
+    )
+    q_si32 = clover_types.QuantizedType(
+        storage_type=clover_types.IntegerType(width=32, signed=True),
+        expressed_type=f32,
+    )
+    q_si16 = clover_types.QuantizedType(
+        storage_type=clover_types.IntegerType(width=16, signed=True),
+        expressed_type=f32,
+    )
+    q_mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_struct"() {
+            sym_name = "test.QuantWideOp",
+            members = [
+              {name = "q_none_st", type = !clover.value<!clover.imported_mlir_type>},
+              {name = "q_si_wild", type = !clover.value<!clover.imported_mlir_type>},
+              {name = "q_unparam", type = !clover.value<!clover.imported_mlir_type>}
+            ]
+          } : () -> ()
+          func.func @verify_test.QuantWideOp(
+              %arg0: !clover.typeref<test.QuantWideOp>
+          ) attributes {clover_base_op = "test.QuantWideOp"} {
+            func.return
+          }
+        }
+        """,
+        context=self.ctx,
+    )
+    q_gen = z3_emitter_lib.Z3InputGenerator(q_mod, 'test.QuantWideOp')
+    q_struct = clover_types.StructType(
+        'test.QuantWideOp',
+        members={
+            'q_none_st': clover_types.ValueType(
+                clover_types.QuantizedType(
+                    storage_type=None,
+                    expressed_type=clover_types.FloatType(),
+                )
+            ),
+            'q_si_wild': clover_types.ValueType(
+                clover_types.QuantizedType(
+                    storage_type=clover_types.IntegerType(
+                        width=None, signed=True
+                    ),
+                    expressed_type=clover_types.FloatType(),
+                )
+            ),
+            'q_unparam': clover_types.ValueType(clover_types.QuantizedType()),
+        },
+    )
+    q_gen.name_to_clover_type['test.QuantWideOp'] = q_struct
+    q_gen.inputs[0] = q_gen.inputs[0].__class__(q_gen.inputs[0].expr, q_struct)
+
+    only_wide = schema_lib.build_schema(q_gen, allowed_elem_types=(q_si64,))
+    for path in ('q_none_st.type', 'q_si_wild.type', 'q_unparam.type'):
+      self.assertEqual(
+          only_wide.by_path[path].enum_values, ('quantized<si8, f32>',)
+      )
+    q_gen.solver.reset()
+    for m_name, m_type in q_struct.members.items():
+      q_gen.solver.add(
+          *domain.domain_constraints(
+              q_gen, getattr(q_gen.inputs[0].expr.members, m_name), m_type
+          )
+      )
+    schema_lib.add_domain_axioms(q_gen, only_wide)
+    self.assertEqual(q_gen.solver.check(), z3.sat)
+
+    mixed = schema_lib.build_schema(
+        q_gen, allowed_elem_types=(q_si64, q_si32, q_si16)
+    )
+    for path in ('q_none_st.type', 'q_si_wild.type', 'q_unparam.type'):
+      self.assertCountEqual(
+          mixed.by_path[path].enum_values or (),
+          ('quantized<si16, f32>', 'quantized<si32, f32>'),
+      )
+
+  def test_negative_sampling_edge_types_and_runtime_str(self):
+    """Covers i128, complex<f4>, signless quant, and RuntimeType str gating."""
+    neg_mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_builtin_type"() {sym_name = "str"} : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "test.NegEdgeOp",
+            members = [
+              {name = "big_i", type = !clover.value<i128>},
+              {name = "f4_c", type = !clover.value<complex<f4E2M1FN>>},
+              {name = "q_signless", type = !clover.value<!clover.imported_mlir_type>},
+              {name = "rt_str", type = !clover.value<!clover.runtime_type>}
+            ]
+          } : () -> ()
+          func.func @verify_test.NegEdgeOp(
+              %arg0: !clover.typeref<test.NegEdgeOp>
+          ) attributes {clover_base_op = "test.NegEdgeOp"} {
+            func.return
+          }
+        }
+        """,
+        context=self.ctx,
+    )
+    neg_gen = z3_emitter_lib.Z3InputGenerator(neg_mod, 'test.NegEdgeOp')
+    neg_struct = clover_types.StructType(
+        'test.NegEdgeOp',
+        members={
+            'big_i': clover_types.ValueType(clover_types.IntegerType(128)),
+            'f4_c': clover_types.ValueType(
+                clover_types.ComplexType(
+                    clover_types.FloatType(
+                        clover_types.fp.FloatFormat.F4_E2M1FN
+                    )
+                )
+            ),
+            'q_signless': clover_types.ValueType(
+                clover_types.QuantizedType(
+                    storage_type=clover_types.IntegerType(8, signed=None),
+                    expressed_type=None,
+                )
+            ),
+            'rt_str': clover_types.ValueType(clover_types.RuntimeType()),
+        },
+    )
+    neg_gen.name_to_clover_type['test.NegEdgeOp'] = neg_struct
+    neg_gen.inputs[0] = neg_gen.inputs[0].__class__(
+        neg_gen.inputs[0].expr, neg_struct
+    )
+    neg_sc = schema_lib.build_schema(
+        neg_gen,
+        allowed_elem_types=(
+            clover_types.QuantizedType(
+                clover_types.IntegerType(8, signed=True),
+                clover_types.FloatType(),
+            ),
+            clover_types.FloatType(),
+        ),
+    )
+    self.assertEqual(
+        neg_sc.by_path['q_signless.type'].enum_values,
+        ('quantized<i8, f32>',),
+    )
+    self.assertTrue(neg_sc.by_path['rt_str.type'].allow_string)
+    self.assertIn('str', neg_sc.by_path['rt_str.type'].enum_values or ())
+    neg_gen.solver.reset()
+    for m_name, m_type in neg_struct.members.items():
+      neg_gen.solver.add(
+          *domain.domain_constraints(
+              neg_gen, getattr(neg_gen.inputs[0].expr.members, m_name), m_type
+          )
+      )
+    schema_lib.add_domain_axioms(
+        neg_gen, neg_sc, restrict_elem_types_to_declared=False
+    )
+    self.assertEqual(neg_gen.solver.check(), z3.sat)
+    self.assertEqual(
+        neg_gen.solver.check(
+            neg_sc.by_path['rt_str.type'].z3_expr
+            == neg_gen.type_meta_sort.String
+        ),
+        z3.sat,
+    )
+
+    # Without declaring `str`, RuntimeType must disallow tm.String.
+    no_str_mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "test.NoStrRtOp",
+            members = [
+              {name = "rt_val", type = !clover.value<!clover.runtime_type>}
+            ]
+          } : () -> ()
+          func.func @verify_test.NoStrRtOp(
+              %arg0: !clover.typeref<test.NoStrRtOp>
+          ) attributes {clover_base_op = "test.NoStrRtOp"} {
+            func.return
+          }
+        }
+        """,
+        context=self.ctx,
+    )
+    no_str_gen = z3_emitter_lib.Z3InputGenerator(no_str_mod, 'test.NoStrRtOp')
+    no_str_sc = schema_lib.build_schema(
+        no_str_gen, allowed_elem_types=(clover_types.BoolType(),)
+    )
+    self.assertFalse(no_str_sc.by_path['rt_val.type'].allow_string)
+    self.assertNotIn('str', no_str_sc.by_path['rt_val.type'].enum_values or ())
+    schema_lib.add_domain_axioms(
+        no_str_gen, no_str_sc, restrict_elem_types_to_declared=False
+    )
+    self.assertEqual(
+        no_str_gen.solver.check(
+            no_str_sc.by_path['rt_val.type'].z3_expr
+            == no_str_gen.type_meta_sort.String
+        ),
+        z3.unsat,
+    )
+
+  def test_value_type_tensor_reuses_shaped_schema(self):
+    """`ValueType(tensor|shaped|runtime_type)` reuses shaped/runtime schemas."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "f32"} : () -> ()
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "shaped",
+        members = [
+          {name = "shape", type = !clover.optional<!clover.list<si64>>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        parent = "shaped",
+        members = []
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.WrappedTensorOp",
+        members = [
+          {name = "x", type = !clover.value<!clover.typeref<tensor>>},
+          {name = "s", type = !clover.value<!clover.typeref<shaped>>},
+          {name = "rt", type = !clover.value<!clover.runtime_type>}
+        ]
+      } : () -> ()
+      func.func @verify_test.WrappedTensorOp(
+          %arg0: !clover.typeref<test.WrappedTensorOp>
+      ) attributes {clover_base_op = "test.WrappedTensorOp"} {
+        func.return
+      }
+    }
+    """
+    gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(ir_text, context=self.ctx), 'test.WrappedTensorOp'
+    )
+    sc = schema_lib.build_schema(gen, max_rank=2, allow_runtime_scalars=True)
+    self.assertIn('x.is_ranked', sc.by_path)
+    self.assertIn('len(x.shape)', sc.by_path)
+    self.assertIn('x.element_type', sc.by_path)
+    self.assertIn('s.is_ranked', sc.by_path)
+    self.assertIn('s.element_type', sc.by_path)
+    self.assertIn('rt.is_tensor', sc.by_path)
+    self.assertIn('rt.is_scalar', sc.by_path)
+    self.assertIn('rt.type', sc.by_path)
+    schema_lib.add_domain_axioms(gen, sc)
+    self.assertEqual(gen.solver.check(), z3.sat)
+    model = gen.solver.model()
+    flat = schema_lib.extract_flat_assignment(gen, sc, model)
+    self.assertIn('x.element_type', flat)
+    self.assertIn('s.element_type', flat)
+    sample = schema_lib.sample_to_dict(gen, model)
+    self.assertIn('tensor', sample['x'])
+    self.assertIn('s.is_tensor', flat)
+    expected_s_key = 'tensor' if flat['s.is_tensor'] else 'shaped'
+    self.assertIn(expected_s_key, sample['s'])
+
+  def test_value_type_runtime_samples_and_decodes_scalar_with_tensor(self):
+    """Samples and decodes untagged scalar `value<runtime_type>` as dict."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+      "clover.declare_builtin_type"() {sym_name = "f32"} : () -> ()
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "shaped",
+        members = [
+          {name = "shape", type = !clover.optional<!clover.list<si64>>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        parent = "shaped",
+        members = []
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.ScalarRtOp",
+        members = [
+          {name = "rt", type = !clover.value<!clover.runtime_type>}
+        ]
+      } : () -> ()
+      func.func @verify_test.ScalarRtOp(
+          %arg0: !clover.typeref<test.ScalarRtOp>
+      ) attributes {clover_base_op = "test.ScalarRtOp"} {
+        %rt = "clover.get_instance_member"(%arg0) {member_name = "rt"}
+            : (!clover.typeref<test.ScalarRtOp>) -> !clover.value<!clover.runtime_type>
+        %ty = "clover.get_instance_member"(%rt) {member_name = "type"}
+            : (!clover.value<!clover.runtime_type>) -> !clover.clover_type<TYPE_META>
+        %bool_tm = "clover.get_global_symbol"() {name = @bool}
+            : () -> !clover.clover_type<TYPE_META>
+        %eq = "clover.compare"(%ty, %bool_tm) {pred = 0 : i32}
+            : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
+        %msg = "clover.literal"() {value = "must be bool"} : () -> !clover.string
+        "clover.assert_"(%eq, %msg) : (i1, !clover.string) -> ()
+        func.return
+      }
+    }
+    """
+    gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(ir_text, context=self.ctx), 'test.ScalarRtOp'
+    )
+    sc = schema_lib.build_schema(
+        gen,
+        allowed_elem_types=(clover_types.BoolType(), clover_types.FloatType()),
+        allow_runtime_scalars=True,
+    )
+    self.assertIn('rt.is_scalar', sc.by_path)
+    self.assertIn('rt.type', sc.by_path)
+    schema_lib.add_domain_axioms(gen, sc)
+    self.assertEqual(gen.solver.check(), z3.sat)
+    sample = schema_lib.sample_to_dict(gen, gen.solver.model())
+    self.assertEqual(sample['rt'], {'type': 'bool'})
+
+  def test_value_type_runtime_disables_scalars_by_default(self):
+    """Omits `is_scalar` / scalar `.type` under default settings."""
+    ir_text = """
+    module {
+      "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+      "clover.declare_builtin_type"() {sym_name = "f32"} : () -> ()
+      "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "shaped",
+        members = [
+          {name = "shape", type = !clover.optional<!clover.list<si64>>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        parent = "shaped",
+        members = []
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.NoScalarRtOp",
+        members = [
+          {name = "rt", type = !clover.value<!clover.runtime_type>}
+        ]
+      } : () -> ()
+      func.func @verify_test.NoScalarRtOp(
+          %arg0: !clover.typeref<test.NoScalarRtOp>
+      ) attributes {clover_base_op = "test.NoScalarRtOp"} {
+        func.return
+      }
+    }
+    """
+    gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(ir_text, context=self.ctx), 'test.NoScalarRtOp'
+    )
+    sc = schema_lib.build_schema(
+        gen,
+        allowed_elem_types=(clover_types.BoolType(), clover_types.FloatType()),
+    )
+    self.assertNotIn('rt.is_tensor', sc.by_path)
+    self.assertNotIn('rt.is_scalar', sc.by_path)
+    self.assertNotIn('rt.type', sc.by_path)
+    self.assertIn('rt.is_ranked', sc.by_path)
+    schema_lib.add_domain_axioms(gen, sc)
+    self.assertEqual(gen.solver.check(), z3.sat)
+    sample = schema_lib.sample_to_dict(gen, gen.solver.model())
+    self.assertIn('tensor', sample['rt'])
 
 if __name__ == '__main__':
   absltest.main()

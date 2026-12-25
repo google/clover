@@ -82,6 +82,13 @@ def Test_ConstantOp : Test_Op<"constant"> {
   );
 }
 
+// `clover.constant_int` on a scalar/splat tensor operand.
+def Test_ConstantIntOp : Test_Op<"constant_int"> {
+  let arguments = (ins
+    AnyTensor:$value
+  );
+}
+
 // Integer elements attributes: untyped `ElementsAttr` (`list[i64]`), typed
 // `I32ElementsAttr` (`list[i32]`), and an optional untyped one.
 def Test_ElementsOp : Test_Op<"elements"> {

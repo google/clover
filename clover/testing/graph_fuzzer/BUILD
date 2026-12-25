@@ -30,6 +30,7 @@ py_library(
         ":z3_synthesizer",
         "@abseil-py//absl:app",
         "@abseil-py//absl/flags",
+        "//clover:utils",
     ],
 )
 
@@ -41,6 +42,7 @@ py_test(
         ":runner",
         ":test_helpers",
         "@abseil-py//absl:app",
+        "@abseil-py//absl/flags",
         "@abseil-py//absl/testing:absltest",
         "@abseil-py//absl/testing:flagsaver",
     ],

@@ -17,11 +17,13 @@
 
 from collections.abc import Sequence
 import pathlib
+import sys
 
 from absl import app
 from absl import flags
 from clover import utils
 from examples.tfl import fuzz
+from clover.sampler import fuzz_cli
 
 _DEFAULT_CC_FILE = "examples/tfl/tfl_verifiers.cc"
 _DEFAULT_CLOVER_IR = (
@@ -50,6 +52,12 @@ def define_flags(fv: flags.FlagValues = flags.FLAGS):
       "Runfiles path to the generated C++ verifier header file.",
       flag_values=fv,
   )
+  list_ops = flags.DEFINE_bool(
+      "list_ops",
+      False,
+      "If true, list all verified TFL ops in --clover_ir and exit.",
+      flag_values=fv,
+  )
   op = flags.DEFINE_string(
       "op",
       "",
@@ -63,7 +71,7 @@ def define_flags(fv: flags.FlagValues = flags.FLAGS):
       "If true, print only the generated .h and .cc file paths.",
       flag_values=fv,
   )
-  return cc_file, clover_ir, hdr_file, op, paths_only
+  return cc_file, clover_ir, hdr_file, list_ops, op, paths_only
 
 
 def extract_op_cpp_verifier(hdr_text: str, cc_text: str, clover_op: str) -> str:
@@ -170,10 +178,13 @@ def _execute(
 def run_cli(argv: Sequence[str]) -> str:
   """Parses `argv` on an isolated `FlagValues` and returns rendered C++."""
   fv = flags.FlagValues()
-  cc_file, clover_ir, hdr_file, op, paths_only = define_flags(fv)
+  cc_file, clover_ir, hdr_file, list_ops, op, paths_only = define_flags(fv)
   rest = fv(list(argv))
   if len(rest) > 1:
     raise app.UsageError(f"Unexpected positional arguments: {rest[1:]}")
+  if list_ops.value:
+    ir_path = pathlib.Path(utils.get_resource_filename(clover_ir.value))
+    return fuzz_cli.list_ops_output(ir_path.read_text(encoding="utf-8"))
   return _execute(
       hdr_file.value, cc_file.value, clover_ir.value, op.value, paths_only.value
   )
@@ -181,11 +192,17 @@ def run_cli(argv: Sequence[str]) -> str:
 
 def _run_main() -> None:
   """Defines global CLI flags and executes `absl.app.run`."""
-  cc_file, clover_ir, hdr_file, op, paths_only = define_flags()
+  holders = define_flags()
+  cc_file, clover_ir, hdr_file, list_ops, op, paths_only = holders
+  utils.register_main_key_flags([h.name for h in holders], flags.FLAGS)
 
   def _main(argv: Sequence[str]) -> None:
     if len(argv) > 1:
       raise app.UsageError(f"Unexpected positional arguments: {argv[1:]}")
+    if list_ops.value:
+      ir_path = pathlib.Path(utils.get_resource_filename(clover_ir.value))
+      print(fuzz_cli.list_ops_output(ir_path.read_text(encoding="utf-8")))
+      return
     print(
         _execute(
             hdr_file.value,
@@ -196,7 +213,11 @@ def _run_main() -> None:
         )
     )
 
-  app.run(_main)
+  try:
+    app.run(_main)
+  except (OSError, ValueError) as e:
+    sys.stderr.write(f"error: {e}\n")
+    sys.exit(1)
 
 
 if __name__ == "__main__":

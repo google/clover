@@ -20,6 +20,7 @@ import dataclasses
 import re
 from typing import Any, cast
 
+from clover import clover_attrs
 from clover import floating_point as fp
 from clover import types as types_mod
 from clover import utils
@@ -92,21 +93,30 @@ def _emit_vector_attr_extraction(
 
 
 def _emit_shaped_type_cast(emitter: Any, operand: ir.Value) -> ir.Value:
-  """Emits `llvm::cast<mlir::ShapedType>(operand.getType())`."""
+  """Emits `llvm::cast<mlir::ShapedType>(...)` from a value or `mlir::Type`."""
   type_name = namespaces.qualify_cpp_name(emitter, 'mlir::Type')
-  mlir_type_t = ir.Type.parse(f'!emitc.opaque<"{type_name}">')
-  get_type_op = emitc.MemberCallOpaqueOp(
-      result=[mlir_type_t],
-      receiver=operand,
-      callee=ir.StringAttr.get('getType'),
-      arg_operands=[],
-  )
+  operand_type_str = str(operand.type)
+  if operand_type_str in (
+      f'!emitc.opaque<"{type_name}">',
+      '!emitc.opaque<"mlir::Type">',
+      '!emitc.opaque<"Type">',
+  ):
+    mlir_type_val = operand
+  else:
+    mlir_type_t = ir.Type.parse(f'!emitc.opaque<"{type_name}">')
+    get_type_op = emitc.MemberCallOpaqueOp(
+        result=[mlir_type_t],
+        receiver=operand,
+        callee=ir.StringAttr.get('getType'),
+        arg_operands=[],
+    )
+    mlir_type_val = get_type_op.results[0]
   shaped_name = namespaces.qualify_cpp_name(emitter, 'mlir::ShapedType')
   shaped_type_t = ir.Type.parse(f'!emitc.opaque<"{shaped_name}">')
   cast_op = emitc.CallOpaqueOp(
       result=[shaped_type_t],
       callee=f'llvm::cast<{shaped_name}>',
-      arg_operands=[get_type_op.results[0]],
+      arg_operands=[mlir_type_val],
   )
   return cast_op.results[0]
 
@@ -261,6 +271,22 @@ def emit_attribute_type(
       emitc.MemberCallOpaqueOp(
           result=[result_type],
           receiver=typed_attr,
+          callee=ir.StringAttr.get('getType'),
+          arg_operands=[],
+      )
+  )
+
+
+def emit_value_type(
+    emitter: Any,
+    operand: ir.Value,
+    result_type: ir.Type,
+) -> ir.Value:
+  """Emits `<operand>.getType()` for a `!clover.value<T>` SSA value."""
+  return emitter.get_value(
+      emitc.MemberCallOpaqueOp(
+          result=[result_type],
+          receiver=operand,
           callee=ir.StringAttr.get('getType'),
           arg_operands=[],
       )
@@ -528,28 +554,72 @@ def emit_get_global_symbol(emitter: Any, op: ir.Operation) -> None:
   result_type = namespaces.map_type(emitter, op.result.type)
 
   ctx_provider = find_context_provider(emitter)
-  if sym_name not in builtins.ISINSTANCE_TYPE_CLASSES:
+
+  uses = list(op.result.uses)
+  # `@bool` in `isinstance` and `@str` in `isinstance` or `EQ`/`NE` compares are
+  # lowered directly without reading the materialized `mlir::Type`. Dead ops
+  # (`not uses`) still take the materialization path to match `_emit_includes`.
+  skips_materialization = (
+      sym_name in ('bool', 'str')
+      and bool(uses)
+      and all(
+          builtins.is_isinstance_target_use(u)
+          or (sym_name == 'str' and is_str_compare_use(u))
+          for u in uses
+      )
+  )
+
+  def _emit_get_context() -> ir.Value:
+    if ctx_provider is None:
+      raise ValueError(
+          f'Cannot resolve MLIR type symbol {sym_name!r} in function'
+          f' {emitter.func_name!r}: function has no op receiver, mlir::Value,'
+          ' or mlir::Type argument providing getContext()'
+      )
+    ctx_name = namespaces.qualify_cpp_name(emitter, 'mlir::MLIRContext')
+    ctx_type = ir.Type.parse(f'!emitc.ptr<!emitc.opaque<"{ctx_name}">>')
+    return emitc.MemberCallOpaqueOp(
+        result=[ctx_type],
+        receiver=ctx_provider,
+        callee=ir.StringAttr.get('getContext'),
+        arg_operands=[],
+    ).results[0]
+
+  if sym_name == 'str' and not skips_materialization:
+    ctx_val = _emit_get_context()
+    str_type_cpp = namespaces.qualify_cpp_name(
+        emitter, 'mlir::clover::StringType'
+    )
+    var_val = emitc_utils.declare_emitc_var(result_type)
+    type_cpp = namespaces.qualify_cpp_name(emitter, 'mlir::Type')
+    # Return a null `mlir::Type()` sentinel when the `clover` dialect is not
+    # loaded; `StringType::get(ctx)` asserts the dialect is registered. Direct
+    # `isinstance` and `EQ`/`NE` checks against `@str` use
+    # `llvm::isa_and_present` so a null sentinel never matches `StringType`.
+    verbatim.emit_ternary_assign(
+        var_val,
+        '{}->getLoadedDialect("clover")',
+        [ctx_val],
+        f'{str_type_cpp}::get({{}})',
+        [ctx_val],
+        f'{type_cpp}()',
+    )
+    emitter.value_map[op.result] = emitter.get_value(
+        emitc.LoadOp(result_type, var_val)
+    )
+    return
+
+  if (
+      sym_name not in builtins.ISINSTANCE_TYPE_CLASSES
+      and not skips_materialization
+  ):
     try:
       clover_type = types_mod.parse_clover_type(sym_name)
       mnemonic = str(clover_type.to_mlir_type())
     except ValueError:
       mnemonic = None
     if mnemonic is not None and not mnemonic.startswith('!clover.'):
-      if ctx_provider is None:
-        raise ValueError(
-            f'Cannot resolve MLIR type symbol {sym_name!r} in function'
-            f' {emitter.func_name!r}: function has no op, mlir::Value, or'
-            ' mlir::Type argument providing getContext()'
-        )
-      ctx_name = namespaces.qualify_cpp_name(emitter, 'mlir::MLIRContext')
-      ctx_type = ir.Type.parse(f'!emitc.ptr<!emitc.opaque<"{ctx_name}">>')
-      ctx_op = emitc.MemberCallOpaqueOp(
-          result=[ctx_type],
-          receiver=ctx_provider,
-          callee=ir.StringAttr.get('getContext'),
-          arg_operands=[],
-      )
-      ctx_val = ctx_op.results[0]
+      ctx_val = _emit_get_context()
 
       string_ref_type = ir.Type.parse('!emitc.opaque<"llvm::StringRef">')
       sym_name_literal = emitc.LiteralOp(
@@ -623,6 +693,24 @@ def emit_get_instance_member(emitter: Any, op: ir.Operation) -> None:
       and member_name == 'type'
   ):
     emitter.value_map[op.result] = emit_attribute_type(
+        emitter, operand, result_type
+    )
+  elif types_mod.ValueType.matches(operand_type_str):
+    if member_name != 'type':
+      raise ValueError(
+          f'Unsupported member {member_name!r} on ValueType'
+          f' {operand_type_str}; only ".type" is supported'
+      )
+    emitter.value_map[op.result] = emit_value_type(
+        emitter, operand, result_type
+    )
+  elif operand_type_str == '!clover.clover_type<TYPE_META>':
+    if member_name not in ('element_type', 'shape'):
+      raise ValueError(
+          f'Unsupported member {member_name!r} on TypeMetaType'
+          f' {operand_type_str}; only "element_type" and "shape" are supported'
+      )
+    emitter.value_map[op.result] = SHAPED_VALUE_MEMBER_ACCESSORS[member_name](
         emitter, operand, result_type
     )
   else:
@@ -700,7 +788,10 @@ def emit_get_instance_member(emitter: Any, op: ir.Operation) -> None:
           member_val = emit_optional_string_member(
               emitter, operand, getter, member_emitc_type
           )
-        case _ if member_cpp_type.removeprefix('::') == 'mlir::Value':
+        case _ if (
+            isinstance(inner_type, types_mod.ValueType)
+            or member_cpp_type.removeprefix('::') == 'mlir::Value'
+        ):
           member_val = emit_optional_value_member(
               emitter, operand, getter, member_emitc_type, ods_getter=ods_getter
           )
@@ -794,13 +885,9 @@ def emit_get_scoped_member(emitter: Any, op: ir.Operation) -> None:
     if isinstance(clover_t, types_mod.TypeRef):
       sym_name = clover_t.name_val
     else:
-      parts = type_str.strip('!').split('.')
-      if len(parts) >= 3 and parts[0] == 'clover':
-        sym_name = f'{parts[1]}.{parts[2]}'
-      else:
-        raise ValueError(
-            f'Unexpected type format for get_scoped_member: {type_str}'
-        )
+      raise ValueError(
+          f'Unexpected type format for get_scoped_member: {type_str}'
+      )
 
   qualified_enum = namespaces.qualify_symbol(emitter, sym_name)
   member_name = cast(ir.StringAttr, op.attributes['member_name']).value
@@ -826,6 +913,23 @@ def emit_list_member(
     member_name: str,
 ) -> ir.Value:
   """Dispatches list-typed op member extraction based on `cpp_type`."""
+  if (
+      isinstance(declared_type, types_mod.OptionalType)
+      and isinstance(declared_type.inner_type, types_mod.ListType)
+      and isinstance(declared_type.inner_type.element_type, types_mod.ValueType)
+  ):
+    raise ValueError(
+        f'Unsupported optional list of ValueType member {member_name!r}'
+        f' ({getter})'
+    )
+  if not cpp_type and (
+      isinstance(declared_type, types_mod.ListType)
+      and isinstance(declared_type.element_type, types_mod.ValueType)
+  ):
+    if getter.startswith('getODSOperands('):
+      cpp_type = 'mlir::Operation::operand_range'
+    elif getter.startswith('getODSResults('):
+      cpp_type = 'mlir::Operation::result_range'
   normalized_cpp_type = cpp_type.removeprefix('::')
   converter = LIST_MEMBER_CONVERTERS.get(normalized_cpp_type)
   if converter is None:
@@ -1055,23 +1159,56 @@ def emit_value_range_values(
 
 def find_context_provider(emitter: Any) -> ir.Value | None:
   """Returns a function argument that provides `.getContext()`, if any."""
-  if emitter.is_verifier and emitter.fn_args:
+  if getattr(emitter, 'has_op_receiver', False) and emitter.fn_args:
     return emitter.fn_args[0]
+  type_arg: ir.Value | None = None
   for arg in emitter.fn_args:
-    if (
-        is_opaque_type(arg.type, 'mlir::Value')
-        or is_opaque_type(arg.type, 'Value')
-        or is_opaque_type(arg.type, 'mlir::Type')
-        or is_opaque_type(arg.type, 'Type')
+    if is_opaque_type(arg.type, 'mlir::Value') or is_opaque_type(
+        arg.type, 'Value'
     ):
       return arg
-  return None
+    if type_arg is None and (
+        is_opaque_type(arg.type, 'mlir::Type')
+        or is_opaque_type(arg.type, 'Type')
+    ):
+      type_arg = arg
+  return type_arg
 
 
 def is_opaque_type(ir_type: ir.Type, cpp_name: str) -> bool:
   """Returns whether `ir_type` is `!emitc.opaque<"<cpp_name>">`."""
   return ir_type == ir.Type.parse(
       f'!emitc.opaque<"{cpp_name}">', context=ir_type.context
+  )
+
+
+def is_str_compare_use(use: ir.OpOperand) -> bool:
+  """Returns whether `use` compares against a `type_meta` operand via EQ/NE."""
+  if use.owner.name != 'clover.compare' or 'pred' not in use.owner.attributes:
+    return False
+  pred_val = cast(ir.IntegerAttr, use.owner.attributes['pred']).value
+  if pred_val not in (
+      clover_attrs.ComparePred.EQ.value,
+      clover_attrs.ComparePred.NE.value,
+  ):
+    return False
+  other_idx = 1 - use.operand_number
+  return types_mod.TypeMetaType.matches(str(use.owner.operands[other_idx].type))
+
+
+def is_str_global_symbol_val(val: ir.Value) -> bool:
+  """Returns whether `val` comes from `clover.get_global_symbol @str`."""
+  owner = val.owner
+  raw_op = owner.operation if hasattr(owner, 'operation') else owner
+  if (
+      not isinstance(raw_op, ir.Operation)
+      or raw_op.name != 'clover.get_global_symbol'
+      or 'name' not in raw_op.attributes
+  ):
+    return False
+  name_attr = raw_op.attributes['name']
+  return (
+      isinstance(name_attr, ir.FlatSymbolRefAttr) and name_attr.value == 'str'
   )
 
 
@@ -1114,14 +1251,7 @@ SHAPED_VALUE_MEMBER_ACCESSORS: dict[str, Callable[..., ir.Value]] = {
         emit_shaped_type_member(emitter, operand, 'getElementType', res_type)
     ),
     'shape': emit_tensor_shape,
-    'type': lambda emitter, operand, res_type: emitter.get_value(
-        emitc.MemberCallOpaqueOp(
-            result=[res_type],
-            receiver=operand,
-            callee=ir.StringAttr.get('getType'),
-            arg_operands=[],
-        )
-    ),
+    'type': emit_value_type,
 }
 
 # Maps type + member name to a function that emits the member access.

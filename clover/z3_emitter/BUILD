@@ -116,6 +116,7 @@ py_test(
     ],
     deps = [
         ":domain",
+        ":types",
         ":utils",
         ":z3_emitter_lib",
         ":z3_emitter_test_lib",
@@ -168,12 +169,14 @@ py_binary(
     data = [
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
     ],
+    visibility = ["//clover:users"],
     deps = [
         ":bounds",
         ":z3_emitter_lib",
         "@abseil-py//absl:app",
         "@abseil-py//absl/flags",
         "//clover:clover_dialect_py",
+        "//clover:utils",
         "//deps/mlir:func_dialect",
         "//deps/mlir:ir",
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
@@ -183,7 +186,7 @@ py_binary(
 py_library(
     name = "z3_emitter_lib",
     srcs = ["z3_emitter_lib.py"],
-    visibility = ["//clover:friends"],
+    visibility = ["//clover:users"],
     deps = [
         ":assertions",
         ":bounds",
@@ -195,6 +198,7 @@ py_library(
         "@abseil-py//absl/logging",
         "//clover:clover_attrs_py",
         "//clover:emitter_common",
+        "//clover:symbols",
         "//clover:types",
         "//clover:utils",
         "//deps/mlir:func_dialect",

@@ -228,8 +228,10 @@ DEFAULT_BRIDGE_CONFIG = DialectBridgeConfig()
 DEFAULT_NEGATIVE_SHAPE_BOUNDS = ShapeBoundsConfig(max_dim=64, min_dim=0)
 
 _BF16_MAX = (2.0 - 2.0**-7) * 2.0**127
+# LINT.IfChange(complex_float_formats)
 # Inner float formats rendered faithfully inside MLIR `complex<T>`.
 _COMPLEX_FLOAT_ELEM_TYPES = frozenset({'bf16', 'f16', 'f32', 'f4E2M1FN', 'f64'})
+# LINT.ThenChange(../sampler/schema.py:complex_float_formats)
 _DEFAULT_MAX_DIM = 16
 _DEFAULT_MAX_INT_ATTR = 16
 _DEFAULT_MAX_RANK = 6
@@ -630,16 +632,28 @@ def _format_io_types(
         )
     )
     if m.is_variadic:
-      tensors = raw if isinstance(raw, (list, tuple)) else []
-      seg_sizes.append(len(tensors))
-      types.extend(
-          _format_tensor_type(op_name, m.name, t, cfg) for t in tensors
-      )
+      items = raw if isinstance(raw, (list, tuple)) else []
+      seg_sizes.append(len(items))
+      if m.type_str.startswith('!clover.list<!clover.value<'):
+        elem_type_str = m.type_str.removeprefix('!clover.list<').removesuffix(
+            '>'
+        )
+        types.extend(
+            _format_value_type(op_name, m.name, elem_type_str, item, cfg)
+            for item in items
+        )
+      else:
+        types.extend(
+            _format_tensor_type(op_name, m.name, item, cfg) for item in items
+        )
     elif m.is_optional and is_absent:
       seg_sizes.append(0)
     else:
       idx = len(types)
-      t_str = _format_tensor_type(op_name, m.name, raw, cfg)
+      if _unwrap_optional(m.type_str).startswith('!clover.value<'):
+        t_str = _format_value_type(op_name, m.name, m.type_str, raw, cfg)
+      else:
+        t_str = _format_tensor_type(op_name, m.name, raw, cfg)
       types.append(t_str)
       seg_sizes.append(1)
       singles.append((idx, m.name, raw, t_str))
@@ -701,6 +715,82 @@ def _format_nested_dense_elements(
       for i in range(shape[0])
   ]
   return f'[{", ".join(chunks)}]'
+
+
+def _is_renderable_complex_str(raw_type: str) -> bool:
+  """Returns whether `raw_type` is a `complex<T>` that MLIR renders faithfully."""
+  if not (raw_type.startswith('complex<') and raw_type.endswith('>')):
+    return False
+  inner = raw_type[len('complex<') : -1].strip()
+  return (
+      inner in _COMPLEX_FLOAT_ELEM_TYPES
+      or _INT_TYPE_RE.fullmatch(inner) is not None
+  )
+
+
+def _format_value_type(
+    op_name: str,
+    member: str,
+    type_str: str,
+    raw_member: Any,
+    cfg: DialectBridgeConfig = DEFAULT_BRIDGE_CONFIG,
+) -> str:
+  """Formats a `!clover.value<T>` operand or result into an MLIR type."""
+  if isinstance(raw_member, Mapping) and (
+      ('tensor' in raw_member and raw_member.get('tensor') is None)
+      or ('shaped' in raw_member and raw_member.get('shaped') is None)
+  ):
+    return 'none'
+  if raw_member is None and type_str.startswith('!clover.optional<'):
+    return 'none'
+  if (
+      isinstance(raw_member, Mapping)
+      and 'element_type' in (_unwrap_tensor_dict(raw_member) or {})
+  ):
+    return _format_tensor_type(op_name, member, raw_member, cfg)
+  raw_type = (
+      raw_member.get('type')
+      if isinstance(raw_member, Mapping) and 'type' in raw_member
+      else raw_member
+  )
+  if isinstance(raw_type, str) and raw_type:
+    if raw_type.startswith('opaque_runtime_type!'):
+      return 'none'
+    if raw_type == 'str':
+      return '!clover.string'
+    is_renderable = (
+        (op_name, member, raw_type) in cfg.elem_type_overrides
+        or raw_type in ('bool', 'ComplexF32', 'complex<f32>', 'index')
+        or bool(_INT_TYPE_RE.fullmatch(raw_type))
+        or raw_type in _MNEMONIC_TO_FLOAT_FORMAT
+        or _is_renderable_complex_str(raw_type)
+        or _parse_parameterized_quant(raw_type) is not None
+        or _quant_storage_types(op_name, member, raw_type, cfg) is not None
+    )
+    if not is_renderable:
+      return 'none'
+    return _format_mlir_elem_type(op_name, member, raw_type, cfg)
+  unwrapped = _unwrap_optional(type_str)
+  if unwrapped.startswith('!clover.value<') and unwrapped.endswith('>'):
+    inner = unwrapped[len('!clover.value<') : -1].strip()
+    match inner:
+      case '!clover.runtime_type':
+        return 'none' if raw_member is None else 'f32'
+      case '!clover.string':
+        return '!clover.string'
+      case '!clover.typeref<tensor>' | '!clover.typeref<Tensor>':
+        return 'tensor<f32>'
+      case '!clover.typeref<shaped>':
+        return 'memref<f32>'
+      case _:
+        if inner.startswith('!clover.'):
+          return 'none'
+        if inner.startswith('complex<') and not _is_renderable_complex_str(
+            inner
+        ):
+          return 'none'
+        return _format_mlir_elem_type(op_name, member, inner, cfg)
+  return 'none'
 
 
 def _format_tensor_type(
@@ -894,6 +984,63 @@ def default_bounds(
   return bounds
 
 
+def _unwrap_list_and_value_elem(type_str: str) -> tuple[bool, bool, str]:
+  """Unwraps optional/list/value layers into `(is_list, is_value, inner)`."""
+  unwrapped = _unwrap_optional(type_str)
+  is_list = unwrapped.startswith('!clover.list<') and unwrapped.endswith('>')
+  if is_list:
+    unwrapped = _unwrap_optional(unwrapped[len('!clover.list<') : -1].strip())
+  is_value = unwrapped.startswith('!clover.value<') and unwrapped.endswith('>')
+  if is_value:
+    unwrapped = _unwrap_optional(unwrapped[len('!clover.value<') : -1].strip())
+  return is_list, is_value, unwrapped
+
+
+def _module_shaped_struct_names(module: ir.Module) -> frozenset[str]:
+  """Returns struct names in `module` that are `shaped`, `tensor`, or subtypes."""
+  parents: dict[str, str] = {}
+  declared: set[str] = set()
+  for op in module.body.operations:
+    if (
+        op.operation.name != 'clover.declare_struct'
+        or 'sym_name' not in op.attributes
+    ):
+      continue
+    name = ir.StringAttr(op.attributes['sym_name']).value
+    declared.add(name)
+    if 'parent' in op.attributes:
+      parents[name] = ir.StringAttr(op.attributes['parent']).value
+  shaped_names: set[str] = set()
+  for name in declared:
+    curr: str | None = name
+    seen: set[str] = set()
+    while curr is not None and curr not in seen:
+      if curr in ('shaped', 'tensor'):
+        shaped_names.add(name)
+        break
+      seen.add(curr)
+      curr = parents.get(curr)
+  return frozenset(shaped_names)
+
+
+def _needs_shape_bounds(
+    type_str: str,
+    is_variadic: bool,
+    shaped_structs: frozenset[str],
+) -> bool:
+  """Returns whether an operand/result needs `len(.shape)` / `max(.shape)`."""
+  if _is_shaped_type_str(type_str):
+    return True
+  is_list, is_value, inner = _unwrap_list_and_value_elem(type_str)
+  if is_variadic and not is_value:
+    return True
+  if is_value and is_list and inner == '!clover.runtime_type':
+    return bool(shaped_structs)
+  if inner.startswith('!clover.typeref<') and inner.endswith('>'):
+    return inner[len('!clover.typeref<') : -1].strip() in shaped_structs
+  return False
+
+
 def derive_sampler_bounds(
     module: ir.Module | str,
     op_name: str,
@@ -917,6 +1064,7 @@ def derive_sampler_bounds(
     required_bounds, constant_sources = [], {}
   const_by_member = _group_const_sources(constant_sources)
 
+  shaped_structs = _module_shaped_struct_names(parsed_mod)
   has_variadic_in = any(m.is_variadic for m in meta.operands)
   in_rank_cap = (
       min(max_rank, _VARIADIC_MAX_RANK) if has_variadic_in else max_rank
@@ -947,20 +1095,26 @@ def derive_sampler_bounds(
             bounds[f'max({var_name})'] = max_int_attr
           case _:
             raise ValueError(f'Unhandled ConstantOperandKind: {kind}')
-    elif m.is_variadic or _is_shaped_type_str(m.type_str):
+    elif m.is_variadic or _needs_shape_bounds(
+        m.type_str, m.is_variadic, shaped_structs
+    ):
       if m.is_variadic:
         bounds[f'len({m.name})'] = var_len_cap
-      bounds[f'len({m.name}.shape)'] = in_rank_cap
-      bounds[f'max({m.name}.shape)'] = max_dim
+      if _needs_shape_bounds(m.type_str, m.is_variadic, shaped_structs):
+        bounds[f'len({m.name}.shape)'] = in_rank_cap
+        bounds[f'max({m.name}.shape)'] = max_dim
     elif _is_non_i1_int_elem(_unwrap_optional(m.type_str)):
       bounds[m.name] = max_int_attr
 
   for m in meta.results:
-    if m.is_variadic or _is_shaped_type_str(m.type_str):
+    if m.is_variadic or _needs_shape_bounds(
+        m.type_str, m.is_variadic, shaped_structs
+    ):
       if m.is_variadic:
         bounds[f'len({m.name})'] = var_len_cap
-      bounds[f'len({m.name}.shape)'] = out_rank_cap
-      bounds[f'max({m.name}.shape)'] = max_dim
+      if _needs_shape_bounds(m.type_str, m.is_variadic, shaped_structs):
+        bounds[f'len({m.name}.shape)'] = out_rank_cap
+        bounds[f'max({m.name}.shape)'] = max_dim
 
   _add_attr_bounds(
       bounds,

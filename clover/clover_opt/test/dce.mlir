@@ -20,7 +20,7 @@ module {
 
   // 1. Dead pure ops with zero uses are pruned.
   // CHECK-LABEL: func.func @test_dce_pure_ops(
-  // CHECK-SAME:    %[[ARG0:.*]]: i32, %[[ARG1:.*]]: i32, %[[STRUCT:.*]]: !clover.clover_type<STRUCT>) {
+  // CHECK-SAME:    %[[ARG0:.*]]: i32, %[[ARG1:.*]]: i32, %[[STRUCT:.*]]: !clover.typeref<MyStruct>) {
   // CHECK-NOT:    clover.binop
   // CHECK-NOT:    clover.compare
   // CHECK-NOT:    clover.unaryop
@@ -30,15 +30,15 @@ module {
   // CHECK-NOT:    clover.list
   // CHECK-NOT:    clover.get_global_symbol
   // CHECK:        return
-  func.func @test_dce_pure_ops(%arg0: i32, %arg1: i32, %struct_val: !clover.clover_type<STRUCT>) {
+  func.func @test_dce_pure_ops(%arg0: i32, %arg1: i32, %struct_val: !clover.typeref<MyStruct>) {
     %binop = clover.binop %arg0 add %arg1 : i32
     %cmp = clover.compare %arg0 eq %arg1 : i32
     %unary = clover.unaryop neg %arg0 : i32
     %lit_int = clover.literal 42 : i32 -> i32
     %lit_str = clover.literal "dead" -> !clover.string
-    %inst_mem = clover.get_instance_member %struct_val["field1"] : (!clover.clover_type<STRUCT>) -> i32
-    %scoped_mem = clover.get_scoped_member %struct_val["field2"] : (!clover.clover_type<STRUCT>) -> i32
-    %list = clover.list %arg0, %arg1 : i32, i32 : !clover.clover_type<TUPLE>
+    %inst_mem = clover.get_instance_member %struct_val["field1"] : (!clover.typeref<MyStruct>) -> i32
+    %scoped_mem = clover.get_scoped_member %struct_val["field2"] : (!clover.typeref<MyStruct>) -> i32
+    %list = clover.list %arg0, %arg1 : i32, i32 : !clover.list<i32>
     %sym = clover.get_global_symbol @side_effect_fn : !clover.clover_type<ANY>
     return
   }

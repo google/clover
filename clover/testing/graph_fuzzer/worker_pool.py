@@ -33,6 +33,7 @@ import collections
 from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import enum
+import gc
 import multiprocessing
 from multiprocessing import spawn as mp_spawn
 import os
@@ -674,6 +675,13 @@ def run_parallel_pool(
   worker_deadline = deadline if clock is time.monotonic else None
 
   mp_ctx = _select_mp_context()
+  get_start_method = getattr(mp_ctx, 'get_start_method', None)
+  if callable(get_start_method) and get_start_method() == 'fork':
+    # Collect unreachable cyclic native wrappers (for example, prior MLIR
+    # `ir.Context` or Z3 objects from earlier single-worker runs in the same
+    # process) before forking so child workers do not finalize parent handles
+    # or thread pools during cyclic GC.
+    gc.collect()
   claimed_graphs = mp_ctx.Value('q', 0)
   stop_event = mp_ctx.Event()
   result_queue = mp_ctx.Queue()

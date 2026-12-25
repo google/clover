@@ -20,10 +20,7 @@
 
 #include "llvm/ADT/StringRef.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Arith/IR/ArithDialect.h"
-#include "mlir/Dialect/Func/IR/FuncDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/SCF/IR/SCFDialect.h"
 #include "mlir/IR/Dialect.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/MLIRContext.h"
@@ -38,6 +35,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "mlir/Transforms/Passes.h"
 #include "clover/ir/dialect.h"
+#include "clover/ir/upstream_dialects.h"
 
 namespace mlir::clover {
 namespace {
@@ -107,8 +105,8 @@ int main(int argc, char** argv) {
   mlir::clover::registerCloverCleanupPipeline();
 
   mlir::DialectRegistry registry;
-  registry.insert<mlir::arith::ArithDialect, mlir::clover::CloverDialect,
-                  mlir::func::FuncDialect, mlir::scf::SCFDialect>();
+  registry.insert<mlir::clover::CloverDialect>();
+  mlir::clover::RegisterUpstreamDialects(registry);
 
   return mlir::asMainReturnCode(
       mlir::MlirOptMain(argc, argv, "Clover optimizer driver\n", registry));

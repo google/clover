@@ -15,7 +15,7 @@
 
 """General utilities for the Z3 emitter without a better home."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import Any
 
 from clover import clover_attrs
@@ -169,11 +169,51 @@ def clover_to_z3_member_name(name: str) -> str:
   return f'member_{name}'
 
 
+def is_wrapped_value_sort(sort: Any) -> bool:
+  """Returns True if `sort` is a `__clover_value_*` wrapper datatype."""
+  return (
+      isinstance(sort, z3.DatatypeSortRef)
+      and str(sort.name()).startswith(z3_types.VALUE_WRAPPER_PREFIX)
+      and sort.num_constructors() == 1
+      and sort.constructor(0).arity() == 1
+      and str(sort.constructor(0).name()).startswith(
+          z3_types.VALUE_WRAPPER_CTOR_PREFIX
+      )
+  )
+
+
+def unwrap_value_expr(expr: Any) -> Any:
+  """Unwraps a single-constructor `__clover_value_*` wrapper, if present.
+
+  Eagerly beta-reduces `mk_value_*(inner)` constructors so downstream AST-ID
+  matching (e.g. in `z3_emitter/bounds.py`) observes the underlying term.
+  Non-wrapped expressions (including scalar `__clover_value`) are returned
+  unchanged.
+
+  Args:
+    expr: Z3 expression or arbitrary Python value to unwrap.
+
+  Returns:
+    The inner Z3 expression when `expr` has a `__clover_value_*` wrapper sort,
+    or `expr` unchanged otherwise.
+  """
+  if not isinstance(expr, z3.ExprRef):
+    return expr
+  sort = expr.sort()
+  if is_wrapped_value_sort(sort):
+    if z3.is_app(expr) and expr.decl() == sort.constructor(0):
+      return expr.arg(0)
+    return sort.accessor(0, 0)(expr)
+  return expr
+
+
 def deconstruct_val(
     val: Any,
     model: z3.ModelRef,
     opaque_runtime_sort: Any,
     registered_sorts: list[Any],
+    *,
+    runtime_value_type_fn: Callable[[Any], Any] | None = None,
 ) -> Any:
   """Converts a Z3 value into a Python representation (dicts and primitives).
 
@@ -184,6 +224,10 @@ def deconstruct_val(
     model: The Z3 model to use for evaluation.
     opaque_runtime_sort: The Z3 sort representing opaque runtime types.
     registered_sorts: A list of registered Z3 sorts.
+    runtime_value_type_fn: Optional callback returning the `TypeMetaSort`
+      expression (or `None`) for an untagged `opaque_runtime_sort` payload
+      inside a `__clover_value_*` wrapper so scalar runtime values decode as
+      `{'type': ...}` instead of `'opaque_runtime_type!val!N'`.
 
   Returns:
     The deconstructed value.
@@ -259,6 +303,61 @@ def deconstruct_val(
       case _:
         raise ValueError(f'Unsupported type meta: {name}')
 
+  if (
+      isinstance(sort, z3.DatatypeSortRef)
+      and str(sort.name()) == z3_types.VALUE_SORT_NAME
+      and sort.num_constructors() == 1
+      and str(sort.constructor(0).name()) == z3_types.VALUE_CONSTRUCTOR_NAME
+  ):
+    inner_val = (
+        val.arg(0)
+        if z3.is_app(val) and val.decl() == sort.constructor(0)
+        else sort.accessor(0, 0)(val)
+    )
+    return {
+        'type': deconstruct_val(
+            inner_val,
+            model,
+            opaque_runtime_sort,
+            registered_sorts,
+        )
+    }
+
+  unwrapped_val = unwrap_value_expr(val)
+  if unwrapped_val is not val:
+    if (
+        runtime_value_type_fn is not None
+        and opaque_runtime_sort is not None
+        and unwrapped_val.sort() == opaque_runtime_sort
+    ):
+      eval_inner = model.eval(unwrapped_val, model_completion=True)
+      decoded_inner = deconstruct_val(
+          eval_inner,
+          model,
+          opaque_runtime_sort,
+          registered_sorts,
+          runtime_value_type_fn=runtime_value_type_fn,
+      )
+      if isinstance(decoded_inner, str) and decoded_inner == str(eval_inner):
+        tm_expr = runtime_value_type_fn(eval_inner)
+        if tm_expr is not None:
+          return {
+              'type': deconstruct_val(
+                  tm_expr,
+                  model,
+                  opaque_runtime_sort,
+                  registered_sorts,
+              )
+          }
+      return decoded_inner
+    return deconstruct_val(
+        unwrapped_val,
+        model,
+        opaque_runtime_sort,
+        registered_sorts,
+        runtime_value_type_fn=runtime_value_type_fn,
+    )
+
   if sort == opaque_runtime_sort:
     for r_sort in registered_sorts:
       is_fn = getattr(r_sort, 'direct_is_fn', getattr(r_sort, 'is_fn', None))
@@ -272,6 +371,7 @@ def deconstruct_val(
               model,
               opaque_runtime_sort,
               registered_sorts,
+              runtime_value_type_fn=runtime_value_type_fn,
           )
     return str(val)
 
@@ -286,8 +386,10 @@ def deconstruct_val(
           model,
           opaque_runtime_sort,
           registered_sorts,
+          runtime_value_type_fn=runtime_value_type_fn,
       )
-    # TODO: This literal string prefix check is hella hacky.
+    # TODO: Track struct constructors explicitly instead of
+    # matching the `mk_` prefix on Z3 datatype constructor names.
     elif name.startswith('mk_'):
       struct_name = name[3:]
       fields = {}
@@ -310,6 +412,7 @@ def deconstruct_val(
             model,
             opaque_runtime_sort,
             registered_sorts,
+            runtime_value_type_fn=runtime_value_type_fn,
         )
       return {struct_name: fields}
     elif decl.arity() == 0:
@@ -338,6 +441,7 @@ def deconstruct_val(
               model,
               opaque_runtime_sort,
               registered_sorts,
+              runtime_value_type_fn=runtime_value_type_fn,
           )
       )
     return python_list

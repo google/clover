@@ -52,7 +52,7 @@ class FunctionsTest(absltest.TestCase):
     self.enter_context(ir.InsertionPoint(self.mlir_module.body))
 
     self.root_scope = scope_mod.Scope(parent=None)
-    builtins.init_builtins(self.root_scope)
+    builtins.init_builtins(self.root_scope, wrap_ssa_values=True)
     self.module_scope = self.root_scope.push_scope()
 
     global_ctx = scope_mod.get_global_context()
@@ -66,6 +66,7 @@ class FunctionsTest(absltest.TestCase):
         mlir_context=self.mlir_ctx,
         root_scope=self.root_scope,
         module=self.mlir_module,
+        wrap_ssa_values=True,
     )
     self.converter = cloverc_lib.CloverConverter(ctx=self.ctx)
 
@@ -233,7 +234,7 @@ class Bad1(test.MockOp):
 """)
 
   def test_consider_classdef_wrong_base_count(self):
-    with self.assertRaisesRegex(ValueError, 'has 0 bases, expected 2'):
+    with self.assertRaisesRegex(ValueError, 'has 1 base, expected 2'):
       self._compile_code("""
 import clover
 class Bad2(clover.Verifier):
@@ -264,7 +265,7 @@ class Bad4(clover.Verifier, test.MockOp):
 """)
 
   def test_broadcast_module_helpers_compile(self):
-    tensor_type = self.root_scope.get_type('tensor')
+    tensor_type = types_mod.ValueType(self.root_scope.get_type('tensor'))
     bcast_op_type = types_mod.StructType(
         'test.BcastMockOp',
         {
@@ -288,19 +289,19 @@ import clover
 class BcastMockOp(clover.Verifier, test.BcastMockOp):
   def verify(self):
     assert broadcast.tensors_broadcastable(self.lhs, self.rhs, self.output), 'tensors'
-    if self.lhs.shape is not None and self.rhs.shape is not None:
-      assert broadcast.shapes_compatible(self.lhs.shape, self.rhs.shape), 'compat'
-      assert broadcast.shapes_statically_compatible(self.lhs.shape, self.rhs.shape), 'static'
-      if self.output.shape is not None:
+    if self.lhs.type.shape is not None and self.rhs.type.shape is not None:
+      assert broadcast.shapes_compatible(self.lhs.type.shape, self.rhs.type.shape), 'compat'
+      assert broadcast.shapes_statically_compatible(self.lhs.type.shape, self.rhs.type.shape), 'static'
+      if self.output.type.shape is not None:
         assert broadcast.shapes_output_compatible(
-            self.lhs.shape, self.rhs.shape, self.output.shape
+            self.lhs.type.shape, self.rhs.type.shape, self.output.type.shape
         ), 'output'
-        for i in range(len(self.output.shape)):
+        for i in range(len(self.output.type.shape)):
           d = broadcast.right_aligned_dim(
-              self.lhs.shape, self.rhs.shape, len(self.output.shape), i
+              self.lhs.type.shape, self.rhs.type.shape, len(self.output.type.shape), i
           )
-          assert broadcast.dims_compatible(self.output.shape[i], d), 'dim'
-          assert broadcast.dims_statically_compatible(self.output.shape[i], d), 'sdim'
+          assert broadcast.dims_compatible(self.output.type.shape[i], d), 'dim'
+          assert broadcast.dims_statically_compatible(self.output.type.shape[i], d), 'sdim'
           assert broadcast.dim(1, d) == d, 'bdim'
 """)
     self.assertTrue(self.mlir_module.operation.verify())
@@ -353,7 +354,7 @@ def call_both(a: int, b: int) -> int:
     self._compile_code("""
 import clover
 
-def clover_is_ranked(t: tensor) -> bool:
+def clover_is_ranked(t: value[tensor]) -> bool:
   return clover.is_ranked(t)
 """)
     self.assertTrue(self.mlir_module.operation.verify())
@@ -965,7 +966,7 @@ def foo() -> int:
     self.mlir_module = ir.Module.create()
     self.enter_context(ir.InsertionPoint(self.mlir_module.body))
     self.root_scope = scope_mod.Scope(parent=None)
-    builtins.init_builtins(self.root_scope)
+    builtins.init_builtins(self.root_scope, wrap_ssa_values=True)
     self.module_scope = self.root_scope.push_scope()
     self.ctx = context_mod.CompilationContext(
         src_filename='test.clover',
@@ -973,6 +974,7 @@ def foo() -> int:
         mlir_context=self.mlir_ctx,
         root_scope=self.root_scope,
         module=self.mlir_module,
+        wrap_ssa_values=True,
     )
     self.converter = cloverc_lib.CloverConverter(ctx=self.ctx)
 
@@ -1856,6 +1858,33 @@ import clover
 class MockOp(clover.Verifier, test.MockOp):
   def verify(self):
     x = getattr(self, 123)
+""")
+
+  def test_isinstance_rejects_dynamic_type_meta_second_arg(self):
+    tensor_s = self.root_scope.get_type('tensor')
+    assert isinstance(tensor_s, types_mod.StructType)
+    val_op = types_mod.StructType(
+        'test.ValOp',
+        {
+            'lhs': types_mod.ValueType(tensor_s),
+            'rhs': types_mod.ValueType(tensor_s),
+        },
+    )
+    self.root_scope.add_type('test.ValOp', val_op)
+    self.root_scope.add_symbol(
+        'test.ValOp',
+        scope_mod.ResolvedNode(value=None, type=types_mod.TypeMetaType(val_op)),
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r'isinstance\(\) second argument must be a valid static type symbol',
+    ):
+      self._compile_code("""
+import clover
+
+class ValOp(clover.Verifier, test.ValOp):
+  def verify(self):
+    _ = isinstance(self.lhs.type, self.rhs.type)
 """)
 
 

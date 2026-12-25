@@ -240,3 +240,38 @@ def is_constant(val: Any) -> bool:
   if op.name == 'clover.list':
     return all(is_constant(operand) for operand in op.operands)
   return False
+
+
+# Mirrors `cpp_emitter/builtins.py:ISINSTANCE_TYPE_CLASSES` (minus `'str'`,
+# which `emit_get_global_symbol` materializes, plus `'Any'` and `'type_meta'`).
+_NON_MATERIALIZABLE_GLOBAL_SYMBOLS = frozenset({
+    'Any',
+    'complex',
+    'float',
+    'int',
+    'quantized',
+    'shaped',
+    'tensor',
+    'type_meta',
+})
+
+
+def is_non_materializable_type_meta(node: scope_mod.ResolvedNode) -> bool:
+  """Returns True if `node` is an abstract or non-MLIR `TypeMetaType` global."""
+  if not isinstance(node.type, types_mod.TypeMetaType):
+    return False
+  if node.value is None:
+    return True
+  op = get_operation(node.value)
+  if not isinstance(op, ir.Operation) or op.name != 'clover.get_global_symbol':
+    return False
+  sym_name = ir.FlatSymbolRefAttr(op.attributes['name']).value
+  if sym_name == 'str':
+    return False
+  if sym_name in _NON_MATERIALIZABLE_GLOBAL_SYMBOLS:
+    return True
+  try:
+    mlir_type_str = str(types_mod.parse_clover_type(sym_name).to_mlir_type())
+  except ValueError:
+    return True
+  return mlir_type_str.startswith('!clover.')

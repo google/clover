@@ -114,8 +114,16 @@ naive model enumeration with four lightweight mechanisms:
 ### 3.1 Causal Decision Schema & Priority Tiers
 
 `build_schema` in [schema.py](schema.py) introspects `Z3InputGenerator.inputs`
-and flattens nested Clover `struct`, `tensor`, `optional`, and bounded `list`
-values into an `OpSchema` of `Variable` descriptors (recursing through bounded
+and flattens nested Clover `value` (`!clover.value<T>`), `struct`, `tensor`,
+`optional`, and bounded `list` values into an `OpSchema` of `Variable`
+descriptors (unwrapping `ValueType` wrapping `tensor`/`shaped`/`runtime_type`
+into the same canonical paths, adding an untagged scalar `<name>.is_scalar` /
+`<name>.type` path for `ValueType(RuntimeType())` when
+`allow_runtime_scalars=True`, default `False`), emitting `<name>.type`
+(`TENSOR_ELEM_TYPE`) for scalar/element `ValueType`s with `allow_string=True`
+for `!clover.value<!clover.string>` as well as `RuntimeType`/`AnyType` when
+`str` is declared and `allow_parameterized_quantized=True` for both
+parameterized and unparameterized `QuantizedType`, and recursing through bounded
 list elements directly into their scalar or composite element `VariableKind`s
 rather than introducing a separate `SEQUENCE_ELEM` kind). Each `Variable`
 records its canonical path (e.g., `input.is_ranked`, `len(input.shape)`,
@@ -139,12 +147,14 @@ bounds on the solver:
     unwrapping, and restricts `TENSOR_ELEM_TYPE` variables according to
     `SamplerConfig.restrict_elem_types_to_declared` (default `True`): when
     `True`, element types are restricted to their concrete declared non-`String`
-    `TypeMetaSort` constructors (excluding abstract `Any` and `NoneType`); when
-    `False` (used by negative sampling and differential corpus generation so
-    element-type assertions stay violable), undeclared renderable dtypes are
-    permitted while still excluding `Any`, `Float(ANY)`, `NoneType`, `String`,
-    `List`, and `Nominal`, and collapsing `Quantized` to `Quantized(Any, Any)`
-    for injective MLIR rendering.
+    `TypeMetaSort` constructors (or `String` when `allow_string=True`,
+    excluding abstract `Any` and `NoneType`); when `False` (used by negative
+    sampling and differential corpus generation so element-type assertions stay
+    violable), undeclared renderable dtypes are permitted while still excluding
+    `Any`, `Float(ANY)`, `NoneType`, `List`, `Nominal`, and (unless
+    `allow_string=True`) `String`, and collapsing `Quantized` to
+    `Quantized(Any, Any)` (unless `allow_parameterized_quantized=True`) for
+    injective MLIR rendering.
 
 *   **Evaluation-time rank, sequence, and shape caps:** Enforces `TENSOR_RANK`
     (`[0, max_rank]` or per-path bound) and `SEQUENCE_LEN` (`[0, max_seq_len]`
@@ -170,7 +180,6 @@ bounds on the solver:
 During prefix proposal, `causal_tier` in [sampler_engine.py](sampler_engine.py)
 assigns every `VariableKind` to one of five causal priority tiers:
 
-<!-- mdformat off(reason: preserve standard GFM table rendering) -->
 | Tier | `VariableKind`s | Role in Prefix Proposal |
 | :--- | :--- | :--- |
 | **0** | `OPTIONAL_IS_SOME` | Decides whether optional tensors or attributes are present. |
@@ -178,7 +187,6 @@ assigns every `VariableKind` to one of five causal priority tiers:
 | **2** | `SEQUENCE_LEN`, `TENSOR_RANK` | Fixes tensor ranks and list lengths, gating per-axis dimensions and elements. |
 | **3** | `BOOL`, `ENUM`, `TENSOR_ELEM_TYPE` | Fixes op modes, flags, and operand/result element types. |
 | **4** | `FLOAT`, `INTEGER`, `STRING`, `TENSOR_DIM` | Leaf numerical and string values (proposed with probability `_LEAF_PREFIX_PROB`). |
-<!-- mdformat on -->
 
 **Why causal tiers—and why shuffle within each tier?**
 
@@ -395,9 +403,9 @@ and dialect-neutral command-line flags in
 [diverse_sampler_main.py](diverse_sampler_main.py). Running the binary with
 `--helpfull` prints the live default values:
 
-<!-- mdformat off(reason: preserve standard GFM table rendering) -->
 | Knob | `SamplerConfig` field | CLI flag | Default | Effect |
 | :--- | :--- | :--- | :--- | :--- |
+| Allowed element types | `allowed_elem_types` | *(API only)* | `None` | Optional tuple of concrete Clover `ElementType`s overriding the default `TENSOR_ELEM_TYPE` domain |
 | Attempts cap | `max_attempts_multiplier` | `--max_attempts_multiplier` | `sampler.DEFAULT_MAX_ATTEMPTS_MULTIPLIER` | Multiplier on `num_samples` for attempt budget |
 | Evaluation bounds | *(passed via `bounds=`)* | `--z3_bound` | `[]` | Repeatable `<key>=<non-negative int>` Z3 evaluation bounds |
 | Guard rlimit | `guard_check_rlimit` | `--guard_check_rlimit` | `sampler.DEFAULT_GUARD_CHECK_RLIMIT` | Deterministic Z3 rlimit for bucket-pruning guard checks |
@@ -417,7 +425,6 @@ and dialect-neutral command-line flags in
 | Solver rlimit | `solver_rlimit` | `--solver_rlimit` | `sampler.DEFAULT_SOLVER_RLIMIT` | Deterministic Z3 rlimit per solver check |
 | Solver timeout | `solver_timeout_ms` | `--solver_timeout_ms` | `sampler.DEFAULT_SOLVER_TIMEOUT_MS` | Z3 wall-clock watchdog per check |
 | Static shapes | `static_shapes_only` | `--require_static_shapes` | `False` | Require ranked static tensor shapes |
-<!-- mdformat on -->
 
 `solver_rlimit` and `guard_check_rlimit` are configured via
 `z3_utils.set_rlimit`, which sets `rlimit` and disables Z3's `smt.arith.nl.nra`
@@ -452,6 +459,27 @@ termination and in-process reproducibility, while `solver_timeout_ms` and
     in-process determinism or compare coverage/schema summaries rather than raw
     output digests across processes.
 
+### 3.7 Single-Sample Pinned Synthesis (`sample_one`)
+
+In addition to `sample_suite`, `DiverseSampler` exposes
+`sample_one(*, pinned=None, block_in_solver=True, allow_duplicate=False, dedup_scope=None) -> SampleResult | None`
+for callers that build multi-op graphs around existing SSA values (such as
+[testing/graph_fuzzer](../testing/graph_fuzzer/DESIGN.md)):
+
+*   **`OpSchema` pinning (`pinned`)**: Accepts a mapping from flattened
+    `OpSchema` variable paths (the same keys as `self.schema.by_path` and
+    `SampleResult.flat_assignment`, e.g. `'input.is_ranked'`,
+    `'len(input.shape)'`, `'input.shape[0]'`, `'input.element_type'`) to
+    concrete Python values. Pins are asserted inside a temporary Z3
+    `push()`/`pop()` scope with permanent bucket pruning disabled so a
+    pin-specific `unsat` never corrupts solver state or prunes globally valid
+    buckets.
+*   **Caching across draws (`block_in_solver`, `allow_duplicate`, `dedup_scope`)**:
+    Passing `block_in_solver=False` and `allow_duplicate=True` allows a cached
+    sampler to revisit ops with small valid domains across many graphs while
+    still steering pairwise coverage toward unseen buckets; `dedup_scope`
+    partitions duplicate tracking per caller scope.
+
 -----
 
 ## 4\. Downstream MLIR & Fuzzer Conversion (`testing/mlir_bridge.py`)
@@ -460,10 +488,17 @@ Downstream MLIR and fuzzer conversion is powered by dialect-neutral core utiliti
 ([testing/mlir_bridge.py](../testing/mlir_bridge.py) + [diverse_sampler_main.py](diverse_sampler_main.py)):
 converts sampled Clover inputs into standalone generic MLIR modules
 (`MlirOpSpec.to_mlir_func` / `to_mlir_module`, `%0:N` multi-result syntax,
-and `--output_mlir_jsonl`), accepting an optional declarative
-`DialectBridgeConfig` (`constant_operand_max_ranks`, `elem_type_overrides`,
-`enum_attr_prefixes`, `packed_output_rank_deltas`, and `pair_matrix_attrs`)
+and `--output_mlir_jsonl`), accepting an optional declarative `DialectBridgeConfig`
+(`constant_operand_max_ranks`, `elem_type_overrides`, `enum_attr_prefixes`,
+`list_attr_max_lens`, `packed_output_rank_deltas`, and `pair_matrix_attrs`)
 with zero hardcoded dialect names.
+
+*   **Derived Z3 bounds (`mlir_bridge.derive_sampler_bounds`)**: Inspects
+    `StructMeta` and `z3_emitter_lib.analyze_verifier_inputs` for an operation
+    and computes evaluation-time bounds for ranks, dimension extents, constant
+    operands, variadic arities, integer attributes, list attributes (honoring
+    `list_attr_max_lens`), and required loops. Both positive and negative
+    samplers use these bounds when synthesizing dialect ops automatically.
 
 Downstream bridges inspect `clover.declare_struct` metadata emitted by `cloverc` from
 TableGen JSON:
@@ -617,11 +652,15 @@ preconditions before ever exercising the deep operation-specific constraints in
 the verifier.
 
 `NegativeSampler` in [negative_sampler.py](negative_sampler.py) (via
-`sample_invalid_suite` and `load_and_sample_invalid_op`) implements
-strict-prefix negative sampling, targeting specific verifier assertions `A_k`
-using assumption literals and incremental preconditions while sharing prefix
-proposal, unsat-core completion, and pairwise diversity tracking with
-`DiverseSampler` through `SamplingEngine`.
+`sample_invalid_suite`, `sample_invalid_for_assertion`, and
+`load_and_sample_invalid_op`) implements strict-prefix negative sampling,
+targeting specific verifier assertions `A_k` using assumption literals and
+incremental preconditions while sharing prefix proposal, unsat-core completion,
+and pairwise diversity tracking with `DiverseSampler` through `SamplingEngine`.
+Callers such as [testing/graph_fuzzer](../testing/graph_fuzzer/DESIGN.md) invoke
+`sample_invalid_for_assertion(assertion_index, block_in_solver=False, allow_duplicate=True)`
+directly to synthesize single-fault leaves without permanently exhausting small
+assertion domains across long runs.
 
 ### 6.1 Assumption Literals & Incremental Preconditions
 

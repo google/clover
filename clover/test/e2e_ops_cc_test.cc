@@ -671,6 +671,282 @@ TEST_F(E2eOpsCcTest, ConstantOpReads2DAnd3DConstantStrides) {
   EXPECT_EQ(err, "stride 2 mismatch: got 40, expected 30");
 }
 
+TEST_F(E2eOpsCcTest, ConstantOpHandlesWideAndOversizedConstants) {
+  std::string err;
+  ConstantOp op;
+  op.error_out = &err;
+  op.input = MakeValue(TensorType({4}));
+
+  // i128 elements exceeding 64 significant bits bail out cleanly to nullopt.
+  // Use 0 as the second element so any failure to bail out fails on
+  // "strides must be non-zero".
+  auto i128_type = mlir::RankedTensorType::get(
+      {2}, mlir::IntegerType::get(&context_, 128));
+  llvm::APInt zero_i128(128, 0);
+  llvm::APInt one_i128(128, 1);
+  llvm::APInt i64_max_i128 = (llvm::APInt(128, 1) << 63) - 1;
+  llvm::APInt over_i64_max_i128 = llvm::APInt(128, 1) << 63;
+  llvm::APInt i64_min_i128 = -(llvm::APInt(128, 1) << 63);
+  llvm::APInt under_i64_min_i128 = -(llvm::APInt(128, 1) << 63) - 1;
+  llvm::APInt big_i128 = llvm::APInt(128, 1) << 64;
+
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({big_i128, zero_i128})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  // Exact i128 boundary: 2^63 (65 significant bits) bails out; 2^63 - 1 (64)
+  // extracts.
+  err.clear();
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({over_i64_max_i128, zero_i128})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  err.clear();
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({i64_max_i128, zero_i128})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantOp(op)));
+  EXPECT_EQ(err, "strides must be non-zero");
+
+  // Exact i128 boundary: -2^63 - 1 (65 significant bits) bails out; -2^63 (64)
+  // extracts.
+  err.clear();
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({under_i64_min_i128, zero_i128})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  err.clear();
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({i64_min_i128, zero_i128})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantOp(op)));
+  EXPECT_EQ(err, "strides must be non-zero");
+
+  // In-range i128 elements still extract and run stride checks.
+  err.clear();
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({one_i128, zero_i128})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantOp(op)));
+  EXPECT_EQ(err, "strides must be non-zero");
+
+  // ui64 >= 2^63 cannot fit in int64_t without signed wrap, so bails out;
+  // 2^63 - 1 (63 active bits) extracts and fails on the trailing 0 element.
+  err.clear();
+  auto ui64_type = mlir::RankedTensorType::get(
+      {2},
+      mlir::IntegerType::get(&context_, 64, mlir::IntegerType::Unsigned));
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      ui64_type, llvm::ArrayRef<uint64_t>({uint64_t{1} << 63, uint64_t{0}})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  err.clear();
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      ui64_type,
+      llvm::ArrayRef<uint64_t>({(uint64_t{1} << 63) - 1, uint64_t{0}})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantOp(op)));
+  EXPECT_EQ(err, "strides must be non-zero");
+
+  // Exact cap boundary: 4096 extracts (fails on zero stride), 4097 bails out.
+  err.clear();
+  auto i32_type = mlir::IntegerType::get(&context_, 32);
+  op.strides = MakeConstant(SplatND({4096}, 0, i32_type));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantOp(op)));
+  EXPECT_EQ(err, "strides must be non-zero");
+
+  err.clear();
+  op.strides = MakeConstant(SplatND({4097}, 0, i32_type));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  // 0-bit integer types (`i0`, `si0`, `ui0`) bail out without aborting.
+  for (auto signedness :
+       {mlir::IntegerType::Signless, mlir::IntegerType::Signed,
+        mlir::IntegerType::Unsigned}) {
+    err.clear();
+    auto i0_type = mlir::RankedTensorType::get(
+        {1}, mlir::IntegerType::get(&context_, 0, signedness));
+    op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+        i0_type,
+        llvm::ArrayRef<llvm::APInt>({llvm::APInt(0U, uint64_t{0})})));
+    EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+    EXPECT_EQ(err, "");
+  }
+
+  // `index` element type extracts cleanly without asserting on bitwidth lookup.
+  err.clear();
+  auto index_type =
+      mlir::RankedTensorType::get({2}, mlir::IndexType::get(&context_));
+  op.strides = MakeConstant(mlir::DenseIntElementsAttr::get(
+      index_type,
+      llvm::ArrayRef<llvm::APInt>({llvm::APInt(64, 1), llvm::APInt(64, 0)})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantOp(op)));
+  EXPECT_EQ(err, "strides must be non-zero");
+
+#ifdef NDEBUG
+  // Multi-dim splat whose shape product overflows signed int64_t: in debug
+  // builds DenseTypedElementsAttr::getRaw hits `assert(isValidRawBuffer)`,
+  // while in -c opt builds `tryGetNumElements()` must bail out cleanly without
+  // crashing or mis-extracting `{0, 0}`.
+  err.clear();
+  op.strides =
+      MakeConstant(SplatND({3037000500LL, 3037000500LL}, 0, i32_type));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  err.clear();
+  op.strides =
+      MakeConstant(SplatND({2, 3, 3074457345618258603LL}, 0, i32_type));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantOp(op))) << err;
+  EXPECT_EQ(err, "");
+#endif
+}
+
+TEST_F(E2eOpsCcTest, ConstantIntOpHandlesUnsignedWideAndEdgeConstants) {
+  std::string err;
+  ConstantIntOp op;
+  op.error_out = &err;
+
+  // Dynamic / non-constant operand and non-splat tensor return nullopt.
+  op.value = MakeValue(TensorType({2}));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  err.clear();
+  op.value = MakeConstant(I32Elements({10, 20}));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  // Valid in-range splat passes.
+  err.clear();
+  auto i32_type = mlir::IntegerType::get(&context_, 32);
+  op.value = MakeConstant(SplatND({2, 2}, 42, i32_type));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  // ui8 splat 200 zero-extends to 200 (not sign-extended -56).
+  err.clear();
+  auto ui8_type = mlir::RankedTensorType::get(
+      {1}, mlir::IntegerType::get(&context_, 8, mlir::IntegerType::Unsigned));
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      ui8_type, llvm::ArrayRef<uint8_t>({200})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantIntOp(op)));
+  EXPECT_EQ(err, "constant value must be < 100, got 200");
+
+  // ui64 splat 2^63 - 1 extracts via getZExtValue(); 2^63 bails out.
+  err.clear();
+  auto ui64_type = mlir::RankedTensorType::get(
+      {1}, mlir::IntegerType::get(&context_, 64, mlir::IntegerType::Unsigned));
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      ui64_type, llvm::ArrayRef<uint64_t>({(uint64_t{1} << 63) - 1})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantIntOp(op)));
+  EXPECT_EQ(err, "constant value must be < 100, got 9223372036854775807");
+
+  err.clear();
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      ui64_type, llvm::ArrayRef<uint64_t>({uint64_t{1} << 63})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  // Exact i128 signed boundaries.
+  auto i128_type = mlir::RankedTensorType::get(
+      {1}, mlir::IntegerType::get(&context_, 128));
+  err.clear();
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type,
+      llvm::ArrayRef<llvm::APInt>({(llvm::APInt(128, 1) << 63) - 1})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantIntOp(op)));
+  EXPECT_EQ(err, "constant value must be < 100, got 9223372036854775807");
+
+  err.clear();
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({llvm::APInt(128, 1) << 63})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  err.clear();
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type, llvm::ArrayRef<llvm::APInt>({-(llvm::APInt(128, 1) << 63)})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantIntOp(op)));
+  EXPECT_EQ(err,
+            "constant value must be positive, got -9223372036854775808");
+
+  err.clear();
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      i128_type,
+      llvm::ArrayRef<llvm::APInt>({-(llvm::APInt(128, 1) << 63) - 1})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  // 0-bit `i0` / `si0` / `ui0` bail out without aborting.
+  for (auto signedness :
+       {mlir::IntegerType::Signless, mlir::IntegerType::Signed,
+        mlir::IntegerType::Unsigned}) {
+    err.clear();
+    auto i0_type = mlir::RankedTensorType::get(
+        {1}, mlir::IntegerType::get(&context_, 0, signedness));
+    op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+        i0_type,
+        llvm::ArrayRef<llvm::APInt>({llvm::APInt(0U, uint64_t{0})})));
+    EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+    EXPECT_EQ(err, "");
+  }
+
+  // `ui128` boundary: 2^63 - 1 extracts, 2^63 bails out.
+  auto ui128_type = mlir::RankedTensorType::get(
+      {1}, mlir::IntegerType::get(&context_, 128, mlir::IntegerType::Unsigned));
+  err.clear();
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      ui128_type,
+      llvm::ArrayRef<llvm::APInt>({(llvm::APInt(128, 1) << 63) - 1})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantIntOp(op)));
+  EXPECT_EQ(err, "constant value must be < 100, got 9223372036854775807");
+
+  err.clear();
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      ui128_type, llvm::ArrayRef<llvm::APInt>({llvm::APInt(128, 1) << 63})));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  // `index` splat extracts cleanly without asserting on bitwidth lookup.
+  err.clear();
+  auto index_type =
+      mlir::RankedTensorType::get({1}, mlir::IndexType::get(&context_));
+  op.value = MakeConstant(mlir::DenseIntElementsAttr::get(
+      index_type, llvm::ArrayRef<llvm::APInt>({llvm::APInt(64, 0)})));
+  EXPECT_TRUE(mlir::failed(verify_test_ConstantIntOp(op)));
+  EXPECT_EQ(err, "constant value must be non-zero");
+
+  // 0-element splat tensors (1-D and multi-dim) bail out cleanly rather than
+  // extracting the splat value.
+  for (int64_t splat_val : {0, 200}) {
+    for (const std::vector<int64_t>& shape :
+         {std::vector<int64_t>{0}, std::vector<int64_t>{2, 0}}) {
+      err.clear();
+      op.value = MakeConstant(SplatND(shape, splat_val, i32_type));
+      EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+      EXPECT_EQ(err, "");
+    }
+  }
+
+#ifdef NDEBUG
+  // Multi-dim splat whose shape product overflows signed int64_t: in -c opt
+  // builds `tryGetNumElements()` must bail out cleanly without hitting
+  // `getNumElements()` overflow or extracting `0`.
+  err.clear();
+  op.value = MakeConstant(SplatND({3037000500LL, 3037000500LL}, 0, i32_type));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+
+  err.clear();
+  op.value =
+      MakeConstant(SplatND({2, 3, 3074457345618258603LL}, 0, i32_type));
+  EXPECT_TRUE(mlir::succeeded(verify_test_ConstantIntOp(op))) << err;
+  EXPECT_EQ(err, "");
+#endif
+}
+
 TEST_F(E2eOpsCcTest, ArrayAttrsOpReadsIntArrayAndDenseArrayAttrs) {
   std::string err;
   ArrayAttrsOp op;

@@ -228,6 +228,20 @@ def get_cpp_type_name(emitter: Any, ir_t: ir.Type) -> str:
   raise ValueError(f'Unsupported type for C++ type name: {type_str}')
 
 
+def collect_enum_names(module: ir.Module) -> frozenset[str]:
+  """Returns all `clover.declare_enum` symbol names declared in `module`."""
+  names: set[str] = set()
+  for op in module.body.operations:
+    raw_op = op.operation if hasattr(op, 'operation') else op
+    if (
+        isinstance(raw_op, ir.Operation)
+        and raw_op.name == 'clover.declare_enum'
+        and 'sym_name' in raw_op.attributes
+    ):
+      names.add(ir.StringAttr(raw_op.attributes['sym_name']).value)
+  return frozenset(names)
+
+
 def collect_struct_parents(module: ir.Module) -> dict[str, str | None]:
   """Maps each `clover.declare_struct` symbol name in `module` to its parent."""
   parents: dict[str, str | None] = {}
@@ -303,7 +317,9 @@ def map_ast_type(emitter: Any, ast_t: types_mod.Type) -> ir.Type:
   """Maps a Clover AST type to its corresponding EmitC/C++ type."""
   if isinstance(ast_t, types_mod.StringType):
     return emitter.string_type
-  elif isinstance(ast_t, (types_mod.AnyType, types_mod.RuntimeType)):
+  elif isinstance(
+      ast_t, (types_mod.AnyType, types_mod.RuntimeType, types_mod.ValueType)
+  ):
     val_name = qualify_cpp_name(emitter, 'mlir::Value')
     return ir.Type.parse(f'!emitc.opaque<"{val_name}">')
   elif isinstance(ast_t, types_mod.AttributeType):

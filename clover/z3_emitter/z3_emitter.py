@@ -22,10 +22,12 @@ line (and print the results to the terminal).
 """
 
 from collections.abc import Sequence
+import sys
 
 from absl import app
 from absl import flags
 from clover import clover_dialect
+from clover import utils
 from clover.z3_emitter import bounds as z3_bounds
 from clover.z3_emitter import z3_emitter_lib
 from mlir import ir
@@ -35,6 +37,13 @@ _INPUT_FILE = flags.DEFINE_string(
     None,
     'The input [Clover IR] file to convert.',
     required=True,
+)
+
+_LIST_OPS = flags.DEFINE_bool(
+    'list_ops',
+    False,
+    'If true, list all verified operations in --input_file and exit.',
+    required=False,
 )
 
 _LIST_REQUIRED_BOUNDS = flags.DEFINE_bool(
@@ -49,14 +58,16 @@ _NUM_SAMPLES = flags.DEFINE_integer(
     'num_samples',
     1,
     'The number of samples to generate.',
+    lower_bound=0,
     required=False,
 )
 
 _OP_NAME = flags.DEFINE_string(
     'op_name',
     None,
-    'The name of the operation for which to generate inputs.',
-    required=True,
+    'Target operation name (Clover struct name like tensor.ConcatOp, MLIR '
+    'mnemonic like tensor.concat, or short name like ConcatOp).',
+    required=False,
 )
 
 _Z3_BOUND = flags.DEFINE_multi_string(
@@ -75,9 +86,13 @@ def main(argv: Sequence[str]) -> None:
   if len(argv) > 1:
     raise app.UsageError('Too many command-line arguments.')
 
+  if not _LIST_OPS.value and not _OP_NAME.value:
+    raise app.UsageError('--op_name is required unless --list_ops is set.')
+
   bounds = z3_bounds.parse_bound_flags(_Z3_BOUND.value)
 
-  with open(_INPUT_FILE.value, 'r', encoding='utf-8') as f:
+  input_path = utils.resolve_cli_path(_INPUT_FILE.value)
+  with open(input_path, 'r', encoding='utf-8') as f:
     ir_code = f.read()
 
   ctx = ir.Context()
@@ -87,24 +102,43 @@ def main(argv: Sequence[str]) -> None:
   with ctx, ir.Location.unknown():
     ir_module = ir.Module.parse(ir_code, ctx)
 
+    if _LIST_OPS.value:
+      for base_op, mlir_name in z3_emitter_lib.list_verifier_ops(ir_module):
+        if mlir_name:
+          print(f'{base_op} ({mlir_name})')
+        else:
+          print(base_op)
+      return
+
+    op_arg = _OP_NAME.value
+    if not op_arg:
+      raise app.UsageError('--op_name is required unless --list_ops is set.')
+    op_name = z3_emitter_lib.resolve_verifier_op_name(ir_module, op_arg)
     if _LIST_REQUIRED_BOUNDS.value:
-      req_bounds = z3_emitter_lib.list_required_bounds(
-          ir_module, _OP_NAME.value
-      )
+      req_bounds = z3_emitter_lib.list_required_bounds(ir_module, op_name)
       print(
-          z3_bounds.format_required_bounds_report(
-              req_bounds, op_name=_OP_NAME.value
-          )
+          z3_bounds.format_required_bounds_report(req_bounds, op_name=op_name)
       )
       return
 
     z3_input_generator = z3_emitter_lib.Z3InputGenerator(
-        ir_module, _OP_NAME.value, bounds=bounds
+        ir_module, op_name, bounds=bounds
     )
     for i in range(_NUM_SAMPLES.value):
-      sample = z3_input_generator.next()
+      try:
+        sample = z3_input_generator.next()
+      except StopIteration:
+        sys.stderr.write(
+            f'Generated {i}/{_NUM_SAMPLES.value} distinct samples for'
+            f' {op_name} (no more satisfying models).\n'
+        )
+        break
       print(f'Sample {i}: {sample}')
 
 
 if __name__ == '__main__':
-  app.run(main)
+  try:
+    app.run(main)
+  except (OSError, ValueError, ir.MLIRError) as e:
+    sys.stderr.write(f'error: {e}\n')
+    sys.exit(1)

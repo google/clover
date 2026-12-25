@@ -1,0 +1,31 @@
+// Copyright 2026 The Clover authors
+//
+// Licensed under the Apache License v2.0 with LLVM Exceptions (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     https://llvm.org/LICENSE.txt
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+#ifndef CLOVER_IR_UPSTREAM_DIALECTS_H_
+#define CLOVER_IR_UPSTREAM_DIALECTS_H_
+
+#include "mlir/IR/DialectRegistry.h"
+
+namespace mlir::clover {
+
+// Inserts the upstream dialects that Clover IR uses alongside the Clover
+// dialect (`arith`, `func`, and `scf`) into `registry`. Every tool that
+// verifies Clover IR (`clover-opt`, `cloverc`) uses this single list so the
+// set of accepted dialects cannot drift between them.
+void RegisterUpstreamDialects(::mlir::DialectRegistry& registry);
+
+}  // namespace mlir::clover
+
+#endif  // CLOVER_IR_UPSTREAM_DIALECTS_H_

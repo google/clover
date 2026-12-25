@@ -21,6 +21,20 @@
 
 set -euo pipefail
 
+usage() {
+  cat <<EOF
+Usage: $0 <generated_file> <workspace_relative_path> [...]
+
+Copies generated snapshot files over their checked-in workspace counterparts.
+Must be invoked via 'bazel run' (requires BUILD_WORKSPACE_DIRECTORY).
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
 if [[ -z "${BUILD_WORKSPACE_DIRECTORY:-}" ]]; then
   echo "Error: BUILD_WORKSPACE_DIRECTORY is unset. This target must be invoked via 'bazel run'." >&2
   exit 1

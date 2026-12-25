@@ -41,6 +41,7 @@
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/Parser/Parser.h"
+#include "mlir/Support/LogicalResult.h"
 
 ABSL_FLAG(std::string, corpus_file, "",
           "Path to JSONL differential test corpus.");
@@ -56,16 +57,24 @@ struct DummyOpWithoutRuntimeConstraints {
 
 struct DummyOpWithRuntimeConstraints {
   mlir::Operation* getOperation() { return nullptr; }
-  static mlir::LogicalResult VerifyTflRuntimeConstraints(mlir::Operation*,
-                                                         bool) {
+};
+
+}  // namespace
+
+template <>
+struct RuntimeConstraintVerifier<DummyOpWithRuntimeConstraints> {
+  static constexpr bool kSupported = true;
+  static mlir::LogicalResult Verify(mlir::Operation*) {
     return mlir::success();
   }
 };
 
-static_assert(!internal::HasVerifyTflRuntimeConstraints<
-              DummyOpWithoutRuntimeConstraints>::value);
-static_assert(internal::HasVerifyTflRuntimeConstraints<
-              DummyOpWithRuntimeConstraints>::value);
+namespace {
+
+static_assert(
+    !RuntimeConstraintVerifier<DummyOpWithoutRuntimeConstraints>::kSupported);
+static_assert(
+    RuntimeConstraintVerifier<DummyOpWithRuntimeConstraints>::kSupported);
 
 struct TestCase {
   std::string case_id;
@@ -256,7 +265,7 @@ TEST(GenericDiffHarness, RunCorpus) {
         }
       } else if (entry.divergence_kind == "runtime-constraint") {
         EXPECT_FALSE(res.upstream_ok && res.runtime_ok)
-            << "Neither upstream verify nor VerifyTflRuntimeConstraints "
+            << "Neither upstream verify nor runtime constraints "
                "rejected invalid configuration!";
         std::string combined_diag = res.upstream_diag + "; " + res.runtime_diag;
         if (!entry.upstream_expected_substr.empty()) {

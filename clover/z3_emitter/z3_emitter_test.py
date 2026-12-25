@@ -2570,6 +2570,149 @@ class Z3EmitterTest(z3_emitter_test_lib.Z3EmitterTestBase):
     )
     self.assertEqual(nra_calls, 0)
 
+  def test_list_required_bounds_allows_schema_only_struct(self):
+    """Bounds queries accept declared op structs without verifier functions."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.SchemaOnlyOp",
+        members = [{name = "x", type = si64}]
+      } : () -> ()
+    }
+    """
+    module = ir.Module.parse(ir_text, self.ctx)
+    self.assertEmpty(
+        z3_emitter_lib.list_required_bounds(module, 'test.SchemaOnlyOp')
+    )
+    with self.assertRaisesRegex(ValueError, "Unknown op 'test.MissingOp'"):
+      z3_emitter_lib.list_required_bounds(module, 'test.MissingOp')
+
+  def test_list_and_resolve_verifier_ops_filters_and_detects_ambiguity(self):
+    """Filters imported/shadowed verifiers and reports ambiguous mnemonics."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.FirstOp", mlir_op_name = "test.dup", members = []
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.SecondOp", mlir_op_name = "test.dup", members = []
+      } : () -> ()
+      func.func @verify_test.FirstOp()
+          attributes {clover_base_op = "test.FirstOp"} {
+        return
+      }
+      func.func @verify_test.SecondOp()
+          attributes {clover_base_op = "test.SecondOp"} {
+        return
+      }
+      func.func @imported_verify()
+          attributes {clover_base_op = "test.ImportedOp", clover.module = "m"} {
+        return
+      }
+    }
+    """
+    module = ir.Module.parse(ir_text, self.ctx)
+    ops = z3_emitter_lib.list_verifier_ops(module)
+    self.assertEqual(
+        ops, [('test.FirstOp', 'test.dup'), ('test.SecondOp', 'test.dup')]
+    )
+    with self.assertRaisesRegex(ValueError, r"Ambiguous op name 'test\.dup'"):
+      z3_emitter_lib.resolve_verifier_op_name(module, 'test.dup')
+
+  def test_visit_unhandled_wraps_with_source_location(self):
+    """Unhandled IR ops raise ValueError wrapped with unwrapped file:line."""
+    ir_text = """
+    module {
+      func.func @verify_test.FooOp()
+          attributes {clover_base_op = "test.FooOp"} {
+        "test.unknown_op"() : () -> () loc("msg \\"bad.clover\\":99:1"("real.clover":12:3))
+        return
+      }
+    }
+    """
+    module = ir.Module.parse(ir_text, self.ctx)
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r'ValueError: Unhandled Clover IR op in Z3 emitter: test\.unknown_op'
+        r' \(at real\.clover:12\)',
+    ):
+      z3_emitter_lib.Z3InputGenerator(module, 'test.FooOp')
+
+    unknown_loc_ir = """
+    module {
+      func.func @verify_test.FooOp()
+          attributes {clover_base_op = "test.FooOp"} {
+        "test.unknown_op"() : () -> () loc("<unknown>":1:0)
+        return
+      }
+    }
+    """
+    unknown_module = ir.Module.parse(unknown_loc_ir, self.ctx)
+    with self.assertRaises(RuntimeError) as ctx:
+      z3_emitter_lib.Z3InputGenerator(unknown_module, 'test.FooOp')
+    self.assertIn(
+        'ValueError: Unhandled Clover IR op in Z3 emitter: test.unknown_op',
+        str(ctx.exception),
+    )
+    self.assertNotIn('(at ', str(ctx.exception))
+
+  def test_track_assertions_assigns_monotonic_trace_indices(self):
+    """Records strictly increasing `trace_index` across loop & helper calls."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.TraceOrderOp",
+        members = [
+          {name = "xs", is_attr = true, type = !clover.list<si64>}
+        ]
+      } : () -> ()
+      func.func private @pos(%v: si64) -> i1 {
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %ok = "clover.compare"(%v, %c0) {pred = 4 : i32} : (si64, si64) -> i1
+        %m = "clover.literal"() {value = "pos"} : () -> !clover.string
+        "clover.assert_"(%ok, %m) : (i1, !clover.string) -> ()
+        func.return %ok : i1
+      }
+      func.func @verify(%arg0: !clover.typeref<test.TraceOrderOp>)
+          attributes {clover_base_op = "test.TraceOrderOp"} {
+        %xs = "clover.get_instance_member"(%arg0) {member_name = "xs"}
+            : (!clover.typeref<test.TraceOrderOp>) -> !clover.list<si64>
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %c1 = "clover.literal"() {value = 1 : si64} : () -> si64
+        %c2 = "clover.literal"() {value = 2 : si64} : () -> si64
+        %len = "clover.call"(%xs) {callee = @len} : (!clover.list<si64>) -> si64
+        %len_ok = "clover.compare"(%len, %c2) {pred = 0 : i32} : (si64, si64) -> i1
+        %m0 = "clover.literal"() {value = "len == 2"} : () -> !clover.string
+        "clover.assert_"(%len_ok, %m0) : (i1, !clover.string) -> ()
+        %lb = "clover.cast"(%c0) : (si64) -> i64
+        %ub = "clover.cast"(%c2) : (si64) -> i64
+        %step = "clover.cast"(%c1) : (si64) -> i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          %idx = "clover.cast"(%iv) : (i64) -> si64
+          %el = "clover.get_element"(%xs, %idx) : (!clover.list<si64>, si64) -> si64
+          %p_ok = "clover.call"(%el) {callee = @pos} : (si64) -> i1
+          %lt2 = "clover.compare"(%el, %c2) {pred = 2 : i32} : (si64, si64) -> i1
+          %m1 = "clover.literal"() {value = "el < 2"} : () -> !clover.string
+          "clover.assert_"(%lt2, %m1) : (i1, !clover.string) -> ()
+        }
+        func.return
+      }
+    }
+    """
+    gen = z3_emitter_lib.Z3InputGenerator(
+        ir.Module.parse(ir_text, context=self.ctx),
+        'test.TraceOrderOp',
+        default_bound=4,
+        track_assertions=True,
+    )
+    self.assertLen(gen.assertion_sites, 3)
+    # len==2 (0), pos(xs[0]) (1), xs[0]<2 (2), pos(xs[1]) (3), xs[1]<2 (4).
+    traces = [
+        [inst.trace_index for inst in site.instances]
+        for site in gen.assertion_sites
+    ]
+    self.assertEqual(traces, [[0], [1, 3], [2, 4]])
+
 
 if __name__ == '__main__':
   absltest.main()

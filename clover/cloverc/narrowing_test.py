@@ -348,6 +348,337 @@ class NarrowingTest(absltest.TestCase):
     mat_val = narrowing.materialize_symbol_value(resolved, self.loc)
     self.assertEqual(mat_val, val)
 
+  def test_narrow_type_value_type(self):
+    val_rt = types_mod.ValueType(types_mod.RuntimeType())
+    val_any = types_mod.ValueType(types_mod.AnyType())
+    val_bool = types_mod.ValueType(types_mod.BoolType())
+    shaped_t = types_mod.StructType('shaped')
+    tensor_t = types_mod.StructType('tensor', parent=shaped_t)
+    self.assertEqual(narrowing.narrow_type(val_rt, val_bool), val_bool)
+    self.assertEqual(narrowing.narrow_type(val_any, val_bool), val_bool)
+    self.assertEqual(
+        narrowing.narrow_type(val_bool, types_mod.BoolType()), val_bool
+    )
+    self.assertEqual(narrowing.narrow_type(val_rt, tensor_t), val_rt)
+    self.assertEqual(
+        narrowing.narrow_type(
+            val_bool, types_mod.ValueType(types_mod.StringType())
+        ),
+        val_bool,
+    )
+    self.assertEqual(
+        narrowing.narrow_type(
+            types_mod.ValueType(shaped_t), types_mod.ValueType(tensor_t)
+        ),
+        types_mod.ValueType(tensor_t),
+    )
+    self.assertEqual(
+        narrowing.narrow_type(
+            types_mod.ValueType(tensor_t), types_mod.ValueType(shaped_t)
+        ),
+        types_mod.ValueType(tensor_t),
+    )
+
+    # Concrete-width integer signedness stays strict; wildcards still narrow.
+    val_i32 = types_mod.ValueType(types_mod.IntegerType(32, signed=None))
+    val_si32 = types_mod.ValueType(types_mod.IntegerType(32, signed=True))
+    val_ui32 = types_mod.ValueType(types_mod.IntegerType(32, signed=False))
+    val_wild_int = types_mod.ValueType(types_mod.IntegerType())
+    val_wild_si = types_mod.ValueType(types_mod.IntegerType(None, signed=True))
+    self.assertEqual(narrowing.narrow_type(val_i32, val_si32), val_i32)
+    self.assertEqual(narrowing.narrow_type(val_i32, val_ui32), val_i32)
+    self.assertEqual(narrowing.narrow_type(val_wild_int, val_si32), val_si32)
+    self.assertEqual(narrowing.narrow_type(val_wild_si, val_i32), val_wild_si)
+
+  def test_update_type_value_type_dot_type_and_nested_member(self):
+    scope = scope_mod.Scope(parent=None)
+    shaped_t = types_mod.StructType('shaped')
+    tensor_t = types_mod.StructType('tensor', parent=shaped_t)
+    scope.add_symbol(
+        'v',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.ValueType(types_mod.RuntimeType()),
+        ),
+    )
+    v_type_node = ast.Attribute(value=ast.Name(id='v'), attr='type')
+    narrowing.update_type(scope, v_type_node, types_mod.TypeMetaType(tensor_t))
+    self.assertEqual(scope.get_symbol('v').type, types_mod.ValueType(tensor_t))
+
+    # Nested member path: `self.lhs.type`.
+    scope.add_symbol(
+        'self',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.StructType(
+                name='test.Op',
+                members={'lhs': types_mod.ValueType(types_mod.RuntimeType())},
+            ),
+        ),
+    )
+    lhs_type_node = ast.Attribute(
+        value=ast.Attribute(value=ast.Name(id='self'), attr='lhs'),
+        attr='type',
+    )
+    narrowing.update_type(
+        scope, lhs_type_node, types_mod.TypeMetaType(types_mod.BoolType())
+    )
+    updated_self = scope.get_symbol('self').type
+    self.assertIsInstance(updated_self, types_mod.StructType)
+    self.assertEqual(
+        updated_self.get_member('lhs'),
+        types_mod.ValueType(types_mod.BoolType()),
+    )
+
+    # Incompatible target does not clobber concrete inner type.
+    narrowing.update_type(
+        scope, lhs_type_node, types_mod.TypeMetaType(types_mod.StringType())
+    )
+    updated_self = scope.get_symbol('self').type
+    self.assertIsInstance(updated_self, types_mod.StructType)
+    self.assertEqual(
+        updated_self.get_member('lhs'),
+        types_mod.ValueType(types_mod.BoolType()),
+    )
+
+    # Struct subtype narrowing does not widen back from `tensor` to `shaped`.
+    scope.add_symbol(
+        's_wrap',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.ValueType(shaped_t),
+        ),
+    )
+    s_wrap_type = ast.Attribute(value=ast.Name(id='s_wrap'), attr='type')
+    narrowing.update_type(scope, s_wrap_type, types_mod.TypeMetaType(tensor_t))
+    self.assertEqual(
+        scope.get_symbol('s_wrap').type, types_mod.ValueType(tensor_t)
+    )
+    narrowing.update_type(scope, s_wrap_type, types_mod.TypeMetaType(shaped_t))
+    self.assertEqual(
+        scope.get_symbol('s_wrap').type, types_mod.ValueType(tensor_t)
+    )
+
+  def test_update_type_value_type_preserves_concrete_int_signedness(self):
+    scope = scope_mod.Scope(parent=None)
+    i32 = types_mod.IntegerType(32, signed=None)
+    si32 = types_mod.IntegerType(32, signed=True)
+    ui32 = types_mod.IntegerType(32, signed=False)
+    scope.add_symbol(
+        'vi',
+        scope_mod.ResolvedNode(value=None, type=types_mod.ValueType(i32)),
+    )
+    vi_type = ast.Attribute(value=ast.Name(id='vi'), attr='type')
+    for target in (si32, ui32):
+      narrowing.update_type(scope, vi_type, types_mod.TypeMetaType(target))
+      self.assertEqual(scope.get_symbol('vi').type, types_mod.ValueType(i32))
+
+    scope.add_symbol(
+        'vw',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.ValueType(types_mod.IntegerType())
+        ),
+    )
+    vw_type = ast.Attribute(value=ast.Name(id='vw'), attr='type')
+    narrowing.update_type(scope, vw_type, types_mod.TypeMetaType(si32))
+    self.assertEqual(scope.get_symbol('vw').type, types_mod.ValueType(si32))
+
+  def test_update_type_value_type_forbidden_targets_and_fallbacks(self):
+    scope = scope_mod.Scope(parent=None)
+    rt_val = types_mod.ValueType(types_mod.RuntimeType())
+    scope.add_symbol('rt', scope_mod.ResolvedNode(value=None, type=rt_val))
+    rt_type_node = ast.Attribute(value=ast.Name(id='rt'), attr='type')
+    for bad_target in (
+        types_mod.AttributeType('::mlir::Attribute'),
+        types_mod.EnumType('Mode', ['A', 'B']),
+        types_mod.FunctionType(
+            [types_mod.BoolType()], output=types_mod.BoolType()
+        ),
+        types_mod.ListType(types_mod.BoolType()),
+        types_mod.NoneType(),
+        types_mod.OptionalType(types_mod.DEFAULT_INT_TYPE),
+        types_mod.TypeMetaType(),
+        types_mod.ValueType(types_mod.BoolType()),
+    ):
+      with self.subTest(bad_target=bad_target):
+        narrowing.update_type(
+            scope, rt_type_node, types_mod.TypeMetaType(bad_target)
+        )
+        self.assertEqual(scope.get_symbol('rt').type, rt_val)
+
+    for noop_leaf in (types_mod.TypeMetaType(None), types_mod.DEFAULT_INT_TYPE):
+      narrowing.update_type(scope, rt_type_node, noop_leaf)
+      self.assertEqual(scope.get_symbol('rt').type, rt_val)
+
+    # Multi-hop `v.type.shape` falls back cleanly to leaving `ValueType` intact.
+    rt_type_shape = ast.Attribute(value=rt_type_node, attr='shape')
+    narrowing.update_type(
+        scope, rt_type_shape, types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    )
+    self.assertEqual(scope.get_symbol('rt').type, rt_val)
+
+  def test_update_type_value_type_getattr(self):
+    scope = scope_mod.Scope(parent=None)
+    tensor_t = types_mod.StructType('tensor')
+    scope.add_symbol(
+        'g',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.ValueType(types_mod.RuntimeType()),
+        ),
+    )
+    getattr_g_type = ast.Call(
+        func=ast.Name(id='getattr'),
+        args=[ast.Name(id='g'), ast.Constant(value='type')],
+        keywords=[],
+    )
+    narrowing.update_type(
+        scope, getattr_g_type, types_mod.TypeMetaType(tensor_t)
+    )
+    self.assertEqual(scope.get_symbol('g').type, types_mod.ValueType(tensor_t))
+
+    scope.add_symbol(
+        'self',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.StructType(
+                name='test.Op',
+                members={'lhs': types_mod.ValueType(types_mod.RuntimeType())},
+            ),
+        ),
+    )
+    getattr_self_lhs_type = ast.Attribute(
+        value=ast.Call(
+            func=ast.Name(id='getattr'),
+            args=[ast.Name(id='self'), ast.Constant(value='lhs')],
+            keywords=[],
+        ),
+        attr='type',
+    )
+    narrowing.update_type(
+        scope, getattr_self_lhs_type, types_mod.TypeMetaType(tensor_t)
+    )
+    updated_self = scope.get_symbol('self').type
+    self.assertIsInstance(updated_self, types_mod.StructType)
+    self.assertEqual(
+        updated_self.get_member('lhs'), types_mod.ValueType(tensor_t)
+    )
+
+  def test_update_type_missing_struct_member_adds_partial(self):
+    scope = scope_mod.Scope(parent=None)
+    scope.add_symbol(
+        'op',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.StructType('EmptyOp', members={})
+        ),
+    )
+    missing_node = ast.Attribute(value=ast.Name(id='op'), attr='missing')
+    narrowing.update_type(scope, missing_node, types_mod.BoolType())
+    narrowed_missing = scope.get_symbol('op').type
+    self.assertIsInstance(narrowed_missing, types_mod.StructType)
+    self.assertEqual(
+        narrowed_missing.get_member('missing'), types_mod.BoolType()
+    )
+
+  def test_narrow_type_type_meta_type(self):
+    shaped_t = types_mod.StructType(
+        'shaped',
+        {
+            'shape': types_mod.OptionalType(
+                types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+            )
+        },
+    )
+    tensor_t = types_mod.StructType('tensor', parent=shaped_t)
+    unspec = types_mod.TypeMetaType()
+    tm_shaped = types_mod.TypeMetaType(shaped_t)
+    tm_tensor = types_mod.TypeMetaType(tensor_t)
+    tm_bool = types_mod.TypeMetaType(types_mod.BoolType())
+
+    # Unspecialized `TypeMetaType(None)` narrows to concrete `TypeMetaType(T)`.
+    self.assertEqual(narrowing.narrow_type(unspec, tm_tensor), tm_tensor)
+    # Concrete `TypeMetaType(T)` stays concrete under `TypeMetaType(None)`.
+    self.assertEqual(narrowing.narrow_type(tm_tensor, unspec), tm_tensor)
+    # Struct subtype narrowing inside `TypeMetaType`.
+    self.assertEqual(narrowing.narrow_type(tm_shaped, tm_tensor), tm_tensor)
+    # Incompatible concrete `TypeMetaType` does not overwrite.
+    self.assertEqual(narrowing.narrow_type(tm_tensor, tm_bool), tm_tensor)
+
+    # Concrete-width signless `i32` does not narrow to `si32`/`ui32`, while
+    # wildcard `int<*>` still narrows.
+    tm_i32 = types_mod.TypeMetaType(types_mod.IntegerType(32, signed=None))
+    tm_si32 = types_mod.TypeMetaType(types_mod.IntegerType(32, signed=True))
+    tm_ui32 = types_mod.TypeMetaType(types_mod.IntegerType(32, signed=False))
+    tm_int_wild = types_mod.TypeMetaType(
+        types_mod.IntegerType(None, signed=None)
+    )
+    self.assertEqual(narrowing.narrow_type(tm_i32, tm_si32), tm_i32)
+    self.assertEqual(narrowing.narrow_type(tm_i32, tm_ui32), tm_i32)
+    self.assertEqual(narrowing.narrow_type(tm_int_wild, tm_si32), tm_si32)
+
+  def test_update_type_multi_hop_value_type_dot_type_dot_shape(self):
+    list_int_t = types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    opt_shape_t = types_mod.OptionalType(list_int_t)
+    tensor_t = types_mod.StructType('tensor', {'shape': opt_shape_t})
+    scope = scope_mod.Scope(parent=None)
+    scope.add_symbol(
+        'v',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.ValueType(tensor_t)
+        ),
+    )
+    # Multi-hop narrowing on `v.type.shape` updates `v`'s inner `tensor.shape`.
+    v_type_shape = ast.Attribute(
+        value=ast.Attribute(value=ast.Name(id='v'), attr='type'),
+        attr='shape',
+    )
+    narrowing.update_type(scope, v_type_shape, list_int_t)
+    updated_v = scope.get_symbol('v').type
+    self.assertIsInstance(updated_v, types_mod.ValueType)
+    self.assertIsInstance(updated_v.inner_type, types_mod.StructType)
+    self.assertEqual(updated_v.inner_type.get_member('shape'), list_int_t)
+
+    # Direct narrowing on a `TypeMetaType(StructType)` variable (`dt.shape`).
+    scope.add_symbol(
+        'dt',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(tensor_t)
+        ),
+    )
+    dt_shape = ast.Attribute(value=ast.Name(id='dt'), attr='shape')
+    narrowing.update_type(scope, dt_shape, list_int_t)
+    updated_dt = scope.get_symbol('dt').type
+    self.assertIsInstance(updated_dt, types_mod.TypeMetaType)
+    self.assertIsInstance(updated_dt.represented_type, types_mod.StructType)
+    self.assertEqual(
+        updated_dt.represented_type.get_member('shape'), list_int_t
+    )
+
+    # Non-TypeMetaType `current_type` ignores `TypeMetaType` target cleanly.
+    tm_bool = types_mod.TypeMetaType(types_mod.BoolType())
+    self.assertEqual(
+        narrowing.narrow_type(types_mod.FloatType(), tm_bool),
+        types_mod.FloatType(),
+    )
+
+    # Bare shaped `StructType` `.type` and `.type.shape` narrowing.
+    shaped_s = types_mod.StructType('shaped', {'shape': opt_shape_t})
+    tensor_sub = types_mod.StructType('tensor', parent=shaped_s)
+    scope.add_symbol(
+        'bare_s',
+        scope_mod.ResolvedNode(value=None, type=shaped_s),
+    )
+    bare_s_type = ast.Attribute(value=ast.Name(id='bare_s'), attr='type')
+    narrowing.update_type(
+        scope, bare_s_type, types_mod.TypeMetaType(tensor_sub)
+    )
+    self.assertEqual(scope.get_symbol('bare_s').type, tensor_sub)
+    bare_s_shape = ast.Attribute(value=bare_s_type, attr='shape')
+    narrowing.update_type(scope, bare_s_shape, list_int_t)
+    updated_bare = scope.get_symbol('bare_s').type
+    self.assertIsInstance(updated_bare, types_mod.StructType)
+    assert isinstance(updated_bare, types_mod.StructType)
+    self.assertEqual(updated_bare.get_member('shape'), list_int_t)
 
 if __name__ == '__main__':
   absltest.main()

@@ -64,6 +64,7 @@ py_test(
 bzl_library(
     name = "build_defs_bzl",
     srcs = ["build_defs.bzl"],
+    visibility = ["//clover:users"],
     deps = [
         "@rules_cc//cc:core_rules",
         "@rules_python//python:py_binary_bzl",
@@ -132,6 +133,7 @@ py_test(
 py_library(
     name = "diff_config",
     srcs = ["diff_config.py"],
+    visibility = ["//clover:users"],
 )
 
 py_test(
@@ -293,6 +295,7 @@ py_library(
     srcs = ["harness_codegen.py"],
     deps = [
         "//clover:symbols",
+        "//clover:utils",
         "//clover/cpp_emitter:namespaces",
         "//deps/mlir:func_dialect",
         "//deps/mlir:ir",
@@ -318,6 +321,7 @@ cc_library(
     name = "mutation_hook",
     testonly = True,
     hdrs = ["mutation_hook.h"],
+    visibility = ["//clover:users"],
     deps = [
         "@abseil-cpp//absl/strings",
     ],
@@ -376,6 +380,7 @@ py_library(
     data = [
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
     ],
+    visibility = ["//clover:users"],
     deps = [
         ":corpus_io",
         ":diff_config",
@@ -387,6 +392,7 @@ py_library(
         "@abseil-py//absl/flags",
         "@abseil-py//absl/logging",
         "//clover:clover_dialect_py",
+        "//clover:utils",
         "//clover/testing:mlir_bridge",
         "//clover/z3_emitter:assertions",
         "//clover/z3_emitter:z3_emitter_lib",
@@ -483,6 +489,7 @@ py_binary(
     data = [
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
     ],
+    visibility = ["//clover:users"],
     deps = [
         ":z3_harness_main_lib",
     ],
@@ -504,6 +511,7 @@ py_library(
         "//clover:clover_dialect_py",
         "//clover/sampler:schema",
         "//clover/testing:mlir_bridge",
+        "//clover/z3_emitter:assertions",
         "//clover/z3_emitter:utils",
         "//clover/z3_emitter:z3_emitter_lib",
         "//deps/mlir:func_dialect",

@@ -19,7 +19,8 @@
 // MLIR_NS: #include "{{.*}}mlir/IR/Diagnostics.h"
 // MLIR_NS: #include "{{.*}}mlir/IR/Location.h"
 // MLIR_NS: namespace mlir::test {
-// MLIR_NS: FailureOr<int64_t> check_nonzero(auto [[HOP:v[0-9]+]], int64_t {{v[0-9]+}}, bool {{v[0-9]+}})
+// MLIR_NS: template <typename CloverOpT>
+// MLIR_NS-NEXT: FailureOr<int64_t> check_nonzero(CloverOpT [[HOP:v[0-9]+]], int64_t {{v[0-9]+}}, bool {{v[0-9]+}})
 // MLIR_NS: InFlightDiagnostic clover_diag = [[HOP]].emitOpError("zero");
 // MLIR_NS-NEXT: clover_diag.attachNote(FileLineColLoc::get([[HOP]]->getContext(), "my_ops.clover", 5, 6)) << "assert x != 0, 'zero'";
 // MLIR_NS-NEXT: return failure();

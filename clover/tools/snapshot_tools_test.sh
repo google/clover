@@ -131,5 +131,37 @@ output="$(
 )"
 diff -u "$FIXTURE_GEN" "$TMP_WS/copied/from_runfiles.txt"
 
+echo "=== Test 6: snapshot_test.sh rejects 0 args and bare --update_target, and supports --help ==="
+set +e
+output="$("$SNAPSHOT_TEST" 2>&1)"
+exit_code=$?
+set -e
+if [[ $exit_code -eq 0 ]]; then
+  echo "Expected snapshot_test.sh with 0 args to fail, but exited 0" >&2
+  exit 1
+fi
+
+set +e
+output="$("$SNAPSHOT_TEST" --update_target 2>&1)"
+exit_code=$?
+set -e
+if [[ $exit_code -eq 0 ]]; then
+  echo "Expected snapshot_test.sh with bare --update_target to fail, but exited 0" >&2
+  exit 1
+fi
+echo "$output" | grep -q "requires a target label argument" || {
+  echo "Expected clear --update_target error in: $output" >&2
+  exit 1
+}
+
+"$SNAPSHOT_TEST" --help | grep -q "Usage:" || {
+  echo "Expected usage text from snapshot_test.sh --help" >&2
+  exit 1
+}
+BUILD_WORKSPACE_DIRECTORY="" "$UPDATE_SNAPSHOT" --help | grep -q "Usage:" || {
+  echo "Expected usage text from update_snapshot.sh --help" >&2
+  exit 1
+}
+
 echo "All snapshot tool tests passed!"
 exit 0

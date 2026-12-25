@@ -17,6 +17,8 @@ import broadcast
 import clover
 import tfl_helpers
 
+INT64_MAX = 9223372036854775807
+
 # Transcribed from `TFL_BatchMatMulOp`, `TFL_ConcatenationOp`,
 # `TFL_FullyConnectedOp`, `TFL_GatherOp`, `TFL_OneHotOp`, `TFL_PackOp`,
 # `TFL_PadOp`, `TFL_PadV2Op`, `TFL_PReluOp`, `TFL_ReshapeOp`, `TFL_ScatterNdOp`,
@@ -45,15 +47,15 @@ class BatchMatMulOp(clover.Verifier, tfl.BatchMatMulOp):
     # 1. ODS runtime type constraints (VerifyTflRuntimeConstraints).
     for idx, operand in [(0, self.x), (1, self.y)]:
       assert (
-          operand.element_type in self.INPUT_TYPES
-          or clover.is_quantized_type(operand.element_type)
+          operand.type.element_type in self.INPUT_TYPES
+          or clover.is_quantized_type(operand.type.element_type)
       ), (
           f'operand #{idx} must be tensor of 32-bit float or 16-bit float or'
           ' QI8 type or QI16 type or 8-bit signless integer values'
       )
     assert (
-        self.output.element_type in self.OUTPUT_TYPES
-        or clover.is_quantized_type(self.output.element_type)
+        self.output.type.element_type in self.OUTPUT_TYPES
+        or clover.is_quantized_type(self.output.type.element_type)
     ), (
         'result #0 must be tensor of 32-bit float or 16-bit float or QI8 type'
         ' or QI16 type or 32-bit signless integer values'
@@ -70,12 +72,12 @@ class BatchMatMulOp(clover.Verifier, tfl.BatchMatMulOp):
     # 3. Element type compatibility: same element type or i8/i8 -> i32.
     assert (
         tfl_helpers.same_or_quantized_element_types(
-            self.x.element_type, self.output.element_type
+            self.x.type.element_type, self.output.type.element_type
         )
         or (
-            self.x.element_type == i8
-            and self.y.element_type == i8
-            and self.output.element_type == i32
+            self.x.type.element_type == i8
+            and self.y.type.element_type == i8
+            and self.output.type.element_type == i32
         )
     ), (
         'failed to verify that x and output must have same element type or'
@@ -94,10 +96,10 @@ class BatchMatMulOp(clover.Verifier, tfl.BatchMatMulOp):
     # 5. Batch dimensions broadcasting and output shape verification from
     # BatchMatMulOp::verify().
     if clover.is_ranked(self.x) and clover.is_ranked(self.y):
-      x_rank = len(self.x.shape)
-      y_rank = len(self.y.shape)
-      x_batches = self.x.shape[:-2]
-      y_batches = self.y.shape[:-2]
+      x_rank = len(self.x.type.shape)
+      y_rank = len(self.y.type.shape)
+      x_batches = self.x.type.shape[:-2]
+      y_batches = self.y.type.shape[:-2]
       assert broadcast.shapes_compatible(
           x_batches, y_batches
       ) and broadcast.shapes_compatible(y_batches, x_batches), (
@@ -106,9 +108,9 @@ class BatchMatMulOp(clover.Verifier, tfl.BatchMatMulOp):
 
       if clover.is_ranked(self.output):
         expected_output_rank = x_rank if x_rank > y_rank else y_rank
-        assert len(self.output.shape) == expected_output_rank, (
+        assert len(self.output.type.shape) == expected_output_rank, (
             f'found invalid output rank, expected {expected_output_rank} but got'
-            f' {len(self.output.shape)}'
+            f' {len(self.output.type.shape)}'
         )
 
         num_batch_dims = expected_output_rank - 2
@@ -117,18 +119,18 @@ class BatchMatMulOp(clover.Verifier, tfl.BatchMatMulOp):
               x_batches, y_batches, num_batch_dims, i
           )
           assert clover.dims_compatible(
-              self.output.shape[i], expected_batch_dim
+              self.output.type.shape[i], expected_batch_dim
           ), (
               f'has mismatching input batch dimension {expected_batch_dim} and'
-              f' output batch dimension {self.output.shape[i]}'
+              f' output batch dimension {self.output.type.shape[i]}'
           )
 
-        x_row_dim = self.x.shape[-2]
-        x_col_dim = self.x.shape[-1]
-        y_row_dim = self.y.shape[-2]
-        y_col_dim = self.y.shape[-1]
-        out_row_dim = self.output.shape[-2]
-        out_col_dim = self.output.shape[-1]
+        x_row_dim = self.x.type.shape[-2]
+        x_col_dim = self.x.type.shape[-1]
+        y_row_dim = self.y.type.shape[-2]
+        y_col_dim = self.y.type.shape[-1]
+        out_row_dim = self.output.type.shape[-2]
+        out_col_dim = self.output.type.shape[-1]
 
         expected_out_row_dim = x_col_dim if self.adj_x else x_row_dim
         expected_out_col_dim = y_row_dim if self.adj_y else y_col_dim
@@ -143,8 +145,12 @@ class BatchMatMulOp(clover.Verifier, tfl.BatchMatMulOp):
         )
 
       # Kernel-derived check: contracting dimensions must match.
-      x_contracting = self.x.shape[-2] if self.adj_x else self.x.shape[-1]
-      y_contracting = self.y.shape[-1] if self.adj_y else self.y.shape[-2]
+      x_contracting = (
+          self.x.type.shape[-2] if self.adj_x else self.x.type.shape[-1]
+      )
+      y_contracting = (
+          self.y.type.shape[-1] if self.adj_y else self.y.type.shape[-2]
+      )
       assert clover.dims_compatible(x_contracting, y_contracting), (
           'contracting dimensions must match (from TFLite kernel Prepare)'
       )
@@ -172,7 +178,7 @@ class ConcatenationOp(clover.Verifier, tfl.ConcatenationOp):
     # (VerifyConcatenationOpTypes); non-empty values, no fused activation,
     # per-operand element types, and unranked-output shape checks from the
     # TFLite kernel (lite/kernels/concatenation.cc).
-    # TODO: accept only QI4/QI8/QUI8 and compare quantized
+    # TODO: accept only QI16/QI4/QI8/QUI8 and compare quantized
     # storage types (see docs/LIMITATIONS.md).
     assert len(self.values) >= 1, 'requires at least one operand'
     assert self.fused_activation_function == 'NONE', (
@@ -180,23 +186,23 @@ class ConcatenationOp(clover.Verifier, tfl.ConcatenationOp):
         f' {self.fused_activation_function}'
     )
     for i in range(len(self.values)):
-      value_type = self.values[i].element_type
+      value_type = self.values[i].type.element_type
       assert value_type in self.TYPES or clover.is_quantized_type(
           value_type
       ), (
           f'operand #{i} must be tensor of 32-bit float or 16-bit float or'
           ' f8E4M3FN type or f8E5M2 type or 64-bit signless integer or 32-bit'
-          ' signless integer or 16-bit signless integer or QI4 type or 8-bit'
-          ' signless integer or QI8 type or QUI8 type or 8-bit unsigned'
-          ' integer or 32-bit unsigned integer or 1-bit signless integer'
-          ' values'
+          ' signless integer or 16-bit signless integer or QI16 type or QI4'
+          ' type or 8-bit signless integer or QI8 type or QUI8 type or 8-bit'
+          ' unsigned integer or 32-bit unsigned integer or 1-bit signless'
+          ' integer values'
       )
       assert tfl_helpers.same_or_quantized_element_types(
-          value_type, self.output.element_type
+          value_type, self.output.type.element_type
       ), 'failed to verify that values and output must have same element type'
 
     if clover.is_ranked(self.output):
-      output_rank = len(self.output.shape)
+      output_rank = len(self.output.type.shape)
       assert clover.is_valid_axis(self.axis, output_rank), (
           'concatenation dimension must be in [-rank, rank)'
       )
@@ -207,13 +213,13 @@ class ConcatenationOp(clover.Verifier, tfl.ConcatenationOp):
         value = self.values[i]
         axis_size_dynamic = axis_size_dynamic or not clover.is_ranked(value)
         if clover.is_ranked(value):
-          assert len(value.shape) == output_rank, (
+          assert len(value.type.shape) == output_rank, (
               f'rank of operand #{i} must be equal to rank of output, expected'
-              f' {output_rank}, got {len(value.shape)}'
+              f' {output_rank}, got {len(value.type.shape)}'
           )
           for dim in range(output_rank):
-            dim_size = value.shape[dim]
-            output_dim_size = self.output.shape[dim]
+            dim_size = value.type.shape[dim]
+            output_dim_size = self.output.type.shape[dim]
             if dim == axis:
               axis_size_dynamic = axis_size_dynamic or clover.is_dynamic_dim(
                   dim_size
@@ -235,18 +241,18 @@ class ConcatenationOp(clover.Verifier, tfl.ConcatenationOp):
               for j in range(i):
                 earlier = self.values[j]
                 if clover.is_ranked(earlier) and not clover.is_dynamic_dim(
-                    earlier.shape[dim]
+                    earlier.type.shape[dim]
                 ):
                   assert (
                       clover.is_dynamic_dim(dim_size)
-                      or dim_size == earlier.shape[dim]
+                      or dim_size == earlier.type.shape[dim]
                   ), (
-                      f'dimension size of dimension #{dim} of operand #{i}'
-                      f' must be equal to dimension size of dimension #{dim}'
-                      f' of operand #{j}, expected {earlier.shape[dim]}, got'
+                      f'dimension size of dimension #{dim} of operand #{i} must'
+                      f' be equal to dimension size of dimension #{dim} of'
+                      f' operand #{j}, expected {earlier.type.shape[dim]}, got'
                       f' {dim_size}'
                   )
-      output_axis_size = self.output.shape[axis]
+      output_axis_size = self.output.type.shape[axis]
       assert (
           axis_size_dynamic
           or clover.is_dynamic_dim(output_axis_size)
@@ -261,7 +267,7 @@ class ConcatenationOp(clover.Verifier, tfl.ConcatenationOp):
       # values[0] like the kernel.
       first = self.values[0]
       if clover.is_ranked(first):
-        first_rank = len(first.shape)
+        first_rank = len(first.type.shape)
         assert clover.is_valid_axis(self.axis, first_rank), (
             'concatenation dimension must be in [-rank, rank)'
         )
@@ -269,18 +275,18 @@ class ConcatenationOp(clover.Verifier, tfl.ConcatenationOp):
         for i in range(len(self.values)):
           value = self.values[i]
           if clover.is_ranked(value):
-            assert len(value.shape) == first_rank, (
+            assert len(value.type.shape) == first_rank, (
                 f'rank of operand #{i} must be equal to rank of operand #0,'
-                f' expected {first_rank}, got {len(value.shape)}'
+                f' expected {first_rank}, got {len(value.type.shape)}'
             )
             for dim in range(first_rank):
-              assert (
-                  dim == axis
-                  or clover.dims_compatible(value.shape[dim], first.shape[dim])
+              assert dim == axis or clover.dims_compatible(
+                  value.type.shape[dim], first.type.shape[dim]
               ), (
                   f'dimension size of dimension #{dim} of operand #{i} must be'
-                  f' equal to dimension size of dimension #{dim} of operand'
-                  f' #0, expected {first.shape[dim]}, got {value.shape[dim]}'
+                  f' equal to dimension size of dimension #{dim} of operand #0,'
+                  f' expected {first.type.shape[dim]}, got'
+                  f' {value.type.shape[dim]}'
               )
 
 
@@ -302,23 +308,23 @@ class FullyConnectedOp(clover.Verifier, tfl.FullyConnectedOp):
 
     # 1. ODS runtime type constraints (VerifyTflRuntimeConstraints).
     assert (
-        self.input.element_type in self.INPUT_TYPES
-        or clover.is_quantized_type(self.input.element_type)
+        self.input.type.element_type in self.INPUT_TYPES
+        or clover.is_quantized_type(self.input.type.element_type)
     ), (
         'operand #0 must be tensor of 32-bit float or 16-bit float or QI8 type'
         ' or QUI8 type or QI16 type or QUI16 type values'
     )
     assert (
-        self.filter.element_type in self.FILTER_TYPES
-        or clover.is_quantized_type(self.filter.element_type)
+        self.filter.type.element_type in self.FILTER_TYPES
+        or clover.is_quantized_type(self.filter.type.element_type)
     ), (
         'operand #1 must be tensor of 32-bit float or 16-bit float or QI2 type'
         ' or QI4 type or QI8 type or QUI8 type or QI16 type values'
     )
-    if isinstance(self.bias, tensor):
+    if isinstance(self.bias.type, tensor):
       assert (
-          self.bias.element_type in self.BIAS_TYPES
-          or clover.is_quantized_type(self.bias.element_type)
+          self.bias.type.element_type in self.BIAS_TYPES
+          or clover.is_quantized_type(self.bias.type.element_type)
       ), (
           'operand #2 must be tensor of 32-bit float or 16-bit float or QI32'
           ' type or QUI32 type values or none type'
@@ -328,8 +334,8 @@ class FullyConnectedOp(clover.Verifier, tfl.FullyConnectedOp):
     # in lite/kernels/fully_connected.cc checks node->outputs->size.
     assert len(self.output) >= 1, 'requires at least one output'
     assert (
-        self.output[0].element_type in self.OUTPUT_TYPES
-        or clover.is_quantized_type(self.output[0].element_type)
+        self.output[0].type.element_type in self.OUTPUT_TYPES
+        or clover.is_quantized_type(self.output[0].type.element_type)
     ), (
         'result #0 must be variadic of tensor of 32-bit float or 16-bit float'
         ' or QI8 type or QUI8 type or QI16 type or QUI16 type values'
@@ -343,13 +349,13 @@ class FullyConnectedOp(clover.Verifier, tfl.FullyConnectedOp):
     # 3. Static shape divisibility from FullyConnectedOp::verify().
     num_input_elements = 1
     if clover.has_static_shape(self.input):
-      for i in range(len(self.input.shape)):
-        num_input_elements = num_input_elements * self.input.shape[i]
+      for i in range(len(self.input.type.shape)):
+        num_input_elements = num_input_elements * self.input.type.shape[i]
 
     if clover.has_static_shape(self.input) and clover.has_static_shape(
         self.filter
     ):
-      z_in = self.filter.shape[1]
+      z_in = self.filter.type.shape[1]
       if z_in != 0:
         assert num_input_elements % z_in == 0, (
             f"expect 'input' num_elements % {z_in} == 0, got input type {self.input.type}"
@@ -359,9 +365,9 @@ class FullyConnectedOp(clover.Verifier, tfl.FullyConnectedOp):
         out = self.output[0]
         if clover.has_static_shape(out):
           num_output_elements = 1
-          for i in range(len(out.shape)):
-            num_output_elements = num_output_elements * out.shape[i]
-          z_out = self.filter.shape[0]
+          for i in range(len(out.type.shape)):
+            num_output_elements = num_output_elements * out.type.shape[i]
+          z_out = self.filter.type.shape[0]
           # Upstream FullyConnectedOp::verify() omits z_out != 0, causing division-by-zero
           # UB when filter.shape[0] == 0; see FINDINGS_TFL.md § 23.
           if z_out != 0:
@@ -381,16 +387,18 @@ class FullyConnectedOp(clover.Verifier, tfl.FullyConnectedOp):
       )
 
     if (
-        isinstance(self.bias, tensor)
+        isinstance(self.bias.type, tensor)
         and clover.is_ranked(self.filter)
-        and len(self.filter.shape) == 2
-        and self.filter.shape[1] != 0
+        and len(self.filter.type.shape) == 2
+        and self.filter.type.shape[1] != 0
     ):
       if clover.has_static_shape(self.bias):
         num_bias_elements = 1
-        for i in range(len(self.bias.shape)):
-          num_bias_elements = num_bias_elements * self.bias.shape[i]
-        assert clover.dims_compatible(num_bias_elements, self.filter.shape[0]), (
+        for i in range(len(self.bias.type.shape)):
+          num_bias_elements = num_bias_elements * self.bias.type.shape[i]
+        assert clover.dims_compatible(
+            num_bias_elements, self.filter.type.shape[0]
+        ), (
             'bias element count must match filter dimension 0 (from TFLite'
             ' kernel Prepare)'
         )
@@ -401,40 +409,40 @@ class FullyConnectedOp(clover.Verifier, tfl.FullyConnectedOp):
           clover.is_ranked(out)
           and clover.is_ranked(self.input)
           and clover.is_ranked(self.filter)
-          and len(self.filter.shape) == 2
+          and len(self.filter.type.shape) == 2
       ):
-        filter_rows = self.filter.shape[0]
-        filter_cols = self.filter.shape[1]
+        filter_rows = self.filter.type.shape[0]
+        filter_cols = self.filter.type.shape[1]
         if self.keep_num_dims:
-          assert len(out.shape) == len(self.input.shape), (
+          assert len(out.type.shape) == len(self.input.type.shape), (
               'output rank must match input rank when keep_num_dims is true'
               ' (from TFLite kernel Prepare)'
           )
-          if len(self.input.shape) > 0:
+          if len(self.input.type.shape) > 0:
             if filter_cols != 0:
               assert clover.dims_compatible(
-                  self.input.shape[-1], filter_cols
+                  self.input.type.shape[-1], filter_cols
               ), (
                   'input trailing dimension must match filter cols (from'
                   ' TFLite kernel Prepare)'
               )
-            for i in range(len(self.input.shape) - 1):
+            for i in range(len(self.input.type.shape) - 1):
               assert clover.dims_compatible(
-                  out.shape[i], self.input.shape[i]
+                  out.type.shape[i], self.input.type.shape[i]
               ), (
                   f'output dimension {i} must match input dimension {i} (from'
                   ' TFLite kernel Prepare)'
               )
-            assert clover.dims_compatible(out.shape[-1], filter_rows), (
+            assert clover.dims_compatible(out.type.shape[-1], filter_rows), (
                 'output trailing dimension must match filter rows (from TFLite'
                 ' kernel Prepare)'
             )
         else:
-          assert len(out.shape) == 2, (
+          assert len(out.type.shape) == 2, (
               'output must have rank 2 when keep_num_dims is false (from'
               ' TFLite kernel Prepare)'
           )
-          assert clover.dims_compatible(out.shape[1], filter_rows), (
+          assert clover.dims_compatible(out.type.shape[1], filter_rows), (
               'output dimension 1 must match filter rows (from TFLite kernel'
               ' Prepare)'
           )
@@ -444,7 +452,7 @@ class FullyConnectedOp(clover.Verifier, tfl.FullyConnectedOp):
               and filter_cols != 0
           ):
             expected_batch = num_input_elements // filter_cols
-            assert clover.dims_compatible(out.shape[0], expected_batch), (
+            assert clover.dims_compatible(out.type.shape[0], expected_batch), (
                 'output dimension 0 must match batch size (from TFLite kernel'
                 ' Prepare)'
             )
@@ -464,8 +472,8 @@ class GatherOp(clover.Verifier, tfl.GatherOp):
     # TODO: accept only QI8/QUI8/QI16 once quantized type
     # parameters are exposed.
     assert (
-        self.params.element_type in self.PARAMS_TYPES
-        or clover.is_quantized_type(self.params.element_type)
+        self.params.type.element_type in self.PARAMS_TYPES
+        or clover.is_quantized_type(self.params.type.element_type)
     ), (
         'operand #0 must be tensor of 32-bit float or f8E4M3FN type or f8E5M2'
         ' type or 1-bit signless integer or 4-bit signless integer or 8-bit'
@@ -473,14 +481,14 @@ class GatherOp(clover.Verifier, tfl.GatherOp):
         ' integer or 64-bit signless integer or TFLite string type or 8-bit'
         ' unsigned integer or QI8 type or QUI8 type or QI16 type values'
     )
-    assert self.indices.element_type in self.INDICES_TYPES, (
+    assert self.indices.type.element_type in self.INDICES_TYPES, (
         'operand #1 must be tensor of 16-bit signless integer or 32-bit'
         ' signless integer or 64-bit signless integer values'
     )
     # Covers TFL_TCresVTEtIsSameAsOp and VerifySameScales.
     # TODO: allow TFL_TCresVTEtIsSameAsOp cross-type pairs (see
     # docs/LIMITATIONS.md).
-    assert self.output.element_type == self.params.element_type, (
+    assert self.output.type.element_type == self.params.type.element_type, (
         'failed to verify that params and output must have same element type'
     )
     assert clover.tensor_has_rank_or_is_unranked(self.params, 1), (
@@ -488,15 +496,15 @@ class GatherOp(clover.Verifier, tfl.GatherOp):
     )
 
     if clover.is_ranked(self.params):
-      assert clover.is_valid_axis(self.axis, len(self.params.shape)), (
+      assert clover.is_valid_axis(self.axis, len(self.params.type.shape)), (
           'params must be at least rank axis + 1'
       )
     if clover.is_ranked(self.indices):
-      assert self.batch_dims >= -len(self.indices.shape), (
+      assert self.batch_dims >= -len(self.indices.type.shape), (
           'batch_dims must be in range [-rank(indices), rank(indices)], got:'
           f' {self.batch_dims}'
       )
-      assert self.batch_dims <= len(self.indices.shape), (
+      assert self.batch_dims <= len(self.indices.type.shape), (
           "batch_dims must be smaller than params' rank and smaller than or"
           " equal to indices'rank"
       )
@@ -504,8 +512,8 @@ class GatherOp(clover.Verifier, tfl.GatherOp):
     # Clover limitation: batch_dims <= axis is not checked when indices is
     # unranked (see FINDINGS_TFL.md).
     if clover.is_ranked(self.params) and clover.is_ranked(self.indices):
-      params_rank = len(self.params.shape)
-      indices_rank = len(self.indices.shape)
+      params_rank = len(self.params.type.shape)
+      indices_rank = len(self.indices.type.shape)
       axis = clover.canonicalize_axis(self.axis, params_rank)
       batch_dims = clover.canonicalize_axis(self.batch_dims, indices_rank)
       # `batch_dims <= axis < rank(params)` implies the kernel's `batch_dims <
@@ -516,7 +524,7 @@ class GatherOp(clover.Verifier, tfl.GatherOp):
       for i in range(indices_rank):
         if i < batch_dims:
           assert clover.dims_compatible(
-              self.params.shape[i], self.indices.shape[i]
+              self.params.type.shape[i], self.indices.type.shape[i]
           ), (
               'batch dimensions of params must be equal to batch dimensions'
               ' of indices'
@@ -527,28 +535,28 @@ class GatherOp(clover.Verifier, tfl.GatherOp):
       if clover.is_ranked(self.output):
         num_index_dims = indices_rank - batch_dims
         expected_rank = params_rank + num_index_dims - 1
-        assert len(self.output.shape) == expected_rank, (
+        assert len(self.output.type.shape) == expected_rank, (
             f'output rank must be {expected_rank} (rank(params) +'
             ' rank(indices) - 1 - batch_dims), got:'
-            f' {len(self.output.shape)}'
+            f' {len(self.output.type.shape)}'
         )
-        for i in range(len(self.output.shape)):
+        for i in range(len(self.output.type.shape)):
           if i < axis:
             assert clover.dims_compatible(
-                self.output.shape[i], self.params.shape[i]
+                self.output.type.shape[i], self.params.type.shape[i]
             ), f'output dimension {i} must match params dimension {i}'
           elif i < axis + num_index_dims:
             assert clover.dims_compatible(
-                self.output.shape[i],
-                self.indices.shape[i - axis + batch_dims],
+                self.output.type.shape[i],
+                self.indices.type.shape[i - axis + batch_dims],
             ), (
                 f'output dimension {i} must match indices dimension'
                 f' {i - axis + batch_dims}'
             )
           else:
             assert clover.dims_compatible(
-                self.output.shape[i],
-                self.params.shape[i - num_index_dims + 1],
+                self.output.type.shape[i],
+                self.params.type.shape[i - num_index_dims + 1],
             ), (
                 f'output dimension {i} must match params dimension'
                 f' {i - num_index_dims + 1}'
@@ -564,22 +572,22 @@ class OneHotOp(clover.Verifier, tfl.OneHotOp):
   def verify(self):
     # Scalar, depth >= 0, and axis checks from TF::OneHotOp::verify;
     # output-shape checks from ResizeOutputTensor (lite/kernels/one_hot.cc).
-    assert self.indices.element_type in self.INDICES_TYPES, (
+    assert self.indices.type.element_type in self.INDICES_TYPES, (
         'operand #0 must be tensor of 32-bit signless integer or 64-bit'
         ' signless integer values'
     )
-    assert self.depth.element_type == i32, (
+    assert self.depth.type.element_type == i32, (
         'operand #1 must be tensor of 32-bit signless integer values'
     )
-    assert self.on_value.element_type in self.VALUE_TYPES, (
+    assert self.on_value.type.element_type in self.VALUE_TYPES, (
         'operand #2 must be tensor of 32-bit float or 32-bit signless integer'
         ' or 64-bit signless integer or 1-bit signless integer or 8-bit'
         ' signless integer or 8-bit unsigned integer values'
     )
-    assert self.off_value.element_type == self.on_value.element_type, (
-        'requires on_value and off_value to have the same element type'
-    )
-    assert self.output.element_type == self.on_value.element_type, (
+    assert (
+        self.off_value.type.element_type == self.on_value.type.element_type
+    ), 'requires on_value and off_value to have the same element type'
+    assert self.output.type.element_type == self.on_value.type.element_type, (
         'requires output and on_value to have the same element type'
     )
 
@@ -601,40 +609,42 @@ class OneHotOp(clover.Verifier, tfl.OneHotOp):
         'expected axis to be -1 or between [0, rank(indices)]'
     )
     if clover.is_ranked(self.indices):
-      assert self.axis <= len(self.indices.shape), (
+      assert self.axis <= len(self.indices.type.shape), (
           'expected axis to be -1 or between [0, rank(indices)]'
       )
     if clover.is_ranked(self.output):
-      assert len(self.output.shape) >= 1, 'output tensor must have rank >= 1'
+      assert (
+          len(self.output.type.shape) >= 1
+      ), 'output tensor must have rank >= 1'
       if clover.is_ranked(self.indices):
-        assert len(self.output.shape) == len(self.indices.shape) + 1, (
-            'output rank must be indices rank + 1'
-        )
-      assert self.axis < len(self.output.shape), (
+        assert (
+            len(self.output.type.shape) == len(self.indices.type.shape) + 1
+        ), 'output rank must be indices rank + 1'
+      assert self.axis < len(self.output.type.shape), (
           'expected axis to be less than rank(output)'
       )
 
     if clover.is_ranked(self.indices) and clover.is_ranked(self.output):
       resolved_axis = (
-          len(self.indices.shape) if self.axis == -1 else self.axis
+          len(self.indices.type.shape) if self.axis == -1 else self.axis
       )
       if depth_val is not None:
         assert (
-            clover.is_dynamic_dim(self.output.shape[resolved_axis])
-            or self.output.shape[resolved_axis] == depth_val
+            clover.is_dynamic_dim(self.output.type.shape[resolved_axis])
+            or self.output.type.shape[resolved_axis] == depth_val
         ), f'output dimension at axis must equal depth ({depth_val})'
-      for i in range(len(self.indices.shape)):
+      for i in range(len(self.indices.type.shape)):
         if i < resolved_axis:
           assert (
-              clover.is_dynamic_dim(self.indices.shape[i])
-              or clover.is_dynamic_dim(self.output.shape[i])
-              or self.output.shape[i] == self.indices.shape[i]
+              clover.is_dynamic_dim(self.indices.type.shape[i])
+              or clover.is_dynamic_dim(self.output.type.shape[i])
+              or self.output.type.shape[i] == self.indices.type.shape[i]
           ), 'output dimensions before axis must match indices'
         else:
           assert (
-              clover.is_dynamic_dim(self.indices.shape[i])
-              or clover.is_dynamic_dim(self.output.shape[i + 1])
-              or self.output.shape[i + 1] == self.indices.shape[i]
+              clover.is_dynamic_dim(self.indices.type.shape[i])
+              or clover.is_dynamic_dim(self.output.type.shape[i + 1])
+              or self.output.type.shape[i + 1] == self.indices.type.shape[i]
           ), 'output dimensions after axis must match indices'
 
 
@@ -655,7 +665,7 @@ class PackOp(clover.Verifier, tfl.PackOp):
     )
     for i in range(len(self.values)):
       val = self.values[i]
-      val_type = val.element_type
+      val_type = val.type.element_type
       assert val_type in self.TYPES or clover.is_quantized_type(val_type), (
           f'operand #{i} must be tensor of 32-bit float or f8E4M3FN type or'
           ' f8E5M2 type or 8-bit signless integer or 16-bit signless integer'
@@ -664,12 +674,12 @@ class PackOp(clover.Verifier, tfl.PackOp):
           ' type or QI16 type or TFLite quint8 type values'
       )
       assert tfl_helpers.same_or_quantized_element_types(
-          val_type, self.output.element_type
+          val_type, self.output.type.element_type
       ), 'failed to verify that values and output must have same element type'
 
     first = self.values[0]
     if clover.is_ranked(first):
-      first_rank = len(first.shape)
+      first_rank = len(first.type.shape)
       assert clover.is_valid_axis(self.axis, first_rank + 1), (
           "op attribute 'axis' should be in range [-rank - 1, rank + 1),"
           f' got rank = {first_rank}, and axis = {self.axis}'
@@ -678,20 +688,20 @@ class PackOp(clover.Verifier, tfl.PackOp):
       for i in range(len(self.values)):
         val = self.values[i]
         if clover.is_ranked(val):
-          assert len(val.shape) == first_rank and all(
-              clover.dims_compatible(first.shape[dim], val.shape[dim])
+          assert len(val.type.shape) == first_rank and all(
+              clover.dims_compatible(first.type.shape[dim], val.type.shape[dim])
               for dim in range(first_rank)
           ), (
               f'operands should be of the same type. got {first.type},'
               f' {val.type}'
           )
       if clover.is_ranked(self.output):
-        output_rank = len(self.output.shape)
+        output_rank = len(self.output.type.shape)
         assert output_rank == first_rank + 1, (
             f'output rank must be operand rank + 1 ({first_rank + 1}),'
             f' got {output_rank}'
         )
-        output_axis_size = self.output.shape[axis]
+        output_axis_size = self.output.type.shape[axis]
         assert clover.dims_compatible(
             output_axis_size, self.values_count
         ), (
@@ -700,9 +710,9 @@ class PackOp(clover.Verifier, tfl.PackOp):
             f' {output_axis_size}'
         )
         for dim in range(first_rank):
-          first_dim_size = first.shape[dim]
+          first_dim_size = first.type.shape[dim]
           out_dim = dim if dim < axis else dim + 1
-          out_dim_size = self.output.shape[out_dim]
+          out_dim_size = self.output.type.shape[out_dim]
           assert clover.dims_compatible(
               out_dim_size, first_dim_size
           ), (
@@ -713,14 +723,14 @@ class PackOp(clover.Verifier, tfl.PackOp):
     elif clover.is_ranked(self.output):
       # Clover limitation: ranked values[i > 0] shapes are not checked when
       # values[0] is unranked (see FINDINGS_TFL.md).
-      output_rank = len(self.output.shape)
+      output_rank = len(self.output.type.shape)
       assert output_rank >= 1, 'output tensor must have rank >= 1'
       assert clover.is_valid_axis(self.axis, output_rank), (
           "op attribute 'axis' should be in range [-rank - 1, rank + 1),"
           f' got rank = {output_rank - 1}, and axis = {self.axis}'
       )
       axis = clover.canonicalize_axis(self.axis, output_rank)
-      output_axis_size = self.output.shape[axis]
+      output_axis_size = self.output.type.shape[axis]
       assert clover.dims_compatible(
           output_axis_size, self.values_count
       ), (
@@ -744,8 +754,8 @@ class PadOp(clover.Verifier, tfl.PadOp):
     for label, t in [('operand #0', self.input), ('result #0', self.output)]:
       # clover: runtime-constraint(FINDINGS_TFL #2)
       assert (
-          t.element_type in self.TYPES
-          or clover.is_quantized_type(t.element_type)
+          t.type.element_type in self.TYPES
+          or clover.is_quantized_type(t.type.element_type)
       ), (
           f'{label} must be tensor of 32-bit float or f8E4M3FN type or f8E5M2'
           ' type or 1-bit signless integer or 32-bit signless integer or'
@@ -753,11 +763,11 @@ class PadOp(clover.Verifier, tfl.PadOp):
           ' type or QI16 type values'
       )
     # clover: runtime-constraint(FINDINGS_TFL #2)
-    assert self.padding.element_type in tfl_helpers.PAD_PADDING_TYPES, (
+    assert self.padding.type.element_type in tfl_helpers.PAD_PADDING_TYPES, (
         'operand #1 must be tensor of 32/64-bit signless integer values'
     )
     assert tfl_helpers.same_or_quantized_element_types(
-        self.input.element_type, self.output.element_type
+        self.input.type.element_type, self.output.type.element_type
     ), 'failed to verify that input and output must have same element type'
     assert tfl_helpers.is_at_most_5d_or_unranked(
         self.input
@@ -783,9 +793,9 @@ class PadOp(clover.Verifier, tfl.PadOp):
     # 2. Output rank matches input rank.
     if clover.is_ranked(self.input) and clover.is_ranked(self.output):
       # clover: kernel-derived(FINDINGS_TFL #21)
-      assert len(self.output.shape) == len(self.input.shape), (
-          f'output rank ({len(self.output.shape)}) must match input rank'
-          f' ({len(self.input.shape)}) (from TFLite kernel Prepare)'
+      assert len(self.output.type.shape) == len(self.input.type.shape), (
+          f'output rank ({len(self.output.type.shape)}) must match input rank'
+          f' ({len(self.input.type.shape)}) (from TFLite kernel Prepare)'
       )
 
     # 3. Constant paddings: non-negative and output dimension matching.
@@ -796,19 +806,25 @@ class PadOp(clover.Verifier, tfl.PadOp):
         assert pad_vals[idx] >= 0, 'Pad value has to be greater than equal to 0.'
       if clover.is_ranked(self.input):
         # clover: sampler-unviolable(FINDINGS_TFL #21)
-        assert len(pad_vals) == 2 * len(self.input.shape), (
+        assert len(pad_vals) == 2 * len(self.input.type.shape), (
             'paddings element count must equal 2 * input rank (from TFLite'
             ' kernel Prepare)'
         )
         if clover.is_ranked(self.output):
-          for idx in range(len(self.input.shape)):
+          for idx in range(len(self.input.type.shape)):
+            in_dim = self.input.type.shape[idx]
             left_pad = pad_vals[2 * idx]
             right_pad = pad_vals[2 * idx + 1]
-            if not clover.is_dynamic_dim(self.input.shape[idx]):
-              expected_dim = self.input.shape[idx] + left_pad + right_pad
+            if not clover.is_dynamic_dim(in_dim):
+              rem = INT64_MAX - in_dim
+              # clover: sampler-unviolable(FINDINGS_TFL #21)
+              assert left_pad <= rem and right_pad <= rem - left_pad, (
+                  f'output dimension #{idx} exceeds int64 max'
+              )
+              expected_dim = in_dim + left_pad + right_pad
               # clover: kernel-derived(FINDINGS_TFL #21)
               assert clover.dims_compatible(
-                  self.output.shape[idx], expected_dim
+                  self.output.type.shape[idx], expected_dim
               ), (
                   f'output dimension #{idx} must be {expected_dim} (from'
                   ' TFLite kernel Prepare)'
@@ -832,19 +848,19 @@ class PadV2Op(clover.Verifier, tfl.PadV2Op):
         ('result #0', self.output),
     ]:
       assert (
-          t.element_type in self.TYPES
-          or clover.is_quantized_type(t.element_type)
+          t.type.element_type in self.TYPES
+          or clover.is_quantized_type(t.type.element_type)
       ), (
           f'{label} must be tensor of 32-bit float or f8E4M3FN type or f8E5M2'
           ' type or 1-bit signless integer or 32-bit signless integer or'
           ' 64-bit signless integer or 8-bit unsigned integer or QI8 type or'
           ' QUI8 type or TFLite quint8 type values'
       )
-    assert self.padding.element_type in tfl_helpers.PAD_PADDING_TYPES, (
+    assert self.padding.type.element_type in tfl_helpers.PAD_PADDING_TYPES, (
         'operand #1 must be tensor of 32/64-bit signless integer values'
     )
     assert tfl_helpers.same_or_quantized_element_types(
-        self.input.element_type, self.output.element_type
+        self.input.type.element_type, self.output.type.element_type
     ), 'failed to verify that input and output must have same element type'
     assert tfl_helpers.is_at_most_5d_or_unranked(
         self.input
@@ -863,7 +879,7 @@ class PadV2Op(clover.Verifier, tfl.PadV2Op):
         ' be at most 5'
     )
     assert tfl_helpers.same_or_quantized_element_types(
-        self.input.element_type, self.constant_values.element_type
+        self.input.type.element_type, self.constant_values.type.element_type
     ), (
         'failed to verify that input and constant value operands must have'
         ' same element type'
@@ -877,9 +893,9 @@ class PadV2Op(clover.Verifier, tfl.PadV2Op):
 
     # 2. Output rank matches input rank.
     if clover.is_ranked(self.input) and clover.is_ranked(self.output):
-      assert len(self.output.shape) == len(self.input.shape), (
-          f'output rank ({len(self.output.shape)}) must match input rank'
-          f' ({len(self.input.shape)}) (from TFLite kernel Prepare)'
+      assert len(self.output.type.shape) == len(self.input.type.shape), (
+          f'output rank ({len(self.output.type.shape)}) must match input rank'
+          f' ({len(self.input.type.shape)}) (from TFLite kernel Prepare)'
       )
 
     # 3. Constant paddings: non-negative and output dimension matching.
@@ -889,18 +905,24 @@ class PadV2Op(clover.Verifier, tfl.PadV2Op):
         assert pad_vals[idx] >= 0, 'Pad value has to be greater than equal to 0.'
       if clover.is_ranked(self.input):
         # clover: sampler-unviolable(FINDINGS_TFL #21)
-        assert len(pad_vals) == 2 * len(self.input.shape), (
+        assert len(pad_vals) == 2 * len(self.input.type.shape), (
             'paddings element count must equal 2 * input rank (from TFLite'
             ' kernel Prepare)'
         )
         if clover.is_ranked(self.output):
-          for idx in range(len(self.input.shape)):
+          for idx in range(len(self.input.type.shape)):
+            in_dim = self.input.type.shape[idx]
             left_pad = pad_vals[2 * idx]
             right_pad = pad_vals[2 * idx + 1]
-            if not clover.is_dynamic_dim(self.input.shape[idx]):
-              expected_dim = self.input.shape[idx] + left_pad + right_pad
+            if not clover.is_dynamic_dim(in_dim):
+              rem = INT64_MAX - in_dim
+              # clover: sampler-unviolable(FINDINGS_TFL #21)
+              assert left_pad <= rem and right_pad <= rem - left_pad, (
+                  f'output dimension #{idx} exceeds int64 max'
+              )
+              expected_dim = in_dim + left_pad + right_pad
               assert clover.dims_compatible(
-                  self.output.shape[idx], expected_dim
+                  self.output.type.shape[idx], expected_dim
               ), (
                   f'output dimension #{idx} must be {expected_dim} (from'
                   ' TFLite kernel Prepare)'
@@ -916,24 +938,25 @@ class PReluOp(clover.Verifier, tfl.PReluOp):
     # Clover limitation: TFL_Quint8 is rejected (see docs/LIMITATIONS.md).
     # TODO: accept only QI8/QUI8 once quantized type parameters are
     # exposed.
-    assert self.input.element_type in self.TYPES or clover.is_quantized_type(
-        self.input.element_type
+    assert (
+        self.input.type.element_type in self.TYPES
+        or clover.is_quantized_type(self.input.type.element_type)
     ), (
         'operand #0 must be tensor of 32-bit float or QI8 type or QUI8 type'
         ' or TFLite quint8 type values'
     )
-    assert self.alpha.element_type == self.input.element_type, (
+    assert self.alpha.type.element_type == self.input.type.element_type, (
         'failed to verify that binary op operands have same element type'
     )
-    assert self.output.element_type == self.input.element_type, (
+    assert self.output.type.element_type == self.input.type.element_type, (
         'failed to verify that input and output must have the same element type'
     )
 
     # Split `ResultsBroadcastableShape` into operand and result asserts to match
     # upstream's two distinct trait diagnostics.
-    if self.input.shape is not None and self.alpha.shape is not None:
+    if self.input.type.shape is not None and self.alpha.type.shape is not None:
       assert broadcast.shapes_compatible(
-          self.input.shape, self.alpha.shape
+          self.input.type.shape, self.alpha.type.shape
       ), "operands don't have broadcast-compatible shapes"
     # Emits the middle substring of upstream's `result type '<shape>' not ...
     # shapes '<shape>'` until constructed shape formatting lands.
@@ -944,22 +967,22 @@ class PReluOp(clover.Verifier, tfl.PReluOp):
     if clover.has_static_shape(self.input) and clover.has_static_shape(
         self.alpha
     ):
-      assert len(self.input.shape) == len(self.alpha.shape) + 1, (
+      assert len(self.input.type.shape) == len(self.alpha.type.shape) + 1, (
           "'alpha' should have one less rank than 'input'."
       )
-      for i in range(len(self.alpha.shape)):
+      for i in range(len(self.alpha.type.shape)):
         assert (
-            self.alpha.shape[i] == self.input.shape[i + 1]
-            or self.alpha.shape[i] == 1
+            self.alpha.type.shape[i] == self.input.type.shape[i + 1]
+            or self.alpha.type.shape[i] == 1
         ), f"'alpha' is not broadcastable at dimension {i}."
 
     if clover.has_static_shape(self.input) and clover.has_static_shape(
         self.output
     ):
-      assert len(self.input.shape) == len(self.output.shape), (
+      assert len(self.input.type.shape) == len(self.output.type.shape), (
           "'input' and 'output' should have the same rank."
       )
-      assert self.input.shape == self.output.shape, (
+      assert self.input.type.shape == self.output.type.shape, (
           "'input' and 'output' should have the same shape."
       )
 
@@ -975,14 +998,14 @@ class ReshapeOp(clover.Verifier, tfl.ReshapeOp):
 
     # 1. ODS shape element type (TFL_I32Tensor).
     # clover: runtime-constraint(FINDINGS_TFL #2)
-    assert self.shape.element_type == i32, (
+    assert self.shape.type.element_type == i32, (
         'operand #1 must be tensor of 32-bit signless integer values'
     )
 
     # 2. GetReshapeOutputType.
     if clover.is_ranked(self.shape):
-      assert len(self.shape.shape) == 1, (
-          f"requires 'shape' to be rank 1, but got {len(self.shape.shape)}"
+      assert len(self.shape.type.shape) == 1, (
+          f"requires 'shape' to be rank 1, but got {len(self.shape.type.shape)}"
       )
 
     shape_vals = clover.constant_ints(self.shape)
@@ -1010,13 +1033,19 @@ class ReshapeOp(clover.Verifier, tfl.ReshapeOp):
           if size == 0:
             shape_ty_zero_dim = True
           else:
+            # Guard signed int64 multiplication overflow (wrapping to 0 would
+            # divide by zero in `missing_dim` below).
+            # clover: upstream-crash(FINDINGS_TFL #20)
+            assert shape_ty_size <= INT64_MAX // size, (
+                "requires 'shape' element count to fit in int64"
+            )
             shape_ty_size = shape_ty_size * size
 
       if clover.has_static_shape(self.input) and unknown_index != -1:
         input_ty_size = 1
         input_ty_zero_dim = False
-        for i in range(len(self.input.shape)):
-          dim = self.input.shape[i]
+        for i in range(len(self.input.type.shape)):
+          dim = self.input.type.shape[i]
           if dim > 0 or not shape_ty_zero_dim:
             input_ty_size = input_ty_size * dim
           else:
@@ -1038,11 +1067,11 @@ class ReshapeOp(clover.Verifier, tfl.ReshapeOp):
           self.input
       ):
         input_ty_size = 1
-        for i in range(len(self.input.shape)):
-          input_ty_size = input_ty_size * self.input.shape[i]
+        for i in range(len(self.input.type.shape)):
+          input_ty_size = input_ty_size * self.input.type.shape[i]
         output_ty_size = 1
-        for i in range(len(self.output.shape)):
-          output_ty_size = output_ty_size * self.output.shape[i]
+        for i in range(len(self.output.type.shape)):
+          output_ty_size = output_ty_size * self.output.type.shape[i]
         assert input_ty_size == output_ty_size, (
             "requires 'output' number of elements to match 'input' number of"
             f' elements, but got {output_ty_size} and {input_ty_size}'
@@ -1051,7 +1080,7 @@ class ReshapeOp(clover.Verifier, tfl.ReshapeOp):
       # Omit trailing constructed expected_ty from AreCastCompatible diagnostic.
       # clover: truncated-diagnostic(FINDINGS_TFL #20)
       assert tfl_helpers.same_or_quantized_element_types(
-          self.output.element_type, self.input.element_type
+          self.output.type.element_type, self.input.type.element_type
       ), (
           f"requires 'output' type {self.output.type} to be cast compatible"
           ' with expected type'
@@ -1059,7 +1088,7 @@ class ReshapeOp(clover.Verifier, tfl.ReshapeOp):
       if clover.is_ranked(self.shape):
         if shape_vals is not None:
           # clover: truncated-diagnostic(FINDINGS_TFL #20)
-          assert len(self.output.shape) == len(shape_vals), (
+          assert len(self.output.type.shape) == len(shape_vals), (
               f"requires 'output' type {self.output.type} to be cast compatible"
               ' with expected type'
           )
@@ -1068,7 +1097,7 @@ class ReshapeOp(clover.Verifier, tfl.ReshapeOp):
               if clover.has_static_shape(self.input):
                 # clover: truncated-diagnostic(FINDINGS_TFL #20)
                 assert clover.dims_compatible(
-                    self.output.shape[i], missing_dim
+                    self.output.type.shape[i], missing_dim
                 ), (
                     f"requires 'output' type {self.output.type} to be cast"
                     ' compatible with expected type'
@@ -1076,14 +1105,14 @@ class ReshapeOp(clover.Verifier, tfl.ReshapeOp):
             else:
               # clover: truncated-diagnostic(FINDINGS_TFL #20)
               assert clover.dims_compatible(
-                  self.output.shape[i], shape_vals[i]
+                  self.output.type.shape[i], shape_vals[i]
               ), (
                   f"requires 'output' type {self.output.type} to be cast"
                   ' compatible with expected type'
               )
         elif clover.has_static_shape(self.shape):
           # clover: truncated-diagnostic(FINDINGS_TFL #20)
-          assert len(self.output.shape) == self.shape.shape[0], (
+          assert len(self.output.type.shape) == self.shape.type.shape[0], (
               f"requires 'output' type {self.output.type} to be cast compatible"
               ' with expected type'
           )
@@ -1099,23 +1128,23 @@ class ScatterNdOp(clover.Verifier, tfl.ScatterNdOp):
     # `ScatterNdOp::verify()` (tfl_ops.cc).
 
     # 1. ODS runtime type constraints (VerifyTflRuntimeConstraints).
-    assert self.indices.element_type == i32, (
+    assert self.indices.type.element_type == i32, (
         'operand #0 must be tensor of 32-bit signless integer values'
     )
-    assert self.updates.element_type in self.UPDATES_TYPES, (
+    assert self.updates.type.element_type in self.UPDATES_TYPES, (
         'operand #1 must be tensor of 32-bit float or 8-bit signless integer or'
         ' 64-bit signless integer or 32-bit signless integer or 8-bit unsigned'
         ' integer or 1-bit signless integer values'
     )
     assert (
-        self.shape.element_type == i32
+        self.shape.type.element_type == i32
     ), 'operand #2 must be tensor of 32-bit signless integer values'
     # Shape operand is defined as TFL_1DTensorOf<[I32]> in arguments, which generates
     # the 1-D operand predicate before op traits in TableGen.
     assert (
-        clover.is_ranked(self.shape) and len(self.shape.shape) == 1
+        clover.is_ranked(self.shape) and len(self.shape.type.shape) == 1
     ), 'operand #2 must be 1D tensor of any non-token type values'
-    assert self.output.element_type in self.UPDATES_TYPES, (
+    assert self.output.type.element_type in self.UPDATES_TYPES, (
         'result #0 must be tensor of 32-bit float or 8-bit signless integer or'
         ' 64-bit signless integer or 32-bit signless integer or 8-bit unsigned'
         ' integer or 1-bit signless integer values'
@@ -1126,7 +1155,7 @@ class ScatterNdOp(clover.Verifier, tfl.ScatterNdOp):
       assert clover.tensor_has_rank_or_is_unranked(t, 1), (
           f'failed to verify that operand {idx} is 1-D'
       )
-    assert self.updates.element_type == self.output.element_type, (
+    assert self.updates.type.element_type == self.output.type.element_type, (
         'failed to verify that updates and output must have same element type'
     )
 
@@ -1134,26 +1163,26 @@ class ScatterNdOp(clover.Verifier, tfl.ScatterNdOp):
     if clover.has_static_shape(self.indices) and clover.has_static_shape(
         self.updates
     ):
-      outer_dims = len(self.indices.shape) - 1
-      outermost_dim = self.indices.shape[outer_dims]
+      outer_dims = len(self.indices.type.shape) - 1
+      outermost_dim = self.indices.type.shape[outer_dims]
       # Guard against upstream crash in loop when rank(updates) < outer_dims;
       # see FINDINGS_TFL.md § 24.
-      assert len(self.updates.shape) >= outer_dims, (
+      assert len(self.updates.type.shape) >= outer_dims, (
           'updates rank must be at least indices rank - 1'
       )
       for i in range(outer_dims):
-        assert self.indices.shape[i] == self.updates.shape[i], (
-            f'indices.Dims({i}) == {self.indices.shape[i]}, but'
-            f' updates.Dims({i}) == {self.updates.shape[i]}'
+        assert self.indices.type.shape[i] == self.updates.type.shape[i], (
+            f'indices.Dims({i}) == {self.indices.type.shape[i]}, but'
+            f' updates.Dims({i}) == {self.updates.type.shape[i]}'
         )
 
-      output_rank = outermost_dim + len(self.updates.shape) - outer_dims
+      output_rank = outermost_dim + len(self.updates.type.shape) - outer_dims
       if clover.has_static_shape(self.shape):
-        assert self.shape.shape[0] == output_rank, (
+        assert self.shape.type.shape[0] == output_rank, (
             f'shape must be a vector of length {output_rank}'
         )
         if clover.is_ranked(self.output):
-          assert len(self.output.shape) == output_rank, (
+          assert len(self.output.type.shape) == output_rank, (
               'output must have the same rank with the length of shape ='
               f' {output_rank}'
           )
@@ -1172,16 +1201,17 @@ class ScatterNdOp(clover.Verifier, tfl.ScatterNdOp):
             corresponding_dim = i - outermost_dim + outer_dims
             # Note: upstream diagnostic prints `updates.Dims(i)` where `i` is the
             # index into `shape`, rather than `corresponding_dim` (see FINDINGS_TFL.md § 24).
-            assert val == self.updates.shape[corresponding_dim], (
-                f'updates.Dims({i}) == {self.updates.shape[corresponding_dim]},'
-                f' but shape[{i}] == {val}'
+            assert val == self.updates.type.shape[corresponding_dim], (
+                f'updates.Dims({i}) =='
+                f' {self.updates.type.shape[corresponding_dim]}, but shape[{i}]'
+                f' == {val}'
             )
 
         if clover.has_static_shape(self.output):
           for i in range(len(shape_vals)):
             val = shape_vals[i]
             # Omit trailing shaped-type printing from diagnostic.
-            assert self.output.shape[i] == val, (
+            assert self.output.type.shape[i] == val, (
                 '] must be equal to the value of shape '
             )
 
@@ -1200,8 +1230,8 @@ class SliceOp(clover.Verifier, tfl.SliceOp):
     # (lite/kernels/slice.cc).
     # TODO: accept only QI4/QI8/QUI8/TFL_Quint8/QI16 and check
     # quantized storage types (see docs/LIMITATIONS.md).
-    assert (self.input.element_type in self.TYPES or
-            clover.is_quantized_type(self.input.element_type)), (
+    assert (self.input.type.element_type in self.TYPES or
+            clover.is_quantized_type(self.input.type.element_type)), (
         'operand #0 must be tensor of 32-bit float or 16-bit float or 32-bit'
         ' signless integer or 64-bit signless integer or QI4 type or 8-bit'
         ' signless integer or 8-bit unsigned integer or 32-bit unsigned'
@@ -1209,19 +1239,19 @@ class SliceOp(clover.Verifier, tfl.SliceOp):
         ' or QUI8 type or TFLite quint8 type or QI16 type values'
     )
     for idx, t in [(1, self.begin), (2, self.size)]:
-      assert t.element_type in self.INDEX_TYPES, (
+      assert t.type.element_type in self.INDEX_TYPES, (
           f'operand #{idx} must be tensor of 32-bit signless integer or 64-bit'
           ' signless integer values'
       )
-    assert self.begin.element_type == self.size.element_type, (
+    assert self.begin.type.element_type == self.size.type.element_type, (
         'begin and size must have the same element type'
     )
     assert tfl_helpers.same_or_quantized_element_types(
-        self.input.element_type, self.output.element_type
+        self.input.type.element_type, self.output.type.element_type
     ), 'failed to verify that input and output must have same element type'
 
     if clover.is_ranked(self.input):
-      assert len(self.input.shape) <= self.MAX_RANK, (
+      assert len(self.input.type.shape) <= self.MAX_RANK, (
           'failed to verify that input must have rank at most 6'
       )
 
@@ -1241,38 +1271,39 @@ class SliceOp(clover.Verifier, tfl.SliceOp):
     # SliceOp::verify() uses emitError (no "'tfl.slice' op " prefix) except on
     # "cannot exceed dimension length"; Clover always uses emitOpError.
     if clover.is_ranked(self.input):
-      input_rank = len(self.input.shape)
+      input_rank = len(self.input.type.shape)
       for name, t in [('begin', self.begin), ('size', self.size)]:
         if clover.is_ranked(t):
-          assert clover.dims_compatible(t.shape[0], input_rank), (
+          assert clover.dims_compatible(t.type.shape[0], input_rank), (
               f'{name} tensor elements size is not equal to input tensor rank'
           )
       if clover.is_ranked(self.output):
-        assert len(self.output.shape) == input_rank, (
+        assert len(self.output.type.shape) == input_rank, (
             f'output rank must be equal to input rank ({input_rank}), got'
-            f' {len(self.output.shape)}'
+            f' {len(self.output.type.shape)}'
         )
 
     # constant_ints(x) is a fresh Z3 sequence not tied to x.shape.
     begin_values = clover.constant_ints(self.begin)
     if begin_values is not None:
       if clover.is_ranked(self.input):
-        assert len(begin_values) == len(self.input.shape), (
+        assert len(begin_values) == len(self.input.type.shape), (
             'begin tensor elements size is not equal to input tensor rank'
         )
       for i in range(len(begin_values)):
         assert begin_values[i] >= 0, f'begin[{i}] cannot be negative'
         if clover.is_ranked(self.input) and not clover.is_dynamic_dim(
-            self.input.shape[i]
+            self.input.type.shape[i]
         ):
-          assert (
-              begin_values[i] <= self.input.shape[i]
-          ), f'begin[{i}] cannot exceed dimension length: {self.input.shape[i]}'
+          assert begin_values[i] <= self.input.type.shape[i], (
+              f'begin[{i}] cannot exceed dimension length:'
+              f' {self.input.type.shape[i]}'
+          )
 
     size_values = clover.constant_ints(self.size)
     if size_values is not None:
       if clover.is_ranked(self.input):
-        assert len(size_values) == len(self.input.shape), (
+        assert len(size_values) == len(self.input.type.shape), (
             'size tensor elements size is not equal to input tensor rank'
         )
       for i in range(len(size_values)):
@@ -1284,9 +1315,11 @@ class SliceOp(clover.Verifier, tfl.SliceOp):
             and clover.is_ranked(self.output)
             and size_values[i] >= 0
         ):
-          assert clover.dims_compatible(self.output.shape[i], size_values[i]), (
+          assert clover.dims_compatible(
+              self.output.type.shape[i], size_values[i]
+          ), (
               f'output dimension #{i} must equal size[{i}] ({size_values[i]}),'
-              f' got {self.output.shape[i]}'
+              f' got {self.output.type.shape[i]}'
           )
 
     if begin_values is not None and size_values is not None:
@@ -1295,19 +1328,22 @@ class SliceOp(clover.Verifier, tfl.SliceOp):
       )
       if clover.is_ranked(self.input):
         for i in range(len(begin_values)):
-          if not clover.is_dynamic_dim(self.input.shape[i]):
+          if not clover.is_dynamic_dim(self.input.type.shape[i]):
             if size_values[i] >= 0:
-              assert begin_values[i] + size_values[i] <= self.input.shape[i], (
+              assert (
+                  size_values[i] <= self.input.type.shape[i] - begin_values[i]
+              ), (
                   f'begin[{i}] + size[{i}] cannot exceed dimension length:'
-                  f' {self.input.shape[i]}'
+                  f' {self.input.type.shape[i]}'
               )
             if clover.is_ranked(self.output) and size_values[i] == -1:
-              expected_dim = self.input.shape[i] - begin_values[i]
+              expected_dim = self.input.type.shape[i] - begin_values[i]
               assert clover.dims_compatible(
-                  self.output.shape[i], expected_dim
+                  self.output.type.shape[i], expected_dim
               ), (
                   f'output dimension #{i} must equal input.shape[{i}] -'
-                  f' begin[{i}] ({expected_dim}), got {self.output.shape[i]}'
+                  f' begin[{i}] ({expected_dim}), got'
+                  f' {self.output.type.shape[i]}'
               )
 
 
@@ -1334,11 +1370,12 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
     assert len(self.outputs) == self.num_splits, (
         "output count should match 'num_splits' attribute"
     )
-    assert self.split_dim.element_type == i32, (
+    assert self.split_dim.type.element_type == i32, (
         'operand #0 must be tensor of 32-bit signless integer values'
     )
-    assert self.value.element_type in self.TYPES or clover.is_quantized_type(
-        self.value.element_type
+    assert (
+        self.value.type.element_type in self.TYPES
+        or clover.is_quantized_type(self.value.type.element_type)
     ), (
         'operand #1 must be tensor of 32-bit float or f8E4M3FN type or f8E5M2'
         ' type or 16-bit signless integer or 32-bit signless integer or 8-bit'
@@ -1346,8 +1383,11 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
         ' or QI16 type values'
     )
     assert clover.is_ranked(self.split_dim) and (
-        len(self.split_dim.shape) == 0
-        or (len(self.split_dim.shape) == 1 and self.split_dim.shape[0] == 1)
+        len(self.split_dim.type.shape) == 0
+        or (
+            len(self.split_dim.type.shape) == 1
+            and self.split_dim.type.shape[0] == 1
+        )
     ), (
         'failed to verify that operand #0 is an 0-d tensor or 1-d tensor w/ 1'
         ' element'
@@ -1355,7 +1395,7 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
     for i in range(len(self.outputs)):
       out = self.outputs[i]
       assert tfl_helpers.same_or_quantized_element_types(
-          out.element_type, self.value.element_type
+          out.type.element_type, self.value.type.element_type
       ), (
           f'failed to verify that value and result #{i} have same element'
           ' type'
@@ -1363,7 +1403,7 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
 
     split_dim_val = clover.constant_int(self.split_dim)
     if clover.is_ranked(self.value):
-      rank = len(self.value.shape)
+      rank = len(self.value.type.shape)
       axis = 0
       dim_size = 0
       if split_dim_val is not None:
@@ -1371,7 +1411,7 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
             "'split_dim' should be in [-rank, rank)"
         )
         axis = clover.canonicalize_axis(split_dim_val, rank)
-        dim_size = self.value.shape[axis]
+        dim_size = self.value.type.shape[axis]
         if not clover.is_dynamic_dim(dim_size):
           assert dim_size % self.num_splits == 0, (
               "'num_splits' should evenly divide 'split_dim' axis"
@@ -1383,7 +1423,7 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
         if clover.is_ranked(out):
           # Per-rank/dimension checks; upstream formats the full expected output
           # type.
-          assert len(out.shape) == rank, (
+          assert len(out.type.shape) == rank, (
               f'output #{i} should have rank {rank} instead got {out.type}'
           )
           if split_dim_val is not None:
@@ -1391,7 +1431,7 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
               if dim == axis:
                 if not clover.is_dynamic_dim(dim_size):
                   assert clover.dims_compatible(
-                      out.shape[dim], dim_size // self.num_splits
+                      out.type.shape[dim], dim_size // self.num_splits
                   ), (
                       f'output #{i} dimension #{dim} should be'
                       f' {dim_size // self.num_splits} instead got'
@@ -1399,10 +1439,10 @@ class SplitOp(clover.Verifier, tfl.SplitOp):
                   )
               else:
                 assert clover.dims_compatible(
-                    out.shape[dim], self.value.shape[dim]
+                    out.type.shape[dim], self.value.type.shape[dim]
                 ), (
                     f'output #{i} dimension #{dim} should match value'
-                    f' dimension ({self.value.shape[dim]}) instead got'
+                    f' dimension ({self.value.type.shape[dim]}) instead got'
                     f' {out.type}'
                 )
 
@@ -1433,8 +1473,8 @@ class SplitVOp(clover.Verifier, tfl.SplitVOp):
         "output count should match 'num_splits' attribute"
     )
     assert (
-        self.value.element_type in self.TYPES
-        or clover.is_quantized_type(self.value.element_type)
+        self.value.type.element_type in self.TYPES
+        or clover.is_quantized_type(self.value.type.element_type)
     ), (
         'operand #0 must be tensor of 32-bit float or f8E4M3FN type or f8E5M2'
         ' type or 16-bit signless integer or 32-bit signless integer or 64-bit'
@@ -1443,36 +1483,36 @@ class SplitVOp(clover.Verifier, tfl.SplitVOp):
     )
     assert (
         clover.is_ranked(self.size_splits)
-        and len(self.size_splits.shape) == 1
-        and self.size_splits.element_type == i32
+        and len(self.size_splits.type.shape) == 1
+        and self.size_splits.type.element_type == i32
     ), 'operand #1 must be 1D tensor of 32-bit signless integer values'
     assert (
         clover.is_ranked(self.split_dim)
-        and len(self.split_dim.shape) == 0
-        and self.split_dim.element_type == i32
+        and len(self.split_dim.type.shape) == 0
+        and self.split_dim.type.element_type == i32
     ), 'operand #2 must be 0D tensor of 32-bit signless integer values'
     # From split_v.cc Prepare (NumOutputs == NumElements(size_splits)).
-    if not clover.is_dynamic_dim(self.size_splits.shape[0]):
-      assert self.size_splits.shape[0] == self.num_splits, (
+    if not clover.is_dynamic_dim(self.size_splits.type.shape[0]):
+      assert self.size_splits.type.shape[0] == self.num_splits, (
           f"'size_splits' should be 'tensor<{self.num_splits}xi32>'"
       )
     for i in range(len(self.outputs)):
       out = self.outputs[i]
       assert tfl_helpers.same_or_quantized_element_types(
-          out.element_type, self.value.element_type
+          out.type.element_type, self.value.type.element_type
       ), f'failed to verify that value and result #{i} have same element type'
 
     split_dim_val = clover.constant_int(self.split_dim)
     axis = 0
     dim_size = 0
     if clover.is_ranked(self.value):
-      rank = len(self.value.shape)
+      rank = len(self.value.type.shape)
       if split_dim_val is not None:
         assert clover.is_valid_axis(split_dim_val, rank), (
             "'split_dim' should be in [-rank, rank)"
         )
         axis = clover.canonicalize_axis(split_dim_val, rank)
-        dim_size = self.value.shape[axis]
+        dim_size = self.value.type.shape[axis]
       else:
         assert rank >= 1, 'value tensor must have rank >= 1'
 
@@ -1495,7 +1535,7 @@ class SplitVOp(clover.Verifier, tfl.SplitVOp):
           total_size_splits = total_size_splits + s
 
     if clover.is_ranked(self.value):
-      rank = len(self.value.shape)
+      rank = len(self.value.type.shape)
       if (
           split_dim_val is not None
           and size_splits_vals is not None
@@ -1516,7 +1556,7 @@ class SplitVOp(clover.Verifier, tfl.SplitVOp):
         if clover.is_ranked(out):
           # Per-rank/dimension checks; upstream formats the full expected output
           # type.
-          assert len(out.shape) == rank, (
+          assert len(out.type.shape) == rank, (
               f'output #{i} should have rank {rank} instead got {out.type}'
           )
           if split_dim_val is not None:
@@ -1525,22 +1565,24 @@ class SplitVOp(clover.Verifier, tfl.SplitVOp):
                 if size_splits_vals is not None:
                   s = size_splits_vals[i]
                   if s >= 0:
-                    assert clover.dims_compatible(out.shape[dim], s), (
+                    assert clover.dims_compatible(out.type.shape[dim], s), (
                         f'output #{i} dimension #{dim} should be {s} instead'
                         f' got {out.type}'
                     )
                   elif not clover.is_dynamic_dim(dim_size):
                     inferred = dim_size - total_size_splits
-                    assert clover.dims_compatible(out.shape[dim], inferred), (
+                    assert clover.dims_compatible(
+                        out.type.shape[dim], inferred
+                    ), (
                         f'output #{i} dimension #{dim} should be {inferred}'
                         f' instead got {out.type}'
                     )
               else:
                 assert clover.dims_compatible(
-                    out.shape[dim], self.value.shape[dim]
+                    out.type.shape[dim], self.value.type.shape[dim]
                 ), (
                     f'output #{i} dimension #{dim} should match value dimension'
-                    f' ({self.value.shape[dim]}) instead got {out.type}'
+                    f' ({self.value.type.shape[dim]}) instead got {out.type}'
                 )
 
 
@@ -1569,8 +1611,8 @@ class StridedSliceOp(clover.Verifier, tfl.StridedSliceOp):
     # TODO: check output dimension sizes once constant slice bounds
     # are used.
     assert (
-        self.input.element_type in self.INPUT_TYPES
-        or clover.is_quantized_type(self.input.element_type)
+        self.input.type.element_type in self.INPUT_TYPES
+        or clover.is_quantized_type(self.input.type.element_type)
     ), (
         'operand #0 must be tensor of 32-bit float or 16-bit float or 32-bit'
         ' signless integer or 64-bit signless integer or 8-bit signless'
@@ -1579,17 +1621,17 @@ class StridedSliceOp(clover.Verifier, tfl.StridedSliceOp):
         ' integer or QI16 type or TFLite quint8 type or TFLite string type'
         ' values'
     )
-    assert self.begin.element_type == i32, (
+    assert self.begin.type.element_type == i32, (
         'operand #1 must be tensor of 32-bit signless integer values'
     )
-    assert self.end.element_type == i32, (
+    assert self.end.type.element_type == i32, (
         'operand #2 must be tensor of 32-bit signless integer values'
     )
-    assert self.strides.element_type == i32, (
+    assert self.strides.type.element_type == i32, (
         'operand #3 must be tensor of 32-bit signless integer values'
     )
     # Also covers VerifySameScales (SameOperandsAndResultsScale).
-    assert self.output.element_type == self.input.element_type, (
+    assert self.output.type.element_type == self.input.type.element_type, (
         'failed to verify that input and output must have same element type'
     )
     assert tfl_helpers.is_1d_or_unranked(
@@ -1613,7 +1655,7 @@ class StridedSliceOp(clover.Verifier, tfl.StridedSliceOp):
         and tfl_helpers.length_at_most(self.strides, self.MAX_INDICES)
     ), 'requires begin, end and strides operands with less than 32 elements'
     if clover.is_ranked(self.input):
-      input_rank = len(self.input.shape)
+      input_rank = len(self.input.type.shape)
       # StridedSliceOp::verify() returns failure() here without a diagnostic
       # (see FINDINGS_TFL.md #12).
       assert (
@@ -1649,7 +1691,7 @@ class StridedSliceOp(clover.Verifier, tfl.StridedSliceOp):
         if is_new_axis and not is_ellipsis:
           num_runtime_new_axes = num_runtime_new_axes + 1
       assert (
-          len(self.input.shape) + num_runtime_new_axes <= self.MAX_RANK
+          len(self.input.type.shape) + num_runtime_new_axes <= self.MAX_RANK
       ), 'input (with new_axis) must have rank at most 6'
 
       # Without an ellipsis, output rank is rank(input) + new axes - shrunk axes
@@ -1657,24 +1699,26 @@ class StridedSliceOp(clover.Verifier, tfl.StridedSliceOp):
       # wins).
       if (
           clover.is_ranked(self.begin)
-          and not clover.is_dynamic_dim(self.begin.shape[0])
+          and not clover.is_dynamic_dim(self.begin.type.shape[0])
           and ellipsis_mask == 0
           and clover.is_ranked(self.output)
       ):
         num_new_axes = 0
         num_shrunk_axes = 0
         for i in range(self.MAX_RANK):
-          is_spec = i < self.begin.shape[0]
+          is_spec = i < self.begin.type.shape[0]
           is_new_axis = (self.new_axis_mask & (2**i)) != 0
           is_shrink = (self.shrink_axis_mask & (2**i)) != 0
           if is_spec and is_new_axis:
             num_new_axes = num_new_axes + 1
           if is_spec and is_shrink and not is_new_axis:
             num_shrunk_axes = num_shrunk_axes + 1
-        expected_rank = len(self.input.shape) + num_new_axes - num_shrunk_axes
-        assert len(self.output.shape) == expected_rank, (
+        expected_rank = (
+            len(self.input.type.shape) + num_new_axes - num_shrunk_axes
+        )
+        assert len(self.output.type.shape) == expected_rank, (
             f'output rank must be {expected_rank} (rank(input) + new axes -'
-            f' shrunk axes), got: {len(self.output.shape)}'
+            f' shrunk axes), got: {len(self.output.type.shape)}'
         )
 
 
@@ -1690,40 +1734,40 @@ class TransposeOp(clover.Verifier, tfl.TransposeOp):
     # (lite/kernels/transpose.cc).
     # TODO: accept only QI4/QI8/QUI8/TFL_Quint8/QI16 and verify
     # per-axis quantized dimension matches remapped axis (see docs/LIMITATIONS.md).
-    assert (self.input.element_type in self.TYPES or
-            clover.is_quantized_type(self.input.element_type)), (
+    assert (self.input.type.element_type in self.TYPES or
+            clover.is_quantized_type(self.input.type.element_type)), (
         'operand #0 must be tensor of 32-bit signless integer or 32-bit float'
         ' or 16-bit float or bfloat16 type or 8-bit signless integer or 8-bit'
         ' unsigned integer or QI8 type or QUI8 type or 4-bit signless integer'
         ' or QI4 type or TFLite quint8 type or 1-bit signless integer or 64-bit'
         ' signless integer or QI16 type values'
     )
-    assert self.perm.element_type == i32, (
+    assert self.perm.type.element_type == i32, (
         'operand #1 must be tensor of 32-bit signless integer values'
     )
     assert tfl_helpers.same_or_quantized_element_types(
-        self.input.element_type, self.output.element_type
+        self.input.type.element_type, self.output.type.element_type
     ), 'failed to verify that input and output must have same element type'
     assert tfl_helpers.is_1d_or_unranked(
         self.perm
     ), 'failed to verify that operand 1 is 1-D'
 
     if clover.is_ranked(self.input):
-      input_rank = len(self.input.shape)
+      input_rank = len(self.input.type.shape)
       effective_rank = 0
       for i in range(input_rank):
-        if self.input.shape[i] != 1:
+        if self.input.type.shape[i] != 1:
           effective_rank = effective_rank + 1
       assert effective_rank <= self.MAX_EFFECTIVE_RANK, (
           'failed to verify that operand 0 is at most 8-D'
       )
       if clover.is_ranked(self.perm):
-        assert clover.dims_compatible(self.perm.shape[0], input_rank), (
+        assert clover.dims_compatible(self.perm.type.shape[0], input_rank), (
             'perm tensor elements size is not equal to input tensor rank'
         )
       if clover.is_ranked(self.output):
         # Upstream uses one "expect output type {expected}, got {output}" check.
-        assert len(self.output.shape) == input_rank, (
+        assert len(self.output.type.shape) == input_rank, (
             f'expect output type rank {input_rank}, got {self.output.type}'
         )
 
@@ -1732,7 +1776,7 @@ class TransposeOp(clover.Verifier, tfl.TransposeOp):
       perm_rank = len(perm_values)
       if clover.is_ranked(self.input):
         # constant_ints(perm) is a fresh Z3 sequence not tied to perm.shape.
-        assert perm_rank == len(self.input.shape), (
+        assert perm_rank == len(self.input.type.shape), (
             'perm tensor elements size is not equal to input tensor rank'
         )
       for i in range(perm_rank):
@@ -1748,9 +1792,8 @@ class TransposeOp(clover.Verifier, tfl.TransposeOp):
         if clover.is_ranked(self.input) and clover.is_ranked(self.output):
           # Per-dimension check; upstream formats the full expected output type.
           assert clover.dims_compatible(
-              self.output.shape[i], self.input.shape[axis]
+              self.output.type.shape[i], self.input.type.shape[axis]
           ), (
               f'expect output type dimension #{i} to be'
-              f' {self.input.shape[axis]}, got {self.output.type}'
+              f' {self.input.type.shape[axis]}, got {self.output.type}'
           )
-

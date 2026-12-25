@@ -44,6 +44,43 @@ class RunfilesTest(absltest.TestCase):
         )
       fake_runfiles.Rlocation.assert_called_once_with("clover+/clover/foo.txt")
 
+  def test_external_repo_does_not_fall_back_to_main_by_default(self):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      target = os.path.join(tmpdir, "my_verifiers.clover.mlir")
+      with open(target, "w", encoding="utf-8") as fp:
+        fp.write("module {}\n")
+      fake_runfiles = mock.MagicMock()
+      fake_runfiles.CurrentRepository.return_value = "clover+"
+      fake_runfiles.Rlocation.side_effect = (
+          lambda p: target
+          if p == "_main/my_dialect/my_verifiers.clover.mlir"
+          else None
+      )
+      with mock.patch.object(
+          _runfiles.runfiles, "Create", return_value=fake_runfiles
+      ):
+        with self.assertRaises(FileNotFoundError):
+          _runfiles.get_resource_filename("my_dialect/my_verifiers.clover.mlir")
+        self.assertEqual(
+            _runfiles.get_resource_filename(
+                "my_dialect/my_verifiers.clover.mlir",
+                include_main_repo=True,
+            ),
+            target,
+        )
+
+  def test_rejects_invalid_resource_paths(self):
+    for bad_path in (
+        "",
+        "/abs/path.txt",
+        "../escape.txt",
+        "a/../b.txt",
+        "a\\b",
+    ):
+      with self.subTest(bad_path=bad_path):
+        with self.assertRaises(ValueError):
+          _runfiles.get_resource_filename(bad_path)
+
   def test_empty_current_repository_falls_back_to_main(self):
     with tempfile.TemporaryDirectory() as tmpdir:
       target = os.path.join(tmpdir, "foo.txt")

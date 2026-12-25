@@ -310,6 +310,39 @@ class NamespacesTest(absltest.TestCase):
     self.assertTrue(namespaces.is_value_struct_name(parents, 'custom_shaped'))
     self.assertFalse(namespaces.is_value_struct_name(parents, 'test.MyOp'))
 
+  def test_map_ast_type_value_type(self):
+    val_i1 = types_mod.ValueType(types_mod.BoolType())
+    self.assertEqual(
+        str(namespaces.map_ast_type(self.emitter, val_i1)),
+        '!emitc.opaque<"mlir::Value">',
+    )
+    self.assertEqual(
+        str(
+            namespaces.map_ast_type(
+                self.emitter, types_mod.OptionalType(val_i1)
+            )
+        ),
+        '!emitc.opaque<"std::optional<mlir::Value>">',
+    )
+    self.assertEqual(
+        str(
+            namespaces.map_ast_type(self.emitter, types_mod.ListType(val_i1))
+        ),
+        '!emitc.opaque<"std::vector<mlir::Value>">',
+    )
+
+  def test_collect_enum_names(self):
+    mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_enum"() {sym_name = "MyEnum", values = ["A", "B"]} : () -> ()
+          "clover.declare_struct"() {sym_name = "test.MyOp", members = []} : () -> ()
+        }
+        """,
+        self.ctx,
+    )
+    self.assertEqual(namespaces.collect_enum_names(mod), frozenset({'MyEnum'}))
+
 
 if __name__ == '__main__':
   absltest.main()

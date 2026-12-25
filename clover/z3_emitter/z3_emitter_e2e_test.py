@@ -1268,17 +1268,17 @@ import clover
 class PadOp(clover.Verifier, test.PadOp):
   def verify(self):
     assert (
-        self.input.shape is not None
-        and self.paddings.shape is not None
-        and self.output.shape is not None
+        self.input.type.shape is not None
+        and self.paddings.type.shape is not None
+        and self.output.type.shape is not None
     ), 'operands must be ranked'
-    rank = len(self.input.shape)
-    assert len(self.paddings.shape) == 2, 'paddings must be 2D'
+    rank = len(self.input.type.shape)
+    assert len(self.paddings.type.shape) == 2, 'paddings must be 2D'
     assert (
-        self.paddings.shape[0] == rank and self.paddings.shape[1] == 2
+        self.paddings.type.shape[0] == rank and self.paddings.type.shape[1] == 2
     ), 'paddings shape must be [rank, 2]'
     assert (
-        len(self.output.shape) == rank
+        len(self.output.type.shape) == rank
     ), 'output rank must match input rank'
     pads = clover.constant_ints(self.paddings)
     if pads is not None:
@@ -1286,8 +1286,8 @@ class PadOp(clover.Verifier, test.PadOp):
         before = pads[2 * i]
         after = pads[2 * i + 1]
         assert before >= 0 and after >= 0, 'non-negative pads'
-        if not clover.is_dynamic_dim(self.input.shape[i]):
-          assert self.output.shape[i] == self.input.shape[i] + before + after, 'output dim mismatch'
+        if not clover.is_dynamic_dim(self.input.type.shape[i]):
+          assert self.output.type.shape[i] == self.input.type.shape[i] + before + after, 'output dim mismatch'
 """
     tree = ast.parse(source, filename='pad_test.clover')
     mlir_str = cloverc_lib.translate_verifier_module(
@@ -1295,6 +1295,7 @@ class PadOp(clover.Verifier, test.PadOp):
         'pad_test.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     module = ir.Module.parse(mlir_str, context=self.ctx)
     bounds_list = z3_emitter_lib.list_required_bounds(module, 'test.PadOp')
@@ -1312,7 +1313,7 @@ class PadOp(clover.Verifier, test.PadOp):
     c_var = generator.get_or_create_constant_ints(members.paddings)
 
     def eval_shape(tensor_expr, model):
-      shape_opt = tensor_expr.members.shape
+      shape_opt = utils.unwrap_value_expr(tensor_expr).members.shape
       if not z3.is_true(
           model.eval(opt_sort.is_some(shape_opt), model_completion=True)
       ):
@@ -1482,10 +1483,6 @@ class PadOp(clover.Verifier, test.PadOp):
     solver.add(dims_compat)
     self.assertEqual(self._check(solver), z3.unsat)
 
-    # dims_equal_if_static is equivalent to dims_compatible.
-    dims_equal = z3.Or(d1 == dyn_val, d2 == dyn_val, d1 == d2)
-    self._prove(dims_equal == dims_compat)
-
     # is_static_dim predicate.
     is_static = d1 != dyn_val
     self._prove(z3.Implies(d1 == dyn_val, z3.Not(is_static)))
@@ -1590,11 +1587,11 @@ import clover
 
 class AxisShapeOp(clover.Verifier, test.AxisShapeOp):
   def verify(self):
-    assert self.input.shape is not None and self.output.shape is not None, "ranked"
-    assert clover.unique_valid_axes(self.perm, len(self.input.shape)), "axes"
-    assert clover.shapes_compatible(self.input.shape, self.input.shape), "shapes"
-    assert clover.is_permuted_shape(self.input.shape, self.perm, self.output.shape), "permuted"
-    assert clover.permuted_shapes_compatible(self.input.shape, self.perm, self.output.shape), "permuted_compat"
+    assert self.input.type.shape is not None and self.output.type.shape is not None, "ranked"
+    assert clover.unique_valid_axes(self.perm, len(self.input.type.shape)), "axes"
+    assert clover.shapes_compatible(self.input.type.shape, self.input.type.shape), "shapes"
+    assert clover.is_permuted_shape(self.input.type.shape, self.perm, self.output.type.shape), "permuted"
+    assert clover.permuted_shapes_compatible(self.input.type.shape, self.perm, self.output.type.shape), "permuted_compat"
 """
     tree = ast.parse(source, filename='axis_shape.clover')
     mlir_str = cloverc_lib.translate_verifier_module(
@@ -1602,6 +1599,7 @@ class AxisShapeOp(clover.Verifier, test.AxisShapeOp):
         'axis_shape.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     module = ir.Module.parse(mlir_str, context=self.ctx)
     bounds_list = z3_emitter_lib.list_required_bounds(
@@ -1649,13 +1647,14 @@ class ConcatOp(clover.Verifier, test.ConcatOp):
   def verify(self):
     assert len(self.values) >= 2, "at least two values"
     for v in self.values:
-      assert v.shape is not None and len(v.shape) == 1, "rank 1"
+      assert v.type.shape is not None and len(v.type.shape) == 1, "rank 1"
 """
     mlir_str = cloverc_lib.translate_verifier_module(
         ast.parse(source),
         'concat.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     module = ir.Module.parse(mlir_str, context=self.ctx)
     bound_keys = {
@@ -1707,9 +1706,9 @@ class ConcatOp(clover.Verifier, test.ConcatOp):
     source = """
 class MaskOp(clover.Verifier, test.MaskOp):
   def verify(self):
-    assert self.input.shape is not None and len(self.input.shape) == 1, "1D"
+    assert self.input.type.shape is not None and len(self.input.type.shape) == 1, "1D"
     assert self.mask is None or (
-        self.mask.shape is not None and len(self.mask.shape) == 2
+        self.mask.type.shape is not None and len(self.mask.type.shape) == 2
     ), "2D mask"
 """
     mlir_str = cloverc_lib.translate_verifier_module(
@@ -1717,6 +1716,7 @@ class MaskOp(clover.Verifier, test.MaskOp):
         'mask.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     module = ir.Module.parse(mlir_str, context=self.ctx)
     generator = z3_emitter_lib.Z3InputGenerator(module, 'test.MaskOp')
@@ -1782,10 +1782,10 @@ class MaskOp(clover.Verifier, test.MaskOp):
 class ShapeOp(clover.Verifier, test.ShapeOp):
   def verify(self):
     assert self.input.type == self.input.type, "reflexive"
-    assert self.input.shape is not None and len(self.input.shape) == 2, "2D"
-    assert self.output.shape is not None, "ranked"
-    assert self.output.shape == self.input.shape, (
-        f"result type {self.output.type} mismatches {self.input.shape}"
+    assert self.input.type.shape is not None and len(self.input.type.shape) == 2, "2D"
+    assert self.output.type.shape is not None, "ranked"
+    assert self.output.type.shape == self.input.type.shape, (
+        f"result type {self.output.type} mismatches {self.input.type.shape}"
     )
 """
     mlir_str = cloverc_lib.translate_verifier_module(
@@ -1793,6 +1793,7 @@ class ShapeOp(clover.Verifier, test.ShapeOp):
         'shape.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     module = ir.Module.parse(mlir_str, context=self.ctx)
     generator = z3_emitter_lib.Z3InputGenerator(module, 'test.ShapeOp')
@@ -1825,15 +1826,16 @@ class ShapeOp(clover.Verifier, test.ShapeOp):
     source = """
 class PadOp(clover.Verifier, test.PadOp):
   def verify(self):
-    assert self.input.shape is not None and len(self.input.shape) == 2, "2D"
-    assert self.output.shape is not None, "ranked"
-    assert self.output.shape == [1] + self.input.shape + [7], "padded"
+    assert self.input.type.shape is not None and len(self.input.type.shape) == 2, "2D"
+    assert self.output.type.shape is not None, "ranked"
+    assert self.output.type.shape == [1] + self.input.type.shape + [7], "padded"
 """
     mlir_str = cloverc_lib.translate_verifier_module(
         ast.parse(source),
         'pad.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     module = ir.Module.parse(mlir_str, context=self.ctx)
     generator = z3_emitter_lib.Z3InputGenerator(module, 'test.PadOp')
@@ -1917,6 +1919,7 @@ class GatherOp(clover.Verifier, test.GatherOp):
         'gather.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     self.assertIn(
         '{is_attr = true, is_optional = true, name = "batch_dims", type = i32}',
@@ -1979,6 +1982,7 @@ class StridedSliceOp(clover.Verifier, test.StridedSliceOp):
         'strided_slice.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     self.assertNotIn('@INT32_MIN', mlir_str)
     self.assertIn('-2147483648', mlir_str)
@@ -2037,7 +2041,7 @@ class ClassConstOp(clover.Verifier, test.ClassConstOp):
   INT32_MIN = -(2**31)
 
   def verify(self):
-    assert self.input.element_type in self.ALLOWED_TYPES, "unsupported type"
+    assert self.input.type.element_type in self.ALLOWED_TYPES, "unsupported type"
     assert self.stride != self.INT32_MIN, "stride must not be INT32_MIN"
 """
     mlir_str = cloverc_lib.translate_verifier_module(
@@ -2045,6 +2049,7 @@ class ClassConstOp(clover.Verifier, test.ClassConstOp):
         'class_const.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     self.assertNotIn('@INT32_MIN', mlir_str)
     self.assertNotIn('member_name = "INT32_MIN"', mlir_str)
@@ -2057,7 +2062,9 @@ class ClassConstOp(clover.Verifier, test.ClassConstOp):
     self._assert_admits(generator, members.stride == -2147483648, z3.unsat)
     f16_meta = z3_types.TypeMetaSort.Float(z3_types.float_format_map['F16'])
     self._assert_admits(
-        generator, members.input.members.element_type == f16_meta, z3.unsat
+        generator,
+        utils.unwrap_value_expr(members.input).members.element_type == f16_meta,
+        z3.unsat,
     )
 
   def test_variadic_tensor_list_unroll_past_length_does_not_hang(self):

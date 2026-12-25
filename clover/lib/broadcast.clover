@@ -92,7 +92,9 @@ def shapes_statically_compatible(a: list[int], b: list[int]) -> bool:
   )
 
 
-def tensors_broadcastable(a: tensor, b: tensor, result: tensor) -> bool:
+def tensors_broadcastable(
+    a: value[tensor], b: value[tensor], result: value[tensor]
+) -> bool:
   """Returns True if `a`, `b`, and `result` satisfy `ResultsBroadcastableShape`."""
 
   def suffix_compatible(op_shape: list[int], res_shape: list[int]) -> bool:
@@ -107,21 +109,26 @@ def tensors_broadcastable(a: tensor, b: tensor, result: tensor) -> bool:
     )
 
   ok = True
-  if a.shape is not None and b.shape is not None:
-    ok = shapes_compatible(a.shape, b.shape)
-    if ok and result.shape is not None:
-      res_rank = len(result.shape)
-      bcast_rank = len(a.shape) if len(a.shape) > len(b.shape) else len(b.shape)
+  if a.type.shape is not None and b.type.shape is not None:
+    ok = shapes_compatible(a.type.shape, b.type.shape)
+    if ok and result.type.shape is not None:
+      res_rank = len(result.type.shape)
+      bcast_rank = (
+          len(a.type.shape)
+          if len(a.type.shape) > len(b.type.shape)
+          else len(b.type.shape)
+      )
       offset = res_rank - bcast_rank
       ok = res_rank >= bcast_rank and all(
           i < offset
           or clover.dims_compatible(
-              result.shape[i], right_aligned_dim(a.shape, b.shape, res_rank, i)
+              result.type.shape[i],
+              right_aligned_dim(a.type.shape, b.type.shape, res_rank, i),
           )
-          for i in range(len(result.shape))
+          for i in range(len(result.type.shape))
       )
-  elif a.shape is not None and result.shape is not None:
-    ok = suffix_compatible(a.shape, result.shape)
-  elif b.shape is not None and result.shape is not None:
-    ok = suffix_compatible(b.shape, result.shape)
+  elif a.type.shape is not None and result.type.shape is not None:
+    ok = suffix_compatible(a.type.shape, result.type.shape)
+  elif b.type.shape is not None and result.type.shape is not None:
+    ok = suffix_compatible(b.type.shape, result.type.shape)
   return ok

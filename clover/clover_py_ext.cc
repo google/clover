@@ -34,4 +34,11 @@ NB_MODULE(_clover_ext, m) {
       },
       nb::arg("context"), nb::arg("load") = true,
       "Registers and loads the Clover dialect in the given MLIR context.");
+
+  m.def(
+      "register_upstream_dialects",
+      [](MlirContext context) { mlirCloverRegisterUpstreamDialects(context); },
+      nb::arg("context"),
+      "Registers and loads the upstream dialects used in Clover IR (`arith`, "
+      "`func`, and `scf`) in the given MLIR context.");
 }

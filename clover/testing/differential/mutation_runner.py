@@ -35,6 +35,7 @@ import dataclasses
 import json
 import multiprocessing
 import os
+import sys
 import tempfile
 import time
 from typing import Any
@@ -43,6 +44,7 @@ from absl import app
 from absl import flags
 from absl import logging
 from clover import clover_dialect
+from clover import utils
 from clover.testing import mlir_bridge
 from clover.testing.differential import corpus_io
 from clover.testing.differential import diff_config
@@ -786,8 +788,10 @@ def main(argv: Sequence[str]) -> None:
       _SPEC_MUTATION_WORKERS.value or os.cpu_count() or 1
   )
   ops_filter = str(_OPS.value or '*')
-  samples_val = int(_SAMPLES_PER_OP.value or 12)
-  seed_val = int(_SEED.value or 42)
+  samples_val = (
+      int(_SAMPLES_PER_OP.value) if _SAMPLES_PER_OP.value is not None else 12
+  )
+  seed_val = int(_SEED.value) if _SEED.value is not None else 42
   mode = _MODE.value
 
   ctx = ir.Context()
@@ -987,21 +991,50 @@ def main(argv: Sequence[str]) -> None:
   print(output_md_text)
 
   if _OUTPUT_MD.value:
+    output_md_path = utils.resolve_cli_output_path(_OUTPUT_MD.value)
     os.makedirs(
-        os.path.dirname(os.path.abspath(_OUTPUT_MD.value)), exist_ok=True
+        os.path.dirname(os.path.abspath(output_md_path)), exist_ok=True
     )
-    with open(_OUTPUT_MD.value, 'w', encoding='utf-8') as f:
+    with open(output_md_path, 'w', encoding='utf-8') as f:
       f.write(output_md_text)
-    print(f'Wrote Markdown report to {_OUTPUT_MD.value}')
+    sys.stderr.write(f'Wrote Markdown report to {output_md_path}\n')
 
   if _OUTPUT_JSON.value:
+    output_json_path = utils.resolve_cli_output_path(_OUTPUT_JSON.value)
     os.makedirs(
-        os.path.dirname(os.path.abspath(_OUTPUT_JSON.value)), exist_ok=True
+        os.path.dirname(os.path.abspath(output_json_path)), exist_ok=True
     )
-    with open(_OUTPUT_JSON.value, 'w', encoding='utf-8') as f:
+    with open(output_json_path, 'w', encoding='utf-8') as f:
       json.dump(report.to_dict(), f, indent=2)
-    print(f'Wrote JSON report to {_OUTPUT_JSON.value}')
+    sys.stderr.write(f'Wrote JSON report to {output_json_path}\n')
+
+
+_KEY_FLAGS = (
+    'clover_ir_file',
+    'corpus_files',
+    'diff_config',
+    'generic_test_binaries',
+    'handwritten_test_binaries',
+    'ir_to_cpp',
+    'mode',
+    'mutable_cpp_sources',
+    'op_generic_binary',
+    'op_handwritten_binary',
+    'ops',
+    'output_json',
+    'output_md',
+    'samples_per_op',
+    'seed',
+    'seed_corpus',
+    'spec_mutation_workers',
+)
+
+
+def register_key_flags() -> None:
+  """Registers mutation runner flags under `__main__` for `--help` output."""
+  utils.register_main_key_flags(_KEY_FLAGS, flags.FLAGS)
 
 
 if __name__ == '__main__':
+  register_key_flags()
   app.run(main)

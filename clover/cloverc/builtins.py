@@ -30,6 +30,17 @@ BUILTIN_MODULES = {
     'clover': 'clover/lib/stdlib.clover',
 }
 
+# Temporary pre-migration stdlib copies for `wrap_ssa_values=False` callers.
+LEGACY_BUILTIN_MODULES = {
+    'broadcast': 'clover/lib/legacy/broadcast.clover',
+    'clover': 'clover/lib/legacy/stdlib.clover',
+}
+
+
+def builtin_modules(wrap_ssa_values: bool = False) -> dict[str, str]:
+  """Returns the built-in module path map for the requested wrapping mode."""
+  return BUILTIN_MODULES if wrap_ssa_values else LEGACY_BUILTIN_MODULES
+
 
 def init_builtin_types(scope: scope_mod.Scope):
   """Initializes the built-in types in the [top-level] scope."""
@@ -142,12 +153,12 @@ BUILTIN_FN_DATA = [
         output=types_mod.BoolType(),
     ),
     FnData(
-        inputs=[types_mod.StructType('tensor')],
+        inputs=[types_mod.ValueType(types_mod.StructType('tensor'))],
         name='constant_int',
         output=types_mod.OptionalType(types_mod.DEFAULT_INT_TYPE),
     ),
     FnData(
-        inputs=[types_mod.StructType('tensor')],
+        inputs=[types_mod.ValueType(types_mod.StructType('tensor'))],
         name='constant_ints',
         output=types_mod.OptionalType(
             types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
@@ -190,12 +201,27 @@ BUILTIN_FN_DATA = [
 
 BUILTIN_FN_MAP = {data.name: data for data in BUILTIN_FN_DATA}
 
+_CONSTANT_TENSOR_BUILTINS = frozenset({'constant_int', 'constant_ints'})
+_LEGACY_CONSTANT_TENSOR_INPUTS: list[types_mod.Type] = [
+    types_mod.StructType('tensor')
+]
+
+
+def _builtin_fn_inputs(
+    fn_data: FnData, wrap_ssa_values: bool
+) -> list[types_mod.Type]:
+  """Returns expected inputs for `fn_data`, respecting `wrap_ssa_values`."""
+  if not wrap_ssa_values and fn_data.name in _CONSTANT_TENSOR_BUILTINS:
+    return _LEGACY_CONSTANT_TENSOR_INPUTS
+  return fn_data.inputs
+
 
 def get_expected_inputs(
     fn_name: str,
     num_args: int,
     func_type: types_mod.FunctionType | None = None,
     loc: ir.Location | None = None,
+    wrap_ssa_values: bool = False,
 ) -> list[types_mod.Type]:
   """Returns expected input types for a function call, validating argument count.
 
@@ -208,6 +234,9 @@ def get_expected_inputs(
     num_args: The number of arguments provided at the call site.
     func_type: Optional resolved `FunctionType` for non-builtin callees.
     loc: Optional MLIR location to append to any raised `ValueError`.
+    wrap_ssa_values: If True, use `value[tensor]` parameter types for tensor
+      builtins (`constant_int`, `constant_ints`); if False, keep bare `tensor`
+      for callers not yet migrated.
 
   Returns:
     List of expected Clover types for the arguments.
@@ -246,20 +275,21 @@ def get_expected_inputs(
 
   if fn_name == 'range':
     return [types_mod.IntegerType()] * num_args
-  return fn_data.inputs
+  return _builtin_fn_inputs(fn_data, wrap_ssa_values)
 
 
-def init_builtin_fns(scope: scope_mod.Scope):
+def init_builtin_fns(scope: scope_mod.Scope, wrap_ssa_values: bool = False):
   """Initializes the built-in functions in the [top-level] scope."""
   # TODO: More, obviously.
 
   for data in BUILTIN_FN_DATA:
+    fn_inputs = _builtin_fn_inputs(data, wrap_ssa_values)
     fn_clover_type = types_mod.FunctionType(
-        inputs=data.inputs,
+        inputs=fn_inputs,
         output=data.output,
     )
     scope.add_type(data.name, fn_clover_type)
-    inputs = [x.to_mlir_type() for x in data.inputs]
+    inputs = [x.to_mlir_type() for x in fn_inputs]
     output = data.output.to_mlir_type()
     fn_type = ir.FunctionType.get(inputs, [output])
     op = clover_ops.declare_fn(
@@ -276,7 +306,7 @@ def init_builtin_fns(scope: scope_mod.Scope):
     )
 
 
-def init_builtins(scope: scope_mod.Scope):
+def init_builtins(scope: scope_mod.Scope, wrap_ssa_values: bool = False):
   """Initializes the built-in stuff in the [top-level] scope."""
   # TODO: Assert that the scope is the top-level scope?
   scope.clear()
@@ -285,7 +315,7 @@ def init_builtins(scope: scope_mod.Scope):
   global_ctx.importing.clear()
   global_ctx.module_files.clear()
   init_builtin_types(scope)
-  init_builtin_fns(scope)
+  init_builtin_fns(scope, wrap_ssa_values=wrap_ssa_values)
 
 
 def eval_comptime_builtin(

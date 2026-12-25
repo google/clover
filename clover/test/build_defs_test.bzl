@@ -79,6 +79,15 @@ def _gentbl_json_label_td_file_analysis_test(ctx):
         expected_td_path in cmd_str,
         "Expected %r in genrule command %r" % (expected_td_path, cmd_str),
     )
+    expected_pkg_include = "-I" + ctx.label.package
+    asserts.true(
+        env,
+        expected_pkg_include in cmd_str,
+        "Expected caller package include %r in genrule command %r" % (
+            expected_pkg_include,
+            cmd_str,
+        ),
+    )
     return analysistest.end(env)
 
 gentbl_json_label_td_file_analysis_test = analysistest.make(
@@ -104,6 +113,27 @@ def _emit_assert_notes_analysis_test_impl(ctx):
 
 emit_assert_notes_analysis_test = analysistest.make(
     _emit_assert_notes_analysis_test_impl,
+    attrs = {
+        "expect_flag": attr.bool(mandatory = True),
+    },
+)
+
+def _wrap_ssa_values_analysis_test_impl(ctx):
+    env = analysistest.begin(ctx)
+    actions = analysistest.target_actions(env)
+    compile_actions = [a for a in actions if a.mnemonic == "CloverCompile"]
+    asserts.equals(env, 1, len(compile_actions))
+    has_flag = "--wrap_ssa_values" in compile_actions[0].argv
+    asserts.equals(
+        env,
+        ctx.attr.expect_flag,
+        has_flag,
+        "Unexpected --wrap_ssa_values presence in %r" % (compile_actions[0].argv,),
+    )
+    return analysistest.end(env)
+
+wrap_ssa_values_analysis_test = analysistest.make(
+    _wrap_ssa_values_analysis_test_impl,
     attrs = {
         "expect_flag": attr.bool(mandatory = True),
     },
@@ -179,6 +209,7 @@ def build_defs_test_suite(name = "build_defs_test"):
         json_schema = ":e2e_ops.td.json",
         op_header = "clover/test/e2e_mlir_ops.h",
         tags = ["manual"],
+        wrap_ssa_values = True,
         deps = [
             ":e2e_helpers",
             ":e2e_prefixed_helpers",
@@ -200,6 +231,7 @@ def build_defs_test_suite(name = "build_defs_test"):
         json_schema = ":e2e_ops.td.json",
         op_header = "clover/test/e2e_mlir_ops.h",
         tags = ["manual"],
+        wrap_ssa_values = True,
         deps = [
             ":e2e_helpers",
             ":e2e_prefixed_helpers",
@@ -212,6 +244,34 @@ def build_defs_test_suite(name = "build_defs_test"):
         target_under_test = ":" + assert_notes_off_name + "_gen",
     )
 
+    wrap_ssa_values_on_test_name = name + "_wrap_ssa_values_on_test"
+    wrap_ssa_values_analysis_test(
+        name = wrap_ssa_values_on_test_name,
+        expect_flag = True,
+        target_under_test = ":" + assert_notes_on_name + "_gen",
+    )
+
+    wrap_ssa_values_off_name = name + "_wrap_ssa_values_off"
+    clover_verifier_library(
+        name = wrap_ssa_values_off_name,
+        testonly = True,
+        build_cc = False,
+        clover_src = "e2e_ops.clover",
+        json_schema = ":e2e_ops.td.json",
+        op_header = "clover/test/e2e_mlir_ops.h",
+        tags = ["manual"],
+        deps = [
+            ":e2e_helpers",
+            ":e2e_prefixed_helpers",
+        ],
+    )
+    wrap_ssa_values_off_test_name = name + "_wrap_ssa_values_off_test"
+    wrap_ssa_values_analysis_test(
+        name = wrap_ssa_values_off_test_name,
+        expect_flag = False,
+        target_under_test = ":" + wrap_ssa_values_off_name + "_gen",
+    )
+
     native.test_suite(
         name = name,
         tests = [
@@ -221,5 +281,7 @@ def build_defs_test_suite(name = "build_defs_test"):
             ":" + invalid_test_name,
             ":" + rel_label_test_name,
             ":" + valid_test_name,
+            ":" + wrap_ssa_values_off_test_name,
+            ":" + wrap_ssa_values_on_test_name,
         ],
     )

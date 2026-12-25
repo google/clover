@@ -54,6 +54,18 @@ def _snapshot_header_guard_test(ctx):
         snapshot_header_guard("//:top.h"),
     )
 
+    # Leading underscores are stripped to avoid reserved C++ identifiers.
+    asserts.equals(
+        env,
+        "PRIV_H_",
+        snapshot_header_guard("//:_priv.h"),
+    )
+    asserts.equals(
+        env,
+        "PKG__FOO_H_",
+        snapshot_header_guard("//_pkg:_foo.h"),
+    )
+
     return unittest.end(env)
 
 def _snapshot_workspace_path_test(ctx):

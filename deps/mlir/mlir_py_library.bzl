@@ -13,11 +13,7 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-"""Stages `@llvm-project//mlir/python` filegroups into `py_library` packages.
-
-Derived from Google's internal `third_party/py/mlir/symlink_files.bzl`,
-specialized to staging `@llvm-project//mlir/python` sources.
-"""
+"""Stages `@llvm-project//mlir/python` filegroups into `py_library` packages."""
 
 load("@rules_python//python:py_library.bzl", "py_library")
 

@@ -16,31 +16,16 @@
 """Format and assertion lowering helpers for the C++ emitter."""
 
 from collections.abc import Sequence
-import os
 from typing import Any
 
 from absl import logging
+from clover import emitter_common
 from clover import types as types_mod
 from clover.cpp_emitter import control_flow
 from clover.cpp_emitter import namespaces
 from clover.cpp_emitter import verbatim
 from mlir import ir
 from mlir.dialects import emitc
-
-_INVALID_FILENAMES = frozenset(('', '-', '<unknown>', '<string>'))
-
-
-def _extract_file_line_col(loc: Any) -> tuple[str, int, int] | None:
-  """Extracts `(basename, line, col)` from a `FileLineColLoc`, if valid."""
-  if isinstance(loc, ir.FileLineColLoc) or (
-      hasattr(loc, 'filename') and hasattr(loc, 'start_line')
-  ):
-    basename = os.path.basename(loc.filename)
-    line = loc.start_line
-    col = max(0, getattr(loc, 'start_col', 0))
-    if line > 0 and basename not in _INVALID_FILENAMES:
-      return (basename, line, col)
-  return None
 
 
 def extract_assert_note_info(
@@ -49,11 +34,7 @@ def extract_assert_note_info(
   """Extracts `(basename, line, col, snippet)` for an assert diagnostic note.
 
   `cloverc` attaches statement snippets as `loc("<snippet>"(<FileLineColLoc>))`.
-  When `loc` carries such a `NameLoc` (directly or through `FusedLoc` /
-  `CallSiteLoc`), returns `(basename, line, col, snippet)`. For plain
-  `FileLineColLoc`s without a snippet (e.g. assertions in imported modules),
-  returns `(basename, line, col, None)`. Returns `None` if no valid file
-  location is found.
+  Delegates to `emitter_common.extract_location_info`.
 
   Args:
     loc: The MLIR location attached to a `clover.assert_` op.
@@ -61,32 +42,7 @@ def extract_assert_note_info(
   Returns:
     `(basename, line, col, snippet)` or `None`.
   """
-  if loc is None:
-    return None
-  if isinstance(loc, ir.NameLoc):
-    child = loc.child_loc
-    file_loc = _extract_file_line_col(child)
-    if file_loc is not None:
-      return (*file_loc, loc.name_str or None)
-    return extract_assert_note_info(child)
-  if isinstance(loc, ir.FusedLoc):
-    fallback: tuple[str, int, int, str | None] | None = None
-    for sub in loc.locations:
-      res = extract_assert_note_info(sub)
-      if res is not None:
-        if res[3] is not None:
-          return res
-        if fallback is None:
-          fallback = res
-    return fallback
-  if isinstance(loc, ir.CallSiteLoc):
-    return extract_assert_note_info(loc.callee) or extract_assert_note_info(
-        loc.caller
-    )
-  file_loc = _extract_file_line_col(loc)
-  if file_loc is not None:
-    return (*file_loc, None)
-  return None
+  return emitter_common.extract_location_info(loc)
 
 
 def _emit_op_error_with_note(

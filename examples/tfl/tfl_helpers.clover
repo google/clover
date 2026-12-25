@@ -20,78 +20,80 @@ import clover
 PAD_PADDING_TYPES = [i32, i64]
 
 
-def is_1d_or_unranked(t: tensor) -> bool:
+def is_1d_or_unranked(t: value[tensor]) -> bool:
   """Returns true if `t` is unranked or 1-D (`TFL_OperandHasRank<n, 1>`)."""
-  return not clover.is_ranked(t) or len(t.shape) == 1
+  return not clover.is_ranked(t) or len(t.type.shape) == 1
 
 
-def is_2d_or_unranked(t: tensor) -> bool:
+def is_2d_or_unranked(t: value[tensor]) -> bool:
   """Returns true if `t` is unranked or 2-D (`TFL_OperandHasRank<n, 2>`)."""
-  return not clover.is_ranked(t) or len(t.shape) == 2
+  return not clover.is_ranked(t) or len(t.type.shape) == 2
 
 
-def is_at_most_1d_or_unranked(t: tensor) -> bool:
+def is_at_most_1d_or_unranked(t: value[tensor]) -> bool:
   """Returns true if `t` is unranked or at most 1-D.
 
   Mirrors `TFL_OperandHasRankAtMost<n, 1>`.
   """
-  return not clover.is_ranked(t) or len(t.shape) <= 1
+  return not clover.is_ranked(t) or len(t.type.shape) <= 1
 
 
-def is_at_most_5d_or_unranked(t: tensor) -> bool:
+def is_at_most_5d_or_unranked(t: value[tensor]) -> bool:
   """Returns true if `t` is unranked or at most 5-D.
 
   Mirrors `TFL_OperandHasRankAtMost<n, 5>`.
   """
-  return not clover.is_ranked(t) or len(t.shape) <= 5
+  return not clover.is_ranked(t) or len(t.type.shape) <= 5
 
 
-def is_scalar_or_unranked(t: tensor) -> bool:
+def is_scalar_or_unranked(t: value[tensor]) -> bool:
   """Returns true if `t` is unranked or 0-D (`TFL_0DTensorOf`)."""
-  return not clover.is_ranked(t) or len(t.shape) == 0
+  return not clover.is_ranked(t) or len(t.type.shape) == 0
 
 
-def length_at_most(t: tensor, limit: int) -> bool:
+def length_at_most(t: value[tensor], limit: int) -> bool:
   """Returns true if 1-D `t` is unranked or has at most `limit` elements (`DYNAMIC_DIM` passes)."""
-  return not clover.is_ranked(t) or t.shape[0] <= limit
+  return not clover.is_ranked(t) or t.type.shape[0] <= limit
 
 
-def lengths_compatible(a: tensor, b: tensor) -> bool:
+def lengths_compatible(a: value[tensor], b: value[tensor]) -> bool:
   """Returns true if 1-D `a` and `b` may have the same number of elements."""
   return (
       not clover.is_ranked(a)
       or not clover.is_ranked(b)
-      or clover.dims_compatible(a.shape[0], b.shape[0])
+      or clover.dims_compatible(a.type.shape[0], b.type.shape[0])
   )
 
 
-def pad_rank_equals_padding_dim(input_t: tensor, padding_t: tensor) -> bool:
+def pad_rank_equals_padding_dim(
+    input_t: value[tensor], padding_t: value[tensor]
+) -> bool:
   """Returns true if `input` rank equals `padding` dim 0 or `input` is unranked or `padding` is not static."""
   return (
       not clover.is_ranked(input_t)
       or not clover.has_static_shape(padding_t)
-      or len(padding_t.shape) == 0
-      or len(input_t.shape) == padding_t.shape[0]
+      or len(padding_t.type.shape) == 0
+      or len(input_t.type.shape) == padding_t.type.shape[0]
   )
 
 
-def padding_first_dim_at_most_5(padding_t: tensor) -> bool:
+def padding_first_dim_at_most_5(padding_t: value[tensor]) -> bool:
   """Returns true if `padding` dim 0 is at most 5 or unranked/dynamic."""
   return (
       not clover.is_ranked(padding_t)
-      or len(padding_t.shape) == 0
-      or clover.is_dynamic_dim(padding_t.shape[0])
-      or padding_t.shape[0] <= 5
+      or len(padding_t.type.shape) == 0
+      or clover.is_dynamic_dim(padding_t.type.shape[0])
+      or padding_t.type.shape[0] <= 5
   )
 
 
-def padding_second_dim_is_2(padding_t: tensor) -> bool:
+def padding_second_dim_is_2(padding_t: value[tensor]) -> bool:
   """Returns true if `padding` dim 1 is 2 or unranked/dynamic (from kernel Prepare)."""
   return (
       not clover.is_ranked(padding_t)
-      or len(padding_t.shape) < 2
-      or clover.is_dynamic_dim(padding_t.shape[1])
-      or padding_t.shape[1] == 2
+      or len(padding_t.type.shape) < 2
+      or clover.is_dynamic_dim(padding_t.type.shape[1])
+      or padding_t.type.shape[1] == 2
   )
 
 

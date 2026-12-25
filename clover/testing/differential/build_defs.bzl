@@ -21,6 +21,12 @@ load("@rules_python//python:py_binary.bzl", "py_binary")
 load("@rules_python//python:py_test.bzl", "py_test")
 load("@bazel_skylib//lib:paths.bzl", "paths")
 
+# Resolve macro-emitted labels relative to Clover's repository so callers in
+# external Bzlmod modules do not resolve them in the caller's repository.
+_ABSL_APP = Label("@abseil-py//absl:app")
+_DIFF_CORPUS_GEN_MAIN = Label(
+    "//clover/testing/differential:diff_corpus_gen_main",
+)
 _DIFF_HARNESS_HEADER_LABEL = Label(
     "//clover/testing/differential:diff_harness.h",
 )
@@ -28,15 +34,41 @@ _DIFF_HARNESS_HEADER = paths.join(
     _DIFF_HARNESS_HEADER_LABEL.package,
     _DIFF_HARNESS_HEADER_LABEL.name,
 )
+_DIFF_HARNESS_LIB = Label(
+    "//clover/testing/differential:diff_harness_lib",
+)
+_MLIR_REGISTER_EVERYTHING = Label(
+    "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
+)
+_MUTATION_RUNNER_LIB = Label(
+    "//clover/testing/differential:mutation_runner_lib",
+)
+_MUTATION_RUNNER_MAIN = Label(
+    "//clover/testing/differential:mutation_runner_main.py",
+)
+_Z3_HARNESS_MAIN_LIB = Label(
+    "//clover/testing/differential:z3_harness_main_lib",
+)
+_Z3_HARNESS_TEST_MAIN = Label(
+    "//clover/testing/differential:z3_harness_test_main.py",
+)
+
+def _append_unique_label(items, seen, label):
+    """Appends `label` to `items` if its resolved `Label` is not in `seen`."""
+    resolved = native.package_relative_label(label)
+    if resolved not in seen:
+        seen[resolved] = True
+        items.append(label)
 
 def resolve_verifier_targets(verifier_lib):
     """Returns `(mlir_target, verifier_hdr_path, verifier_dep)` for `verifier_lib`."""
     lbl = native.package_relative_label(verifier_lib)
-    if lbl.workspace_name == "" and lbl.package == native.package_name():
+    caller_repo = native.package_relative_label(":" + lbl.name).workspace_name
+    if lbl.workspace_name == caller_repo and lbl.package == native.package_name():
         mlir_target = ":" + lbl.name + ".clover.mlir"
         verifier_dep = ":" + lbl.name
     else:
-        repo_prefix = "@" + lbl.workspace_name if lbl.workspace_name else ""
+        repo_prefix = "" if lbl.workspace_name == caller_repo else "@@" + lbl.workspace_name
         pkg_prefix = repo_prefix + "//" + lbl.package
         mlir_target = pkg_prefix + ":" + lbl.name + ".clover.mlir"
         verifier_dep = pkg_prefix + ":" + lbl.name
@@ -59,6 +91,7 @@ def clover_differential_test(
         findings_doc = None,
         seed_corpus = [],
         diff_config = None,
+        runtime_constraints_header = None,
         corpus_gen_workers = 2,
         corpus_shards = 8,
         **kwargs):
@@ -84,6 +117,9 @@ def clover_differential_test(
         seed_corpus: Optional list of labels to hand-written JSONL seed corpus files.
         diff_config: Optional label of the dialect's `*_diff_config.json` with
             op-specific harness tuning (see `testing/differential/diff_config.py`).
+        runtime_constraints_header: Optional header path specializing
+            `clover::testing::RuntimeConstraintVerifier` for dialect runtime
+            constraint checks.
         corpus_gen_workers: Worker processes per corpus shard genrule. Kept
             small: the shards already run in parallel, each worker holds a Z3
             context, and remote build actions may be OOM-killed above 12 GiB.
@@ -108,7 +144,7 @@ def clover_differential_test(
 
     genrule_srcs = [mlir_target]
     genrule_cmd = [
-        "$(location //clover/testing/differential:diff_corpus_gen_main)",
+        "$(location %s)" % _DIFF_CORPUS_GEN_MAIN,
         "--clover_ir=$(location " + mlir_target + ")",
         "--ops=" + ",".join(ops),
         "--probe_budget=" + str(probe_budget),
@@ -132,6 +168,13 @@ def clover_differential_test(
     if diff_config != None:
         genrule_srcs.append(diff_config)
         genrule_cmd.append("--diff_config=$(location " + diff_config + ")")
+
+    if runtime_constraints_header != None:
+        genrule_cmd.append(
+            "'--runtime_constraints_header=" +
+            runtime_constraints_header.replace("'", "'\\''") +
+            "'",
+        )
 
     testonly = kwargs.get("testonly", True)
     tags = kwargs.get("tags", [])
@@ -160,7 +203,7 @@ def clover_differential_test(
             cmd = " ".join(shard_cmd),
             tags = tags,
             testonly = testonly,
-            tools = ["//clover/testing/differential:diff_corpus_gen_main"],
+            tools = [_DIFF_CORPUS_GEN_MAIN],
         )
 
     native.genrule(
@@ -184,7 +227,7 @@ def clover_differential_test(
         data = [":" + corpus_file],
         deps = [
             verifier_dep,
-            "//clover/testing/differential:diff_harness_lib",
+            _DIFF_HARNESS_LIB,
         ] + dialect_deps,
         **kwargs
     )
@@ -198,6 +241,7 @@ def clover_mutable_differential_binary(
         ops = ["*"],
         diff_config = None,
         findings_doc = None,
+        runtime_constraints_header = None,
         **kwargs):
     """Builds a codegen-only mutable differential `cc_binary` for `mutation_runner`.
 
@@ -216,6 +260,9 @@ def clover_mutable_differential_binary(
         ops: List of op names to include in the dispatch table.
         diff_config: Optional label of the dialect's `*_diff_config.json`.
         findings_doc: Optional label to `FINDINGS_<DIALECT>.md` document.
+        runtime_constraints_header: Optional header path specializing
+            `clover::testing::RuntimeConstraintVerifier` for dialect runtime
+            constraint checks.
         **kwargs: Rule attributes forwarded to `cc_binary`. `testonly` defaults
             to `True`.
     """
@@ -225,7 +272,7 @@ def clover_mutable_differential_binary(
     main_cc = name + "_main.cc"
     genrule_srcs = [mlir_target]
     genrule_cmd = [
-        "$(location //clover/testing/differential:diff_corpus_gen_main)",
+        "$(location %s)" % _DIFF_CORPUS_GEN_MAIN,
         "--clover_ir=$(location " + mlir_target + ")",
         "--ops=" + ",".join(ops),
         "--dialect_class=" + dialect_class,
@@ -241,6 +288,12 @@ def clover_mutable_differential_binary(
     if diff_config != None:
         genrule_srcs.append(diff_config)
         genrule_cmd.append("--diff_config=$(location " + diff_config + ")")
+    if runtime_constraints_header != None:
+        genrule_cmd.append(
+            "'--runtime_constraints_header=" +
+            runtime_constraints_header.replace("'", "'\\''") +
+            "'",
+        )
 
     testonly = kwargs.pop("testonly", True)
     tags = kwargs.get("tags", [])
@@ -255,7 +308,7 @@ def clover_mutable_differential_binary(
         cmd = " ".join(genrule_cmd),
         tags = tags,
         testonly = testonly,
-        tools = ["//clover/testing/differential:diff_corpus_gen_main"],
+        tools = [_DIFF_CORPUS_GEN_MAIN],
     )
 
     cc_binary(
@@ -267,7 +320,7 @@ def clover_mutable_differential_binary(
         ],
         deps = [
             verifier_dep,
-            "//clover/testing/differential:diff_harness_lib",
+            _DIFF_HARNESS_LIB,
         ] + dialect_deps,
         **kwargs
     )
@@ -318,31 +371,30 @@ def clover_mutation_runner(
         fail("clover_mutation_runner requires non-empty op_generic_binaries")
 
     args = []
-    data_seen = {
-        "//deps/mlir/_mlir_libs:_mlirRegisterEverything": True,
-    }
+    data = [_MLIR_REGISTER_EVERYTHING]
+    data_seen = {_MLIR_REGISTER_EVERYTHING: True}
 
     for ir_label, cpp_label in ir_to_cpp.items():
-        data_seen[ir_label] = True
-        data_seen[cpp_label] = True
+        _append_unique_label(data, data_seen, ir_label)
+        _append_unique_label(data, data_seen, cpp_label)
         args.append(
             "--ir_to_cpp=$(rootpath " + ir_label + ")=$(rootpath " + cpp_label + ")",
         )
 
     for corpus_label in corpus_files:
-        data_seen[corpus_label] = True
+        _append_unique_label(data, data_seen, corpus_label)
         args.append("--corpus_files=$(rootpath " + corpus_label + ")")
 
     for cfg_label in diff_configs:
-        data_seen[cfg_label] = True
+        _append_unique_label(data, data_seen, cfg_label)
         args.append("--diff_config=$(rootpath " + cfg_label + ")")
 
     for seed_label in seed_corpora:
-        data_seen[seed_label] = True
+        _append_unique_label(data, data_seen, seed_label)
         args.append("--seed_corpus=$(rootpath " + seed_label + ")")
 
     for op_or_glob, bin_label in op_generic_binaries.items():
-        data_seen[bin_label] = True
+        _append_unique_label(data, data_seen, bin_label)
         args.append(
             "--op_generic_binary=" + op_or_glob + "=$(rootpath " + bin_label + ")",
         )
@@ -350,33 +402,32 @@ def clover_mutation_runner(
     for op_or_glob, bin_or_list in op_handwritten_binaries.items():
         bin_labels = [bin_or_list] if type(bin_or_list) == "string" else bin_or_list
         for bin_label in bin_labels:
-            data_seen[bin_label] = True
+            _append_unique_label(data, data_seen, bin_label)
             args.append(
                 "--op_handwritten_binary=" + op_or_glob + "=$(rootpath " + bin_label + ")",
             )
 
     for extra_data in kwargs.pop("data", []):
-        data_seen[extra_data] = True
+        _append_unique_label(data, data_seen, extra_data)
 
     deps = [
-        "//clover/testing/differential:mutation_runner_lib",
-        "@abseil-py//absl:app",
+        _MUTATION_RUNNER_LIB,
+        _ABSL_APP,
     ]
+    deps_seen = {dep: True for dep in deps}
     for extra_dep in kwargs.pop("deps", []):
-        if extra_dep not in deps:
-            deps.append(extra_dep)
+        _append_unique_label(deps, deps_seen, extra_dep)
 
     args.extend(extra_args)
     args.extend(kwargs.pop("args", []))
     kwargs.setdefault("testonly", True)
 
-    main = "//clover/testing/differential:mutation_runner_main.py"
     py_binary(
         name = name,
-        srcs = [main],
-        main = main,
+        srcs = [_MUTATION_RUNNER_MAIN],
+        main = _MUTATION_RUNNER_MAIN,
         args = args,
-        data = data_seen.keys(),
+        data = data,
         deps = deps,
         **kwargs
     )
@@ -434,16 +485,15 @@ def clover_z3_test(
         args.append("--diff_config=$(location " + diff_config + ")")
         data.append(diff_config)
 
-    main = "//clover/testing/differential:z3_harness_test_main.py"
     py_test(
         name = name,
-        srcs = [main],
-        main = main,
+        srcs = [_Z3_HARNESS_TEST_MAIN],
+        main = _Z3_HARNESS_TEST_MAIN,
         args = args,
         data = data,
         deps = [
-            "//clover/testing/differential:z3_harness_main_lib",
-            "@abseil-py//absl:app",
+            _Z3_HARNESS_MAIN_LIB,
+            _ABSL_APP,
         ],
         **kwargs
     )

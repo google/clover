@@ -570,6 +570,154 @@ class BoundsTest(absltest.TestCase):
         active_rt.guards[0], z3.Or(tag_fn(rt_expr) == 1, tag_fn(rt_expr) == 2)
     )
 
+  def test_extract_tensor_list_rank_target_skips_scalar_value_sort(self):
+    opt_int_seq_dt = z3.Datatype('OptIntSeqScalarGuardTest')
+    opt_int_seq_dt.declare('none')
+    opt_int_seq_dt.declare('some', ('val', z3.SeqSort(z3.IntSort())))
+    opt_sort = opt_int_seq_dt.create()
+
+    shaped_dt = z3.Datatype('ShapedScalarGuardTest')
+    shaped_dt.declare('mk_shaped', ('member_shape', opt_sort))
+    shaped_sort = shaped_dt.create()
+    proxies.register_sort_members(
+        shaped_sort, {'shape': shaped_sort.member_shape}
+    )
+    shaped_type = types_mod.StructType(
+        'shaped',
+        {
+            'shape': types_mod.OptionalType(
+                types_mod.ListType(types_mod.IntegerType(64))
+            )
+        },
+    )
+    scalar_val_sort = z3_types.get_value_sort()
+    list_expr = z3.Const('scalar_list', z3.SeqSort(scalar_val_sort))
+
+    def get_scalar_sort(t: types_mod.Type):
+      if t == shaped_type:
+        return shaped_sort
+      if isinstance(t, types_mod.ValueType):
+        return scalar_val_sort
+      return opt_sort
+
+    target = z3_bounds.extract_tensor_list_rank_target(
+        'vs',
+        list_expr,
+        types_mod.ListType(types_mod.ValueType(types_mod.RuntimeType())),
+        get_or_create_sort_for_type=get_scalar_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: t,
+    )
+    self.assertIsNone(target)
+
+  def test_value_type_bounds_unwrapping_scalar_and_wrapped_shaped(self):
+    """Checks scalar ValueType skips bounds and wrapped shaped unwraps."""
+    shape_type = types_mod.OptionalType(
+        types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    )
+    opt_dt = z3.Datatype('OptShapeValBoundsTest')
+    opt_dt.declare('none')
+    opt_dt.declare('some', ('val', z3.SeqSort(z3.IntSort())))
+    opt_sort = opt_dt.create()
+
+    shaped_dt = z3.Datatype('ShapedValBoundsTest')
+    shaped_dt.declare('mk_shaped', ('member_shape', opt_sort))
+    shaped_sort = shaped_dt.create()
+    proxies.register_sort_members(
+        shaped_sort, {'shape': shaped_sort.member_shape}
+    )
+    shaped_type = types_mod.StructType('shaped', {'shape': shape_type})
+
+    val_shaped_dt = z3.Datatype(
+        f'{z3_types.VALUE_WRAPPER_PREFIX}shaped_bounds_test'
+    )
+    val_shaped_dt.declare(
+        f'{z3_types.VALUE_WRAPPER_CTOR_PREFIX}shaped_bounds_test',
+        ('inner', shaped_sort),
+    )
+    val_shaped_sort = val_shaped_dt.create()
+
+    val_shaped_type = types_mod.ValueType(types_mod.TypeRef('shaped'))
+
+    def get_sort(t: types_mod.Type):
+      if t == shape_type:
+        return opt_sort
+      if t == shaped_type:
+        return shaped_sort
+      if t == val_shaped_type:
+        return val_shaped_sort
+      if isinstance(t, types_mod.ValueType):
+        return z3_types.get_value_sort()
+      raise AssertionError(f'Unexpected type: {t}')
+
+    # Scalar `!clover.value<si32>` and `!clover.value<f32>` use `__clover_value`
+    # (not a Z3 int/seq), so they must return `kind='other'` with
+    # `key=None` and `bounded_expr=None`.
+    scalar_val = z3.Const('v_si32', z3_types.get_value_sort())
+    scalar_target = z3_bounds.extract_bound_target(
+        'v_si32',
+        scalar_val,
+        types_mod.ValueType(types_mod.IntegerType(32, signed=True)),
+        get_or_create_sort_for_type=get_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: t,
+    )
+    self.assertEqual(scalar_target.kind, 'other')
+    self.assertIsNone(scalar_target.key)
+    self.assertIsNone(scalar_target.bounded_expr)
+
+    float_inner_target = z3_bounds.extract_bound_target(
+        'v_float',
+        scalar_val,
+        types_mod.ValueType(types_mod.FloatType()),
+        get_or_create_sort_for_type=get_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: t,
+    )
+    self.assertEqual(float_inner_target.kind, 'other')
+    self.assertIsNone(float_inner_target.key)
+    self.assertIsNone(float_inner_target.bounded_expr)
+
+    # Wrapped `!clover.value<!clover.typeref<shaped>>` unwraps to `v.shape`.
+    wrapped_expr = z3.Const('v_s', val_shaped_sort)
+    wrapped_target = z3_bounds.extract_bound_target(
+        'v_s',
+        wrapped_expr,
+        types_mod.ValueType(types_mod.TypeRef('shaped')),
+        get_or_create_sort_for_type=get_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: (
+            shaped_type
+            if isinstance(t, types_mod.TypeRef) and t.name_val == 'shaped'
+            else t
+        ),
+    )
+    self.assertEqual(wrapped_target.kind, 'rank')
+    self.assertEqual(wrapped_target.key, 'len(v_s.shape)')
+
+    # `list[value[shaped]]` and `struct_element_member` unwrap value wrappers.
+    list_wrapped = z3.Const('vs_val', z3.SeqSort(val_shaped_sort))
+    list_target = z3_bounds.extract_tensor_list_rank_target(
+        'vs_val',
+        list_wrapped,
+        types_mod.ListType(types_mod.ValueType(types_mod.TypeRef('shaped'))),
+        get_or_create_sort_for_type=get_sort,
+        name_to_clover_type={'shaped': shaped_type},
+        resolve_clover_type=lambda t: (
+            shaped_type
+            if isinstance(t, types_mod.TypeRef) and t.name_val == 'shaped'
+            else t
+        ),
+    )
+    self.assertIsNotNone(list_target)
+    self.assertEqual(list_target.kind, 'tensor_list_rank')
+    self.assertEqual(list_target.key, 'len(vs_val.shape)')
+
+    guards, shape_seq = z3_bounds.struct_element_member(
+        wrapped_expr, shaped_type, 'shape', get_sort
+    )
+    self.assertLen(guards, 1)
+    self.assertTrue(z3.is_seq(shape_seq))
 
 if __name__ == '__main__':
   absltest.main()

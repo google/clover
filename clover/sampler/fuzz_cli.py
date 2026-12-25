@@ -27,6 +27,7 @@ import dataclasses
 import json
 import os
 import pathlib
+import sys
 from typing import Any
 
 from absl import app
@@ -157,10 +158,11 @@ def parse_fuzz_config(data: Any, where: str = "<config>") -> FuzzConfig:
 
 
 def resolve_path(path: str) -> str:
-  """Returns `path` if it exists on disk, else resolves it as a runfile."""
-  if os.path.isfile(path):
-    return path
-  return utils.get_resource_filename(path)
+  """Returns `path` if it exists on disk (or under `bazel run`), else runfiles."""
+  resolved = utils.resolve_cli_path(path)
+  if os.path.isfile(resolved):
+    return resolved
+  return utils.get_resource_filename(path, include_main_repo=True)
 
 
 def load_fuzz_config(path: str) -> FuzzConfig:
@@ -189,7 +191,8 @@ def define_fuzz_flags(
     fv: Flag registry to define the flags on.
 
   Returns:
-    `(clover_ir, config, num_invalid, num_valid, op, seed)` flag holders.
+    `(clover_ir, config, list_ops, num_invalid, num_valid, op, seed)` flag
+    holders.
   """
   clover_ir = flags.DEFINE_string(
       "clover_ir",
@@ -204,6 +207,13 @@ def define_fuzz_flags(
       default_config,
       "Optional path (filesystem or runfiles) to a fuzz config JSON with"
       " per-op rank caps and `mlir_bridge` shape knobs.",
+      flag_values=fv,
+  )
+  list_ops = flags.DEFINE_bool(
+      "list_ops",
+      False,
+      f"If true, list all verified {dialect_label} ops in --clover_ir and"
+      " exit.",
       flag_values=fv,
   )
   num_invalid = flags.DEFINE_integer(
@@ -224,7 +234,7 @@ def define_fuzz_flags(
       "op",
       None,
       f"Target {dialect_label} op (e.g. {op_example}).",
-      required=True,
+      required=False,
       flag_values=fv,
   )
   seed = flags.DEFINE_integer(
@@ -235,7 +245,22 @@ def define_fuzz_flags(
       " `sampler/DESIGN.md` §3.6).",
       flag_values=fv,
   )
-  return clover_ir, config, num_invalid, num_valid, op, seed
+  return clover_ir, config, list_ops, num_invalid, num_valid, op, seed
+
+
+def list_ops_output(clover_ir_text: str) -> str:
+  """Returns a sorted newline-separated list of ops in `clover_ir_text`."""
+  ctx = ir.Context()
+  clover_dialect.register_dialect(ctx)
+  ctx.load_all_available_dialects()
+  ctx.allow_unregistered_dialects = True
+  with ctx, ir.Location.unknown():
+    module = ir.Module.parse(clover_ir_text, ctx)
+    entries = []
+    for cand in sorted(divergence.find_all_op_names(module)):
+      meta = mlir_bridge.extract_struct_meta(module, cand)
+      entries.append(f"{meta.mlir_op_name} ({cand})")
+  return "\n".join(entries)
 
 
 def resolve_op(
@@ -363,20 +388,28 @@ def run_fuzz_cli(
 ) -> str:
   """Parses `argv` on an isolated `FlagValues` and returns rendered MLIR."""
   fv = flags.FlagValues()
-  clover_ir, config, num_invalid, num_valid, op, seed = define_fuzz_flags(
-      default_clover_ir=default_clover_ir,
-      default_config=default_config,
-      dialect_label=dialect_label,
-      op_example=op_example,
-      fv=fv,
+  clover_ir, config, list_ops, num_invalid, num_valid, op, seed = (
+      define_fuzz_flags(
+          default_clover_ir=default_clover_ir,
+          default_config=default_config,
+          dialect_label=dialect_label,
+          op_example=op_example,
+          fv=fv,
+      )
   )
   rest = fv(list(argv))
   if len(rest) > 1:
     raise app.UsageError(f"Unexpected positional arguments: {rest[1:]}")
+  if list_ops.value:
+    ir_path = pathlib.Path(resolve_path(clover_ir.value))
+    return list_ops_output(ir_path.read_text(encoding="utf-8"))
+  op_val = op.value
+  if not op_val:
+    raise app.UsageError("--op is required unless --list_ops is set.")
   return execute_fuzz(
       clover_ir.value,
       config.value,
-      op.value,
+      op_val,
       num_valid.value,
       num_invalid.value,
       seed.value,
@@ -392,20 +425,29 @@ def run_fuzz_main(
     op_example: str = "'dialect.op'",
 ) -> None:
   """Registers flags on the global `FLAGS` and runs `app.run`."""
-  clover_ir, config, num_invalid, num_valid, op, seed = define_fuzz_flags(
+  holders = define_fuzz_flags(
       default_clover_ir=default_clover_ir,
       default_config=default_config,
       dialect_label=dialect_label,
       op_example=op_example,
   )
+  clover_ir, config, list_ops, num_invalid, num_valid, op, seed = holders
+  utils.register_main_key_flags([h.name for h in holders], flags.FLAGS)
 
   def _main(argv: Sequence[str]) -> None:
     if len(argv) > 1:
       raise app.UsageError(f"Unexpected positional arguments: {argv[1:]}")
+    if list_ops.value:
+      ir_path = pathlib.Path(resolve_path(clover_ir.value))
+      print(list_ops_output(ir_path.read_text(encoding="utf-8")))
+      return
+    op_val = op.value
+    if not op_val:
+      raise app.UsageError("--op is required unless --list_ops is set.")
     output = execute_fuzz(
         clover_ir.value,
         config.value,
-        op.value,
+        op_val,
         num_valid.value,
         num_invalid.value,
         seed.value,
@@ -414,7 +456,11 @@ def run_fuzz_main(
     if output:
       print(output)
 
-  app.run(_main)
+  try:
+    app.run(_main)
+  except (OSError, ValueError, json.JSONDecodeError, ir.MLIRError) as e:
+    sys.stderr.write(f"error: {e}\n")
+    sys.exit(1)
 
 
 if __name__ == "__main__":
