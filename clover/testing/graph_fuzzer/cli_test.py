@@ -15,9 +15,12 @@
 
 """Unit tests for the dialect-agnostic `cli` flag and config layer."""
 
+import contextlib
+import io
 from unittest import mock
 
 from absl import app
+from absl import flags
 from absl.testing import absltest
 from absl.testing import flagsaver
 from clover.testing.graph_fuzzer import cli
@@ -145,6 +148,7 @@ class CliTest(absltest.TestCase):
         unique_mismatches_found=0,
         z3_unsat_fallbacks=0,
     )
+    buf = io.StringIO()
     with (
         mock.patch.object(
             runner, 'registered_dialects', return_value=('test',)
@@ -153,6 +157,7 @@ class CliTest(absltest.TestCase):
             runner, 'run_fuzz_loop', return_value=expected
         ) as mock_loop,
         flagsaver.flagsaver(dialect='test', num_graphs=1, seed=7),
+        contextlib.redirect_stdout(buf),
     ):
       result = cli.run_main(['prog'])
     self.assertIs(result, expected)
@@ -160,6 +165,9 @@ class CliTest(absltest.TestCase):
     called_cfg = mock_loop.call_args.args[0]
     self.assertEqual(called_cfg.dialect, 'test')
     self.assertEqual(called_cfg.seed, 7)
+    self.assertIn('seed=7', buf.getvalue())
+    self.assertIn('graphs_run', buf.getvalue())
+    self.assertIn('--num_graphs', flags.FLAGS.main_module_help())
 
 
 if __name__ == '__main__':

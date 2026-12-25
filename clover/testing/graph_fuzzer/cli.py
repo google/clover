@@ -20,6 +20,7 @@ import random
 
 from absl import app
 from absl import flags
+from clover import utils
 from clover.testing.graph_fuzzer import graph_generator
 from clover.testing.graph_fuzzer import runner
 from clover.testing.graph_fuzzer import z3_synthesizer
@@ -189,6 +190,30 @@ _SUBPROCESS_TIMEOUT_SECS = flags.DEFINE_float(
 )
 
 
+_CLI_FLAG_NAMES = (
+    'clover_mlir',
+    'dialect',
+    'duration_secs',
+    'extra_runner_args',
+    'max_dim',
+    'max_rank',
+    'max_tensor_size',
+    'negative_leaf_prob',
+    'num_graphs',
+    'num_workers',
+    'ops',
+    'ops_per_graph_max',
+    'ops_per_graph_min',
+    'report_dir',
+    'runner',
+    'save_interesting_mlir_dir',
+    'save_positive_rejections',
+    'seed',
+    'subprocess_timeout_secs',
+)
+utils.register_main_key_flags(_CLI_FLAG_NAMES, flags.FLAGS)
+
+
 # Exclusive upper bound for auto-generated random seeds (62 bits of entropy,
 # leaving ample signed 64-bit headroom for per-graph / per-slice offsets).
 DEFAULT_RANDOM_SEED_UPPER_BOUND = 1 << 62
@@ -291,10 +316,13 @@ def run_main(
   """
   if len(argv) > 1:
     raise app.UsageError(f'Unexpected positional arguments: {argv[1:]}')
-  config = build_run_config(
-      default_dialect=default_dialect,
-      repro_cmd_prefix=repro_cmd_prefix,
-  )
+  try:
+    config = build_run_config(
+        default_dialect=default_dialect,
+        repro_cmd_prefix=repro_cmd_prefix,
+    )
+  except ValueError as err:
+    raise app.UsageError(str(err)) from err
   registered = runner.registered_dialects()
   if not config.dialect or config.dialect not in registered:
     supported = ', '.join(registered) or '(none)'
@@ -302,4 +330,15 @@ def run_main(
         f'Unsupported --dialect={config.dialect!r}; registered dialects:'
         f' {supported}.'
     )
-  return runner.run_fuzz_loop(config, report_backend=report_backend)
+  print(
+      f'Clover graph fuzzer: dialect={config.dialect}'
+      f' runner={config.runner_name or "default"} seed={config.seed}'
+      f' num_workers={config.num_workers}',
+      flush=True,
+  )
+  try:
+    scoreboard = runner.run_fuzz_loop(config, report_backend=report_backend)
+  except ValueError as err:
+    raise app.UsageError(str(err)) from err
+  print(runner.format_scoreboard(scoreboard), flush=True)
+  return scoreboard

@@ -52,4 +52,41 @@ module {
     }
     return %r : si64
   }
+
+  // Constant and reflexive integer comparisons fold to `clover.literal`
+  // (avoiding tautological `v == v` after unrolling + CSE) and unlock dead
+  // `scf.if` branch elimination.
+  // CHECK-LABEL: func.func @fold_unrolled_compare_and_if(
+  // CHECK-NOT:    clover.compare
+  // CHECK-NOT:    scf.if
+  // CHECK:        return %arg0 : si64
+  func.func @fold_unrolled_compare_and_if(%a: si64, %b: si64) -> si64 {
+    %c0 = clover.literal 0 : si64 -> si64
+    %cmp = clover.compare %c0 eq %c0 : si64
+    %r = scf.if %cmp -> (si64) {
+      scf.yield %a : si64
+    } else {
+      scf.yield %b : si64
+    }
+    return %r : si64
+  }
+
+  // Non-constant reflexive integer comparison folds to `true`.
+  // CHECK-LABEL: func.func @fold_reflexive_int_compare(
+  // CHECK-NOT:    clover.compare
+  // CHECK:        %[[TRUE:.*]] = clover.literal true -> i1
+  // CHECK:        return %[[TRUE]] : i1
+  func.func @fold_reflexive_int_compare(%x: si64) -> i1 {
+    %cmp = clover.compare %x eq %x : si64
+    return %cmp : i1
+  }
+
+  // Reflexive float comparison must NOT fold because `NaN != NaN`.
+  // CHECK-LABEL: func.func @keep_reflexive_float_compare(
+  // CHECK:        %[[CMP:.*]] = clover.compare %arg0 eq %arg0 : f32
+  // CHECK:        return %[[CMP]] : i1
+  func.func @keep_reflexive_float_compare(%x: f32) -> i1 {
+    %cmp = clover.compare %x eq %x : f32
+    return %cmp : i1
+  }
 }

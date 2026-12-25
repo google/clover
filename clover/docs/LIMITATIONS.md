@@ -75,7 +75,7 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
     modeled as opaque `mlir::ShapedType`s (rendered as `memref<...>` by
     `mlir_bridge`), so subtype-specific attributes of custom shaped types can't
     be inspected directly. See
-    [DESIGN.md § Struct Type Hierarchy and Built-in `shaped` Supertype](DESIGN.md#8-struct-type-hierarchy-and-built-in-shaped-supertype).
+    [DESIGN.md § Struct Type Hierarchy and Built-in `shaped` Supertype](DESIGN.md#9-struct-type-hierarchy-and-built-in-shaped-supertype).
 *   **Quantized types aren't introspectable.** `clover.is_quantized_type(t)`
     recognizes any quantized type, but storage or expressed type, signedness,
     per-axis dimension, scale, and zero point can't be inspected yet, so checks
@@ -134,7 +134,7 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
 *   **Unbounded sequences can be slow.** If Z3 is slow or hits its resource
     limit on an op with sequence or tensor inputs, pass
     `--z3_bound='len(<seq>)=K'` (and `--z3_bound='len(<list>.shape)=R'` for
-    `list[tensor]` inputs) to bound their lengths. Under the hood, Clover
+    `list[value[tensor]]` inputs) to bound their lengths. Under the hood, Clover
     instantiates per-element domain constraints finitely whenever a sequence's
     length is bounded (via `--z3_bound`, a loop over the sequence, or an
     asserted linear length equality, whether at the top level or under a path
@@ -144,7 +144,9 @@ For full semantics, see [LANGUAGE.md](LANGUAGE.md). For design background, see
 
 ## Tooling
 
-*   **Generated code for dependents outside the project is a checked-in
-    snapshot.** Generated verifiers used by code outside the Clover project are
-    currently checked in as snapshots, guarded by drift tests, rather than
-    generated at build time.
+*   **Out-of-graph dependents use checked-in snapshots.** Projects built with
+    Bazel can generate verifiers directly at build time via
+    `clover_verifier_library`. Consumers outside Clover's build graph can check
+    in generated `.h`/`.cc` snapshots and guard them via `snapshot_hdr` and
+    `snapshot_src` on `clover_verifier_library` (which generates
+    `<name>_snapshot_test` and `<name>_update_snapshot` drift-check targets).

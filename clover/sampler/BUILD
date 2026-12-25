@@ -59,6 +59,7 @@ py_binary(
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
     ],
     main = "diverse_sampler_main.py",
+    visibility = ["//clover:users"],
     deps = [
         ":diverse_sampler_main_lib",
         "//deps/mlir:func_dialect",
@@ -76,8 +77,12 @@ py_library(
         ":schema",
         "@abseil-py//absl:app",
         "@abseil-py//absl/flags",
+        "//clover:clover_dialect_py",
+        "//clover:utils",
         "//clover/testing:mlir_bridge",
         "//clover/z3_emitter:bounds",
+        "//clover/z3_emitter:z3_emitter_lib",
+        "//deps/mlir:ir",
     ],
 )
 
@@ -106,6 +111,7 @@ py_binary(
         "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
     ],
     main = "fuzz_cli.py",
+    visibility = ["//clover:users"],
     deps = [
         ":fuzz_cli",
         "//deps/mlir:func_dialect",
@@ -278,6 +284,7 @@ py_library(
 py_library(
     name = "schema",
     srcs = ["schema.py"],
+    visibility = ["//clover:users"],
     deps = [
         "//clover:types",
         "//clover:utils",

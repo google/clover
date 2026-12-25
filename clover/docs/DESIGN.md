@@ -20,12 +20,13 @@ operates in two contexts:
 
 When an upstream verifier is wrong (it accepts invalid IR, rejects valid IR, or
 crashes instead of failing verification), Clover's verifier implements the
-correct constraint rather than reproducing the bug. Each such difference is
-commented at the check and cataloged in the dialect's `FINDINGS_*.md` doc. When
-a difference is due to a
-temporary Clover limitation rather than an upstream bug, it is commented at the
-check with `Differs from upstream (Clover limitation, not an upstream bug)` and
-a tracking bug reference. Upstream code is not changed as part of Clover work.
+correct constraint rather than reproducing the bug. Each intentional difference
+between Clover and an upstream verifier—whether an upstream bug or a deliberate
+dialect/Clover divergence—is annotated directly on the `assert` with a
+`# clover: <kind>(<DOC> #<N>)` pragma (see
+[LANGUAGE.md § Directives and Divergence Annotations](LANGUAGE.md#directives-and-divergence-annotations))
+and cataloged in the dialect's `FINDINGS_*.md` doc. Upstream code is not changed
+as part of Clover work.
 
 Generated C++17 verifiers (`verify_<dialect>_<Op>`) may be invoked directly on
 unverified operations (e.g., via `ParseUnverifiedOp` or a shadow-corpus test
@@ -117,7 +118,7 @@ checking and unwrapping:
     ```
 
     This evaluates whether an opaque runtime value is an instance of struct `S`
-    (representing Clover's `isinstance(x, S)`).
+    (representing Clover's `isinstance(x.type, S)`).
 
 *   **Unwrapping (Casting/Projection):**
 
@@ -128,9 +129,47 @@ checking and unwrapping:
     This function projects/casts a polymorphic `opaque_runtime_type` back to its
     concrete struct sort `S_Sort`.
 
-#### 4. Quantifier-Free Sort-Tag Equality
+#### 4. Why `TypeMetaSort` Stays Sequence-Free (`Value` Wrapper Sorts)
 
-By expressing `isinstance(x, S)` directly as `sort_tag(x) == ID_S`:
+`!clover.value<T>` distinguishes MLIR SSA values (`mlir::Value`) from
+compile-time attributes. In Z3, Clover intentionally uses **per-`T` wrapper
+datatypes** rather than adding `Tensor(shape, element_type)` /
+`Shaped(shape, element_type)` constructors directly into `TypeMetaSort`:
+
+*   **Scalar / non-shaped `Value<T>`:** wrapped in
+    `__clover_value(mk_value(type: TypeMetaSort))`, keeping SSA handles distinct
+    from bare `TypeMetaSort` terms while exposing `.type`.
+*   **`Value<tensor>`, `Value<shaped>`, `Value<runtime_type>`:** wrapped in
+    single-constructor datatypes (`__clover_value_tensor`,
+    `__clover_value_shaped`, `__clover_value_runtime_type`) holding the existing
+    struct or `opaque_runtime_type` sort in an `inner` field. This preserves
+    existing `__clover_subtag`, `beta_reduce_accessor`, sequence-bound, and
+    sampler machinery without duplicating it.
+
+Embedding `Optional<Seq<Int>>` inside `TypeMetaSort` would be conceptually
+uniform, **but** carries three real drawbacks:
+
+1.  **Z3 solver coupling:** `TypeMetaSort` is already recursive (`List`,
+    `Complex`, `Quantized`). Mixing `Seq<Int>` into a recursive datatype couples
+    Z3's sequence solver directly with datatype model construction everywhere
+    `TypeMetaSort` appears — including simple `element_type` comparisons — which
+    risks regressions and `rlimit` timeouts on complex ops.
+2.  **Nested-tensor blowup:** Unless extra domain constraints exclude
+    `is_Tensor`/`is_Shaped` on every `element_type` and scalar `Value`, the
+    recursive sort admits nonsensical types like `tensor<2x3xtensor<4xf32>>`.
+3.  **Element-type vs. value-type mismatch:** In MLIR,
+    `ShapedType::getElementType()` is strictly narrower than arbitrary
+    `mlir::Type`. Keeping `TypeMetaSort` small, sequence-free, and fast avoids
+    conflating element types with full shaped value types.
+
+*(If a single unified Z3 sort for all `mlir::Type` values is ever desired in
+the future, introduce a separate **non-recursive** `MlirType` datatype wrapping
+`TypeMetaSort` for scalars and `Shaped(shape, element_type, subtag)` for shaped
+types, keeping `TypeMetaSort` itself sequence-free.)*
+
+#### 5. Quantifier-Free Sort-Tag Equality
+
+By expressing `isinstance(x.type, S)` directly as `sort_tag(x) == ID_S`:
 
 $$
 \text{is\_S}(x) \equiv (\text{sort\_tag}(x) = \text{ID\_S})
@@ -151,7 +190,7 @@ into the Z3 solver:
     E-matching instantiation overhead and prevents spurious `unknown` solver
     results.
 
-#### 5. Concrete Example: TypePropagation
+#### 6. Concrete Example: TypePropagation
 
 Let's look at a concrete example from `TypePropagation` in
 `cloverc/test/ops_valid.clover`.
@@ -166,8 +205,8 @@ In the Clover DSL, this is written as:
 ```python
 class TypePropagation(clover.Verifier, clover.CompareOp):
   def verify(self):
-    assert isinstance(self.lhs, tensor), "lhs must be a tensor"
-    assert isinstance(self.lhs.element_type, float), "lhs element type must be float"
+    assert isinstance(self.lhs.type, tensor), "lhs must be a tensor"
+    assert isinstance(self.lhs.type.element_type, float), "lhs element type must be float"
 ```
 
 #### Clover IR Representation
@@ -176,15 +215,17 @@ When lowered to Clover IR, the type-checking and narrowed member access look
 like:
 
 ```mlir
-// 1. Dynamic type-check (`isinstance(self.lhs, tensor)`)
-%lhs1 = "clover.get_instance_member"(%arg0) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.runtime_type
+// 1. Dynamic type-check (`isinstance(self.lhs.type, tensor)`)
+%lhs1 = "clover.get_instance_member"(%arg0) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.value<!clover.runtime_type>
+%lhs1_type = "clover.get_instance_member"(%lhs1) {member_name = "type"} : (!clover.value<!clover.runtime_type>) -> !clover.clover_type<TYPE_META>
 %tensor = "clover.get_global_symbol"() {name = @tensor} : () -> !clover.clover_type<TYPE_META>
-%is_tensor = "clover.call"(%lhs1, %tensor) {callee = @isinstance} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+%is_tensor = "clover.call"(%lhs1_type, %tensor) {callee = @isinstance} : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
 "clover.assert_"(%is_tensor, %msg0) : (i1, !clover.string) -> ()
 
-// 2. Narrowed member access (`self.lhs.element_type`)
-%lhs2 = "clover.get_instance_member"(%arg0) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.typeref<tensor>
-%elem = "clover.get_instance_member"(%lhs2) {member_name = "element_type"} : (!clover.typeref<tensor>) -> !clover.clover_type<TYPE_META>
+// 2. Narrowed member access (`self.lhs.type.element_type`)
+%lhs2 = "clover.get_instance_member"(%arg0) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.value<!clover.typeref<tensor>>
+%lhs2_type = "clover.get_instance_member"(%lhs2) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+%elem = "clover.get_instance_member"(%lhs2_type) {member_name = "element_type"} : (!clover.clover_type<TYPE_META>) -> !clover.clover_type<TYPE_META>
 ```
 
 #### Generated Z3 SMT-LIB2
@@ -192,8 +233,9 @@ like:
 The Z3 Emitter translates the IR instructions into Z3 terms using the sort
 helpers:
 
-1.  **Type Check (`isinstance`):** The check `"clover.call"(%lhs1, %tensor)
-    {callee = @isinstance}` is emitted as:
+1.  **Type Check (`isinstance`):** The check `"clover.call"(%lhs1_type,
+    %tensor) {callee = @isinstance}` unwraps `__clover_value_runtime_type` to
+    its inner `opaque_runtime_type` and is emitted as:
 
     ```lisp
     (declare-const lhs_val opaque_runtime_type)
@@ -201,9 +243,10 @@ helpers:
     ```
 
 2.  **Narrowed Member Access (`clover.get_instance_member`):** To access the
-    fields of `tensor` (such as `element_type`), Z3 unwraps the polymorphic
-    `opaque_runtime_type` to the concrete `tensor` sort when translating the
-    narrowed `!clover.typeref<tensor>` result:
+    fields of `tensor` (such as `element_type` via `%lhs2_type`), Z3 unwraps
+    `__clover_value_runtime_type` / `opaque_runtime_type` to the concrete
+    `tensor` sort (wrapped in `__clover_value_tensor`) when translating the
+    narrowed `!clover.value<!clover.typeref<tensor>>` result:
 
     ```lisp
     (declare-const refined tensor)
@@ -212,14 +255,14 @@ helpers:
 
 3.  **Field Access:** Once unwrapped to `tensor`, Z3 accesses the
     `element_type` field via its `member_`-prefixed `Datatype` accessor
-    (`member_element_type`, see §1.7 below), returning the `TypeMeta` sort:
+    (`member_element_type`, see §1.8 below), returning the `TypeMeta` sort:
 
     ```lisp
     (declare-const elem_type TypeMeta)
     (assert (= elem_type (member_element_type refined)))
     ```
 
-#### 6. Alternative: Modeling Duck Typing in Z3
+#### 7. Alternative: Modeling Duck Typing in Z3
 
 In nominal typing, a value's type is determined by its explicit type tag (like
 the `is_S` predicate in the previous sections). In contrast, duck typing
@@ -316,7 +359,7 @@ introduce significant challenges:
     significantly slower for the solver to resolve than comparing nominal type
     tag integer representations or single uninterpreted type predicates.
 
-#### 7. Dynamic Member Proxies and Unified Helpers
+#### 8. Dynamic Member Proxies and Unified Helpers
 
 To provide a clean, idiomatic Python interface for accessing struct fields and
 enum constants in the Z3 Emitter, we employ the Dynamic Proxy pattern. These
@@ -384,7 +427,7 @@ their creation. This eliminates the need for intermediate helper classes and
 lookup dictionaries, allowing direct access to the helper functions from any
 reference to the sort.
 
-#### 8. Struct Type Hierarchy and Built-in `shaped` Supertype
+#### 9. Struct Type Hierarchy and Built-in `shaped` Supertype
 
 ##### Motivation
 
@@ -392,9 +435,11 @@ Many MLIR operations constrain operands or results to `mlir::ShapedType` (or
 unions combining `mlir::TensorType` with other shaped types such as `memref` or
 dialect-defined quantized tensor types). Modeling those members as `tensor`
 wrongly rejects non-tensor shaped values (`llvm::isa<mlir::TensorType>`), while
-falling back to untyped `!clover.runtime_type` (`Any`) sacrifices static type
-checking, forces repetitive `isinstance` boilerplate, and blocks shared helpers
-such as `clover.is_ranked` from accepting both tensors and other shaped values.
+falling back to untyped `!clover.value<!clover.runtime_type>` (distinct from
+`value[Any]`, which lowers to `!clover.value<!clover.clover_type<ANY>>`)
+sacrifices static type checking, forces repetitive `isinstance` boilerplate, and
+blocks shared helpers such as `clover.is_ranked` from accepting both tensors and
+other shaped values.
 
 ##### Current State: Built-in `shaped` Supertype and Single-Level Hierarchy
 
@@ -408,15 +453,18 @@ written `tensor <: shaped`.
         `StructType.transitive_members()` resolves inherited fields, and
         `StructType.is_subtype_of(...)` / `has_ancestor(...)` drive assignment
         checks, helper-call argument matching, and flow-sensitive `isinstance`
-        narrowing (`narrowing.py`); struct-hierarchy LUB in `compute_lub` is a
-        planned follow-up.
-    *   `tensor` inherits `.shape`, `.element_type`, and `.type` from `shaped`.
-        Widening a `tensor` to `shaped` or narrowing a `shaped` value to
-        `tensor` after `isinstance(x, tensor)` lowers to `clover.cast`.
+        narrowing (`narrowing.py`), and `compute_lub` (`_lub_struct_type`)
+        handles struct-hierarchy joins.
+    *   `tensor` inherits `.shape` and `.element_type` from `shaped` (accessed
+        via `.type.shape` and `.type.element_type` on SSA `value[...]` values,
+        which expose `.type: type_meta`). Widening a `value[tensor]` to
+        `value[shaped]` or narrowing a `value[shaped]` value to `value[tensor]`
+        after `isinstance(x.type, tensor)` lowers to `clover.cast`.
     *   Built-in stdlib shape helpers (`clover.is_ranked`,
         `clover.has_static_shape`, `clover.ranks_match_or_unranked`, and
-        `clover.tensor_has_rank_or_is_unranked`) take `shaped` so they apply
-        uniformly to `tensor` and non-tensor `shaped` values.
+        `clover.tensor_has_rank_or_is_unranked`) take `value[shaped]` so they
+        apply uniformly to `value[tensor]` and non-tensor `value[shaped]`
+        values.
 *   **C++ Emitter (`cpp_emitter`)**:
     *   Built-in value structs map to MLIR C++ type interfaces via
         `namespaces.BUILTIN_VALUE_STRUCT_MLIR_TYPES` (`shaped` ->
@@ -446,10 +494,11 @@ written `tensor <: shaped`.
     *   **Active-supertype scoping**: `domain.analyze_struct_hierarchy`
         pre-scans the module to record which supertypes are actively targeted as
         runtime values (`runtime_supertype_targets`, e.g. via
-        `isinstance(..., shaped)`, `RuntimeType -> shaped` casts, or direct
-        `shaped` parameters/members). Specs that only pass `tensor` values into
-        widened helpers (`clover.is_ranked(t: shaped)`) do not activate `shaped`
-        on `opaque_runtime_type`, preserving single-variant schemas for
+        `isinstance(x.type, shaped)`, `value[runtime_type] -> value[shaped]`
+        casts, or direct `value[shaped]` parameters/members). Specs that only
+        pass `value[tensor]` values into widened helpers
+        (`clover.is_ranked(t: value[shaped])`) do not activate `shaped` on
+        `opaque_runtime_type`, preserving single-variant schemas for
         `tensor`-only verifiers.
     *   **Sampler and MLIR bridge**: When `shaped` is active, the sampler emits
         variables covering both `tensor` and non-tensor `shaped` variants, and
@@ -645,10 +694,11 @@ explicit evaluation-time upper bounds via `bounds: Mapping[str, int] | None` on
     *   `len(<path>)` bounds `z3.Length(...)` for sequence lengths and tensor
         ranks, where `<path>` is `[self.]<name>(.<member>)*` (for example,
         `len(input.shape)` for a tensor's rank or `len(block_size)` for a
-        sequence attribute's length). Loops over `t.shape`, `t.shape[a:b]`, or
-        `range(len(t.shape))` trace to `len(<operand>.shape)`. When `<operand>`
-        or `<operand>.shape` is optional, the bound is guarded by `is_some(...)`
-        (and `tensor_sort.is_fn(...)` for `!clover.runtime_type`).
+        sequence attribute's length). Loops over `t.type.shape`,
+        `t.type.shape[a:b]`, or `range(len(t.type.shape))` trace to
+        `len(<operand>.shape)`. When `<operand>` or `<operand>.type.shape` is
+        optional, the bound is guarded by `is_some(...)` (and
+        `tensor_sort.is_fn(...)` for `!clover.value<!clover.runtime_type>`).
     *   `max(<path>)` bounds every element of an integer sequence or tensor
         shape (`seq[i] <= K` for `0 <= i < len(seq)`), where `<path>` is a
         tensor shape (`max(input.shape)`) or an integer sequence attribute
@@ -667,10 +717,10 @@ explicit evaluation-time upper bounds via `bounds: Mapping[str, int] | None` on
         input (such as loops depending on multiple inputs, sequence elements
         `seq[i]`, enclosing or prior loop values detected via a backward walk
         along MLIR def-use chains in `depends_on_enclosing_loop`, or expressions
-        like `range(len(x.shape) + 1)` or `range(2 * n)`). Inner loops bounded
-        by an enclosing loop's induction variable reuse the outer loop's input
-        key when `0 <= i < ub_outer` implies `trip_count <= K`, falling back to
-        `<stem>:<line>` only when not implied.
+        like `range(len(x.type.shape) + 1)` or `range(2 * n)`). Inner loops
+        bounded by an enclosing loop's induction variable reuse the outer loop's
+        input key when `0 <= i < ub_outer` implies `trip_count <= K`, falling
+        back to `<stem>:<line>` only when not implied.
     *   An optional leading `self.` is accepted and stripped during
         canonicalization (`len(self.input.shape)` canonicalizes to
         `len(input.shape)`). Keys are parsed with `ast.parse(..., mode='eval')`
@@ -766,10 +816,10 @@ bounds address:
     the search space is visible in the caller's code.
 
 For loop bounds, prefer letting the loop share an input key, e.g. a loop over
-`t.shape` reuses `len(t.shape)`. A single value then caps both the input and the
-unrolling. Location keys (`prelu:42`) go stale when the `.clover` file is
-edited. A stale key fails loudly as unknown, but checked-in tests are easier to
-maintain with input keys.
+`t.type.shape` reuses `len(t.shape)`. A single value then caps both the input
+and the unrolling. Location keys (`prelu:42`) go stale when the `.clover` file
+is edited. A stale key fails loudly as unknown, but checked-in tests are easier
+to maintain with input keys.
 
 #### Choosing values
 
@@ -868,9 +918,9 @@ compile time (`comptime`) or is a runtime-valued sequence:
 #### Compile-Time (`comptime`) Lists: Disjunction Unrolling
 
 When the RHS is a list literal (`x in [1, 2, 3]`), a local variable bound to a
-`clover.list`, a module-level constant list (`t.element_type in
-TRANSPOSE_TYPES`), or a class-level constant list (`self.input.element_type in
-self.ALLOWED_TYPES`), `cloverc` unrolls the membership check into
+`clover.list`, a module-level constant list (`t.type.element_type in
+TRANSPOSE_TYPES`), or a class-level constant list (`self.input.type.element_type
+in self.ALLOWED_TYPES`), `cloverc` unrolls the membership check into
 `clover.compare` (`EQ`, `pred = 0 : i32`) operations joined by `clover.binop`
 (`LOGICAL_OR`, wrapped in `clover.unaryop{NOT}` for `not in`).
 
@@ -896,10 +946,10 @@ values never cross function boundaries.
 
 #### Runtime Sequences (`clover.contains`)
 
-When the RHS is a runtime-valued sequence (such as a tensor's `t.shape` or a
-function parameter of type `list[T]`, e.g., `DYNAMIC_DIM not in t.shape`),
-`cloverc` emits a `clover.contains` operation (wrapped in `clover.unaryop{NOT}`
-for `not in`):
+When the RHS is a runtime-valued sequence (such as a tensor's `t.type.shape` or
+a function parameter of type `list[T]`, e.g., `DYNAMIC_DIM not in
+t.type.shape`), `cloverc` emits a `clover.contains` operation (wrapped in
+`clover.unaryop{NOT}` for `not in`):
 
 ```mlir
 %has_dyn = "clover.contains"(%shape, %dyn) : (!clover.list<si64>, si64) -> i1
@@ -956,20 +1006,26 @@ shapes several workarounds in `json_extractor.py` and `cpp_emitter_lib.py`:
         ensures that the C++ and Z3 backends verify the exact same assertions
         and leaves negative/invalid sample generation (by negating verifier
         assertions) straightforward.
-    *   Tensor operand/result constraints (`TensorOf`, `RankedTensorOf`,
-        `UnrankedTensorOf`, or records with `cppClassName` / `cppType` in
-        `::mlir::TensorType`, `::mlir::RankedTensorType`,
-        `::mlir::UnrankedTensorType`) resolve structurally to `tensor`
-        (`!clover.typeref<tensor>`), with `cpp_emitter` emitting a prologue
-        `llvm::isa<mlir::TensorType>` guard on unverified IR and `z3_emitter`
-        generating `tensor`-sorted struct fields directly. Union constraints
-        (`AnyTypeOf`, for example, `TFL_TensorOfOrNone` in TensorFlow Lite) and
-        general shaped constraints (`AnyShaped`, `ShapedType`, or records with
-        `cppClassName` / `cppType` equal to `::mlir::ShapedType`) currently fall
-        back to `!clover.runtime_type` (`Any`) and are narrowed in verifiers via
-        `isinstance(..., shaped)` (direct schema-level extraction of `AnyShaped`
-        / `::mlir::ShapedType` to `!clover.typeref<shaped>` in `json_extractor`
-        is planned as a follow-up).
+    *   All SSA operand/result constraints are wrapped in `!clover.value<T>`
+        (`ValueType`), keeping runtime SSA values distinct from compile-time
+        attributes. Tensor operand/result constraints (`TensorOf`,
+        `RankedTensorOf`, `UnrankedTensorOf`, or records with `cppClassName` /
+        `cppType` in `::mlir::TensorType`, `::mlir::RankedTensorType`,
+        `::mlir::UnrankedTensorType`) resolve structurally to `value[tensor]`
+        (`!clover.value<!clover.typeref<tensor>>`), with `cpp_emitter` emitting
+        a prologue `llvm::isa<mlir::TensorType>` guard on unverified IR and
+        `z3_emitter` generating `__clover_value_tensor`-wrapped `tensor` struct
+        fields directly. Scalar/typed SSA operand/result constraints resolve to
+        `!clover.value<i1>`, `!clover.value<!clover.string>`,
+        `!clover.value<si32>`, etc. Union constraints (`AnyTypeOf`, for example,
+        `TFL_TensorOfOrNone` in TensorFlow Lite) and general shaped constraints
+        (`AnyShaped`, `ShapedType`, or records with `cppClassName` / `cppType`
+        equal to `::mlir::ShapedType`) currently fall back to
+        `!clover.value<!clover.runtime_type>` and are narrowed in verifiers via
+        `isinstance(x.type, shaped)` (direct schema-level extraction of
+        `AnyShaped` / `::mlir::ShapedType` to
+        `!clover.value<!clover.typeref<shaped>>` in `json_extractor` is planned
+        as a follow-up).
     *   Scalar integer/float attributes (`I32Attr`, `F32Attr`) point via
         `valueType.def` to a `BuildableType` record carrying `bitwidth` and
         signedness superclasses (`I`, `SI`, `UI`, `F`).
@@ -1049,8 +1105,8 @@ shapes several workarounds in `json_extractor.py` and `cpp_emitter_lib.py`:
     (`cpp_type` on `clover.declare_struct`):**
     *   Multiple distinct ODS attribute definitions with different C++ getter
         return types (`I32ElementsAttr` -> `::mlir::DenseIntElementsAttr`,
-        `TEST_PaddingAmountAttr` -> `::mlir::ElementsAttr`, and in the future
-        `DenseI32ArrayAttr` -> `::llvm::ArrayRef<int32_t>`) collapse onto a
+        `TEST_PaddingAmountAttr` -> `::mlir::ElementsAttr`, and
+        `DenseI32ArrayAttr` -> `::mlir::DenseI32ArrayAttr`) collapse onto a
         single Clover semantic type (`!clover.list<i32>`). Because that mapping
         is many-to-one, `cpp_emitter` cannot statically invert `!clover.list<T>`
         back to a single MLIR C++ class without `json_extractor` recording
@@ -1086,14 +1142,12 @@ Two MLIR-aware alternatives can replace raw `--dump-json` scraping:
     directly provides the structure `json_extractor.py` currently reconstructs
     by hand:
 
-    <!-- mdformat off(reason: preserve standard GFM table rendering) -->
     | Current workaround in `json_extractor.py` | `libMLIRTableGen` C++ API that replaces it |
     | :---------------------------------------- | :----------------------------------------- |
     | Separating operands from attributes in `arguments` | `Operator::getNumOperands()`, `getNumNativeAttributes()` |
     | Peeling `OptionalAttr` / `DefaultValuedAttr` / `ConfinedAttr` wrappers | `Attribute::getBaseAttr()`, `isOptional()` |
     | Plumbing `cpp_type` for getters | `Attribute::getReturnType()` |
     | Stripping the dialect prefix (`key[len(DIALECT_PREFIX_):]`) | `Operator::getCppClassName()` |
-    <!-- mdformat on -->
 
 2.  **`tblgen-to-irdl`
     (`llvm-project/mlir/tools/tblgen-to-irdl`):** Converts ODS
@@ -1104,9 +1158,10 @@ Two MLIR-aware alternatives can replace raw `--dump-json` scraping:
 
 ### 3. Runtime Loops and Boolean Reductions (`scf.for`)
 
-When a `for` loop iterates over a runtime-valued sequence (`for d in t.shape:`)
-or a runtime `range(...)` (`for i in range(len(self.alpha.shape)):`), `cloverc`
-lowers it to a structured `scf.for` operation rather than unrolling in place:
+When a `for` loop iterates over a runtime-valued sequence (`for d in
+t.type.shape:`) or a runtime `range(...)` (`for i in
+range(len(self.alpha.type.shape)):`), `cloverc` lowers it to a structured
+`scf.for` operation rather than unrolling in place:
 
 *   **Signless `i64` bounds and element extraction:** `scf.for` uses signless
     `i64` bounds (`[lb, ub)` with a positive compile-time constant `step`;
@@ -1154,32 +1209,31 @@ these checks, Clover verifiers accept invalid IR that upstream rejects, leading
 to comparison mode mismatches.
 
 To achieve upstream verifier parity while preserving modularity, Clover
-introduces an explicit, opt-in built-in: `clover.constant_int(x: tensor) ->
-optional[int]` in the standard library (`lib/stdlib.clover`).
+introduces an explicit, opt-in built-in: `clover.constant_int(x: value[tensor])
+-> optional[int]` in the standard library (`lib/stdlib.clover`).
 
-*   **Frontend (`cloverc`)**: Declared as a built-in function taking a `tensor`
-    struct and returning an `optional[int]`. When called, `cloverc` emits
-    `clover.call @constant_int(%x)`. Subsequent `is not None` checks narrow the
-    result type from `OptionalType(DEFAULT_INT_TYPE)` to `DEFAULT_INT_TYPE`
-    (`int`).
-*   **C++ Lowering (`cpp_emitter`)**: Lowers to:
-
-    ```cpp
-    std::optional<int64_t> v1 = {};
-    {
-      mlir::DenseIntElementsAttr attr;
-      if (mlir::matchPattern(v0, mlir::m_Constant(&attr)) && attr.isSplat()) {
-        v1 = attr.getSplatValue<llvm::APInt>().getSExtValue();
-      }
-    }
-    ```
+*   **Frontend (`cloverc`)**: Declared as a built-in function taking a
+    `value[tensor]` and returning an `optional[int]`. When called, `cloverc`
+    emits `clover.call @constant_int(%x)`. Subsequent `is not None` checks
+    narrow the result type from `OptionalType(DEFAULT_INT_TYPE)` to
+    `DEFAULT_INT_TYPE` (`int`).
+*   **C++ Lowering (`cpp_emitter`)**: Checks
+    `mlir::matchPattern(v0, mlir::m_Constant(&attr)) && attr.isSplat()` and
+    requires `attr.getType().tryGetNumElements()` to be present and `> 0`
+    (rejecting both 0-element and overflowing-shape splats before calling
+    `getSplatValue<llvm::APInt>()`). Then requires `splat.getBitWidth() > 0` and
+    unsigned `splat.getActiveBits() <= 63` (zero-extended via `getZExtValue()`)
+    or signed/signless `splat.getBitWidth() <= 64 || splat.getSignificantBits()
+    <= 64` (sign-extended via `getSExtValue()`; `index` is treated as signed
+    64-bit) before assigning `std::optional<int64_t>` (otherwise staying
+    `std::nullopt`).
 
     The pattern matching is enclosed in an inner C++ block to prevent identifier
     collisions on `attr` across multiple call sites within the same verifier
     function. The module emission conditionally includes
     `llvm-project/mlir/include/mlir/IR/Matchers.h` only when
-    `constant_int` is referenced, preventing unnecessary header churn in
-    pre-existing verifiers.
+    `constant_int` or `constant_ints` is referenced, preventing unnecessary
+    header churn in pre-existing verifiers.
 *   **Z3 Lowering (`z3_emitter`)**: Introduces a fresh unconstrained
     `OptionalType(DEFAULT_INT_TYPE)` input variable per operand call site.
     Multiple calls on the same operand share the same variable (via
@@ -1188,14 +1242,20 @@ optional[int]` in the standard library (`lib/stdlib.clover`).
     absent (`none`) outcomes are satisfiable, and diversity steering ensures
     both branches are exercised during fuzz test generation.
 
-`clover.constant_ints(x: tensor) -> optional[list[int]]` is the list variant
-(e.g. for `StridedSliceOp`'s `strides` or `PadOp`'s 2-D `[rank, 2]` `paddings`):
+`clover.constant_ints(x: value[tensor]) -> optional[list[int]]` is the list
+variant (e.g. for `StridedSliceOp`'s `strides` or `PadOp`'s 2-D `[rank, 2]`
+`paddings`):
 
 *   **C++ Lowering**: Matches `m_Constant(&attr)` at any rank (expanding splats)
-    and copies `attr.getValues<llvm::APInt>()` in row-major order into
-    `std::optional<std::vector<int64_t>>`, zero-extending unsigned integer types
-    (`ui64` above `INT64_MAX` wraps negative via `static_cast<int64_t>`) and
-    sign-extending others. Because `m_Constant` does not check rank, an unranked
+    after checking `attr.getType().tryGetNumElements()` is present and in
+    `[0, 4096]` (`kMaxConstantIntsElements`), reserving the output vector and
+    copying `attr.getValues<llvm::APInt>()` in row-major order into
+    `std::optional<std::vector<int64_t>>`. Unsigned types use `getZExtValue()`
+    (bailing out to `std::nullopt` if `getActiveBits() > 63`) and
+    signed/signless types use `getSExtValue()` (bailing out on 0-bit types or
+    `getBitWidth() > 64 && getSignificantBits() > 64`); overflowing shape
+    products and `> 4096`-element tensors also bail out cleanly to
+    `std::nullopt`. Because `m_Constant` does not check rank, an unranked
     operand (`tensor<*xi32>`) backed by an N-D constant returns its flattened
     elements rather than `None`, matching upstream C++ verifiers.
 *   **Z3 Lowering**: Allocates a shared `optional[list[int]]` input per operand
@@ -1363,6 +1423,114 @@ managed by Bazel build rules and resolved at compile time.
     statements (such as `assert`, `if`, or `for`). Verifier classes must reside
     in root verifier source files compiled by `clover_verifier_library`,
     ensuring libraries remain pure collections of functions and constants.
+
+--------------------------------------------------------------------------------
+
+## C++ Emitter
+
+`cpp_emitter/` compiles Clover IR into standalone C++17 op verifiers via
+MLIR's `emitc` dialect and `mlir-translate --mlir-to-cpp`.
+
+### 1. Two-Stage EmitC Pipeline
+
+1.  **Clover IR to EmitC (`cpp_emitter_lib.py`):** `emit_cpp` resolves target
+    and helper namespaces, analyzes fallible helpers, emits `#include`
+    directives, and translates each helper and verifier `func.func` through
+    `CppEmitter`'s `@register_visitor` dispatchers in `cpp_emitter_lib.py`
+    (delegating to sibling helper modules `builtins.py`, `control_flow.py`,
+    `emitc_utils.py`, `formatting.py`, `member_access.py`, `namespaces.py`,
+    `prologue.py`, `sequences.py`, and `verbatim.py`).
+2.  **EmitC to Formatted C++17 (`cpp_emitter.py`, `namespaces.py`):** The CLI
+    driver serializes the `emitc` module (with debug info) and translates it via
+    `mlir-translate --mlir-to-cpp --allow-unregistered-dialect` to produce the
+    `.cc` file, calls `namespaces.emit_cpp_header` for the companion `.h`
+    declarations, and `clover_verifier_library` formats both outputs with
+    `clang-format -style=Google`.
+
+### 2. Verifier Prologue Guards (`prologue.py`)
+
+Generated verifiers (`verify_<dialect>_<Op>`) may be invoked on unverified IR
+before TableGen's `verifyInvariants` runs (see [Upstream Verifier
+Bugs](#upstream-verifier-bugs)). `populate_struct_metadata` reads
+`clover.declare_struct` metadata once per translation, and
+`emit_verifier_prologue` emits safety guards before any user `assert` runs:
+
+*   **Result and operand counts (`emit_count_guard`):** Checks exact or minimum
+    counts (`getNumResults()`, `getNumOperands()`).
+*   **Segment size attributes (`emit_segment_sizes_guard`):** Validates
+    `operandSegmentSizes` and `resultSegmentSizes` (`DenseI32ArrayAttr` presence,
+    length, non-negativity, and sum) on `AttrSizedOperandSegments` /
+    `AttrSizedResultSegments` ops.
+*   **ODS group size guards (`emit_group_sizes_guard`):** Ensures required
+    single-element groups have `size() == 1` and optional groups have `size()
+    <= 1` so `begin()` dereferences never trap.
+*   **Attribute presence and constraints (`emit_attr_guards`):** Checks required
+    attribute presence and validates integer widths/signedness, float formats,
+    `StringAttr` / string-enum `allowed_values`, `DenseArrayAttr`, and
+    `DenseIntElementsAttr` / `ElementsAttr` constraints.
+*   **Operand/result type guards (`_emit_member_type_guard` /
+    `_value_type_guard_spec`):** Reads values via untyped `getODSOperands(i)` /
+    `getODSResults(i)` and validates each `!clover.value<T>` inner type before
+    any `llvm::cast` (including `llvm::isa<mlir::TensorType>` /
+    `mlir::ShapedType`, `isSignlessInteger(1)` for `bool`,
+    `llvm::isa<mlir::clover::StringType>` for `str`, integer/float/extended
+    float predicates, `mlir::ComplexType` with element-type checks, and
+    `mlir::quant::QuantizedType`), never calling unchecked ODS `get<Name>()`
+    getters.
+
+### 3. Validated Verbatim Emission (`verbatim.py`)
+
+Several MLIR verifier idioms cannot be expressed directly as structured EmitC
+ops (streaming `emitOpError() << ...`, range-`for` element guards, braced
+initializer assignments, and early `return` statements). All `emitc.verbatim`
+emissions route through `verbatim.py` helpers (`emit_via_format_string`,
+`emit_guard_return_error`, `emit_guard_return_stream`,
+`emit_for_each_guard_return_error`, `emit_braced_init_assign`, and
+`escape_cpp_string`), which enforce matching `{}` placeholders and C++
+string-literal escaping.
+
+### 4. Fallible Helper Analysis & Op-Receiver Threading
+
+Before translating functions, `_analyze_fallible_helpers` computes a fixed point
+over the helper call graph:
+
+*   Any helper that directly executes `clover.assert_` or transitively calls a
+    fallible helper is marked *fallible*.
+*   `None`-returning fallible helpers lower to `mlir::LogicalResult`;
+    value-returning fallible helpers lower to `mlir::FailureOr<T>`.
+*   When the module contains verifiers with an op receiver, any fallible helper
+    without an explicit op receiver receives a synthetic leading `auto` op
+    parameter (`needs_op_arg`) so inner assertions can report diagnostics via
+    `op.emitOpError(...)`.
+
+### 5. Namespaces, Helper Isolation, and Conditional Includes
+
+*   The entire `target_namespace` body (both the anonymous helper namespace and
+    the public `verify_<dialect>_<Op>` functions) is wrapped in
+    `// NOLINTBEGIN(readability/fn_size)` ... `//
+    NOLINTEND(readability/fn_size)`.
+*   All helper functions are emitted inside an anonymous `namespace { ... }` in
+    the `.cc` file (with nested namespaces for imported `.clover` libraries via
+    an inner `builtin.ModuleOp` to isolate symbol tables), preventing ODR
+    collisions across translation units.
+*   `_emit_includes` walks all ops (including nested `scf.if` and `scf.for`
+    regions) and includes optional headers (`raw_ostream.h`, `QuantTypes.h`,
+    `Diagnostics.h` / `Location.h`, `Matchers.h`, and
+    `testing/differential/mutation_hook.h`) only when referenced.
+
+### 6. Diagnostics and Mutation Hooks (`formatting.py`)
+
+*   `emit_assert` streams `clover.format` ops used solely as assertion messages
+    directly into `emitOpError() << ...` without allocating an intermediate
+    `llvm::raw_string_ostream`.
+*   With `--emit_assert_notes`, failing assertions attach an
+    `mlir::FileLineColLoc` note (and statement snippet when available) via
+    `InFlightDiagnostic::attachNote`.
+*   With `--emit_mutation_hooks`, each verifier assertion site guards its
+    failure return with `clover::testing::ShouldSkipAssert(op_name, site_idx)`
+    (configured via `CLOVER_SKIP_ASSERT` `<op>:<site>` entries), and the header
+    declares per-op assertion counts for C++ mutation testing; shipped verifiers
+    (`emit_mutation_hooks = False`) omit this dependency entirely.
 
 --------------------------------------------------------------------------------
 

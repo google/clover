@@ -23,4 +23,5 @@ from absl import app
 from clover.testing.differential import mutation_runner
 
 if __name__ == '__main__':
+  mutation_runner.register_key_flags()
   app.run(mutation_runner.main)

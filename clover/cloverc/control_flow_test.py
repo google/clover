@@ -490,9 +490,10 @@ def test_fn(x: optional[int]) -> int:
       self.assertTrue(
           control_flow.block_has_fallible_op(block, self.module_scope)
       )
-      self.assertFalse(control_flow.block_has_fallible_op(block))
+      self.assertTrue(control_flow.block_has_fallible_op(block))
 
-    # Non-optional member access on `RuntimeType` is not an optional unwrap.
+    # `.element_type` and `.shape` on `RuntimeType` both lower via
+    # `llvm::cast<mlir::ShapedType>` in C++, so both are fallible.
     with control_flow.staging_block(self.loc) as block:
       block.add_argument(rt_mlir_t, self.loc)
       with ir.InsertionPoint(block):
@@ -502,7 +503,7 @@ def test_fn(x: optional[int]) -> int:
             result=types_mod.TypeMetaType().to_mlir_type(),
             loc=self.loc,
         )
-      self.assertFalse(
+      self.assertTrue(
           control_flow.block_has_fallible_op(block, self.module_scope)
       )
 
@@ -591,6 +592,403 @@ def loop_narrowed_yield(x: shaped, t: tensor, n: int) -> tensor:
             ' !clover.typeref<tensor>'
         ),
         2,
+    )
+
+  def test_block_has_fallible_op_type_meta_optional_member_and_short_circuit(
+      self,
+  ):
+    """Treats `TypeMetaType` `.shape` as fallible and short-circuits `or`."""
+    list_int_t = types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    tm_mlir_t = types_mod.TypeMetaType().to_mlir_type()
+    with control_flow.staging_block(self.loc) as block:
+      block.add_argument(tm_mlir_t, self.loc)
+      with ir.InsertionPoint(block):
+        clover_ops.get_instance_member(
+            value=block.arguments[0],
+            member_name=ir.StringAttr.get('shape'),
+            result=list_int_t.to_mlir_type(),
+            loc=self.loc,
+        )
+      self.assertTrue(
+          control_flow.block_has_fallible_op(block, self.module_scope)
+      )
+
+    # `.element_type` and optional `.shape` on `TypeMetaType` are also fallible
+    # because `cpp_emitter` runs `llvm::cast<mlir::ShapedType>` on `TYPE_META`.
+    with control_flow.staging_block(self.loc) as block:
+      block.add_argument(tm_mlir_t, self.loc)
+      with ir.InsertionPoint(block):
+        clover_ops.get_instance_member(
+            value=block.arguments[0],
+            member_name=ir.StringAttr.get('element_type'),
+            result=tm_mlir_t,
+            loc=self.loc,
+        )
+      self.assertTrue(
+          control_flow.block_has_fallible_op(block, self.module_scope)
+      )
+
+    # Short-circuiting `t.type.shape is None or len(t.type.shape) == 0`.
+    shaped_t = self.root_scope.get_type('shaped')
+    val_shaped = types_mod.ValueType(shaped_t)
+    op_struct = types_mod.StructType('ShortCircuitOp', {'x': val_shaped})
+    self.root_scope.add_type('ShortCircuitOp', op_struct)
+    self.root_scope.add_symbol(
+        'ShortCircuitOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(op_struct)
+        ),
+    )
+    code = """
+def check_val_shape(op: ShortCircuitOp) -> bool:
+  return op.x.type.shape is None or len(op.x.type.shape) == 0
+"""
+    for stmt in ast.parse(code).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    ir_str = str(self.mlir_module)
+    self.assertIn('"scf.if"', ir_str)
+    self.assertNotIn('logical_or', ir_str)
+
+  def test_emit_if_and_if_exp_reconcile_mismatched_type_meta_types(self):
+    """`emit_if` and `emit_if_exp` bind leaked `TypeMetaType` LUB soundly."""
+    tensor_t = self.root_scope.get_type('tensor')
+    op_struct = types_mod.StructType(
+        'IfTypeMetaOp',
+        {
+            'b': types_mod.ValueType(types_mod.BoolType()),
+            't1': types_mod.ValueType(tensor_t),
+            't2': types_mod.ValueType(tensor_t),
+        },
+    )
+    self.root_scope.add_type('IfTypeMetaOp', op_struct)
+    self.root_scope.add_symbol(
+        'IfTypeMetaOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(op_struct)
+        ),
+    )
+    ok_code = """
+def pick_tm_if(op: IfTypeMetaOp, cond: bool) -> type_meta:
+  if cond:
+    dt = op.t1.type
+  else:
+    dt = op.b.type
+  return dt
+
+def pick_tm_if_exp(op: IfTypeMetaOp, cond: bool) -> type_meta:
+  assert op.t1.type.shape is not None, 'ranked'
+  dt = op.t1.type if cond else op.t2.type
+  return dt
+
+def single_branch_tm(op: IfTypeMetaOp, dt: type_meta, cond: bool) -> type_meta:
+  if cond:
+    dt = op.t1.type
+  return dt
+"""
+    for stmt in ast.parse(ok_code).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+
+    # After `if cond: dt = op.t1.type else: dt = op.b.type`, `dt` must be
+    # `TypeMetaType(None)` so `dt.shape` is rejected at compile time.
+    bad_if_code = """
+def bad_if_leak(op: IfTypeMetaOp, cond: bool) -> bool:
+  if cond:
+    dt = op.t1.type
+  else:
+    dt = op.b.type
+  return dt.shape is not None
+"""
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot access member shape on type'
+    ):
+      for stmt in ast.parse(bad_if_code).body:
+        self.converter.visit(stmt)
+
+    # Single-branch `if cond: dt = op.t1.type` on outer `dt: type_meta` must
+    # not leak `TypeMetaType(tensor)` after the `if`.
+    bad_single_code = """
+def bad_single_branch(op: IfTypeMetaOp, dt: type_meta, cond: bool) -> bool:
+  if cond:
+    dt = op.t1.type
+  return dt.shape is not None
+"""
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot access member shape on type'
+    ):
+      for stmt in ast.parse(bad_single_code).body:
+        self.converter.visit(stmt)
+
+  def test_emit_runtime_for_carries_ssa_type_meta_variable(self):
+    """Loop-carried SSA `type_meta` can be reassigned to `.type` expressions."""
+    tensor_t = self.root_scope.get_type('tensor')
+    op_struct = types_mod.StructType(
+        'LoopTypeMetaOp',
+        {
+            'b': types_mod.ValueType(types_mod.BoolType()),
+            't': types_mod.ValueType(tensor_t),
+        },
+    )
+    self.root_scope.add_type('LoopTypeMetaOp', op_struct)
+    self.root_scope.add_symbol(
+        'LoopTypeMetaOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(op_struct)
+        ),
+    )
+    ok_code = """
+def loop_type_meta(op: LoopTypeMetaOp, dt: type_meta, n: int) -> type_meta:
+  for _ in range(n):
+    dt = op.t.type
+  return dt
+"""
+    for stmt in ast.parse(ok_code).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+
+    # Concrete `TypeMetaType(tensor)` carried through a loop cannot accept a
+    # widened `TypeMetaType(None)` back-edge from `op.b.type`.
+    bad_code = """
+def bad_loop_widen(op: LoopTypeMetaOp, n: int) -> type_meta:
+  dt = op.t.type
+  for _ in range(n):
+    dt = op.b.type
+  return dt
+"""
+    with self.assertRaisesRegex(
+        ValueError, r'Type mismatch for loop-carried symbol dt'
+    ):
+      for stmt in ast.parse(bad_code).body:
+        self.converter.visit(stmt)
+
+  def test_short_circuit_guards_type_meta_shape_and_element_type(self):
+    """Short-circuits `and` before `.shape`/`.element_type` on `TYPE_META`."""
+    op_struct = types_mod.StructType(
+        'RtShortCircuitOp',
+        {'rt': types_mod.ValueType(types_mod.RuntimeType())},
+    )
+    self.root_scope.add_type('RtShortCircuitOp', op_struct)
+    self.root_scope.add_symbol(
+        'RtShortCircuitOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(op_struct)
+        ),
+    )
+    code = """
+def check_rt(op: RtShortCircuitOp) -> bool:
+  a = isinstance(op.rt.type, shaped) and op.rt.type.shape is not None
+  b = isinstance(op.rt.type, tensor) and op.rt.type.element_type == f32
+  return a and b
+"""
+    for stmt in ast.parse(code).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    ir_str = str(self.mlir_module)
+    # Both `and` expressions must lower through `scf.if` so C++ never runs
+    # `llvm::cast<mlir::ShapedType>` on non-shaped runtime values.
+    self.assertEqual(ir_str.count('scf.if'), 2)
+
+  def test_short_circuits_mod_floordiv_cast_and_calls(self):
+    """Short-circuits `%`, `//`, narrowing casts, and non-pure calls."""
+    code = """
+def helper(x: int) -> bool:
+  return x > 0
+
+def check_ops(op: RtShortCircuitOp, xs: list[int], n: int) -> bool:
+  m_ok = n > 0 and 10 % n == 0
+  d_ok = n > 0 and 10 // n == 1
+  c_ok = (
+      isinstance(op.rt.type, shaped)
+      and op.rt.type.shape is not None
+      and helper(len(op.rt.type.shape))
+  )
+  p_ok = len(xs) > 0 and isinstance(op.rt.type, int)
+  return m_ok and d_ok and c_ok and p_ok
+"""
+    op_struct = types_mod.StructType(
+        'RtShortCircuitOp',
+        {'rt': types_mod.ValueType(types_mod.RuntimeType())},
+    )
+    self.root_scope.add_type('RtShortCircuitOp', op_struct)
+    self.root_scope.add_symbol(
+        'RtShortCircuitOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(op_struct)
+        ),
+    )
+    for stmt in ast.parse(code).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    self.assertEqual(str(self.mlir_module).count('scf.if'), 4)
+
+  def _register_loop_meta_op(self) -> None:
+    shaped_s = self.root_scope.get_type('shaped')
+    tensor_s = self.root_scope.get_type('tensor')
+    assert isinstance(shaped_s, types_mod.StructType)
+    assert isinstance(tensor_s, types_mod.StructType)
+    loop_op = types_mod.StructType(
+        'LoopMetaOp',
+        {
+            'a': types_mod.ValueType(tensor_s),
+            'b': types_mod.ValueType(shaped_s),
+            'i32_v': types_mod.ValueType(types_mod.IntegerType(32, None)),
+            'rt': types_mod.ValueType(types_mod.RuntimeType()),
+            'si32_v': types_mod.ValueType(types_mod.IntegerType(32, True)),
+        },
+    )
+    self.root_scope.add_type('LoopMetaOp', loop_op)
+    self.root_scope.add_symbol(
+        'LoopMetaOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(loop_op)
+        ),
+    )
+
+  def test_loop_carried_type_meta_rejects_unranked_and_signedness_mismatch(
+      self,
+  ):
+    """Rejects unranked back-edges and `i32` vs `si32` loop-carried types."""
+    self._register_loop_meta_op()
+    bad_loop_code = """
+def bad_loop(op: LoopMetaOp, n: int) -> None:
+  assert op.a.type.shape is not None, 'ranked'
+  dt = op.a.type
+  for _ in range(n):
+    dt = op.b.type
+    assert isinstance(dt, tensor), 'tensor'
+"""
+    with self.assertRaisesRegex(ValueError, r'Type mismatch for loop-carried'):
+      for stmt in ast.parse(bad_loop_code).body:
+        self.converter.visit(stmt)
+
+    bad_signedness_code = """
+def bad_signedness(op: LoopMetaOp, n: int) -> None:
+  dt = op.i32_v.type
+  for _ in range(n):
+    dt = op.si32_v.type
+"""
+    with self.assertRaisesRegex(ValueError, r'Type mismatch for loop-carried'):
+      for stmt in ast.parse(bad_signedness_code).body:
+        self.converter.visit(stmt)
+
+    # `type_meta<runtime_type>` may be reassigned to concrete `.type` values.
+    ok_rt_code = """
+def ok_rt(op: LoopMetaOp, n: int) -> type_meta:
+  dt = op.rt.type
+  for _ in range(n):
+    dt = op.a.type
+  return dt
+"""
+    for stmt in ast.parse(ok_rt_code).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+
+  def test_rejects_abstract_type_meta_globals_in_joins(self):
+    """Rejects abstract globals while allowing concrete MLIR types in joins."""
+    self._register_loop_meta_op()
+    err_re = r'[Aa]bstract type metadata|type metadata values cannot be'
+    for bad_join in (
+        """
+def bad_if(op: LoopMetaOp, flag: bool) -> None:
+  if flag:
+    dt = tensor
+  else:
+    dt = op.a.type
+""",
+        """
+def bad_if_exp(op: LoopMetaOp, flag: bool) -> type_meta:
+  return tensor if flag else op.a.type
+""",
+        """
+def bad_for(op: LoopMetaOp, n: int) -> None:
+  dt = op.a.type
+  for _ in range(n):
+    dt = tensor
+""",
+    ):
+      with self.assertRaisesRegex(ValueError, err_re):
+        for stmt in ast.parse(bad_join).body:
+          self.converter.visit(stmt)
+
+    for bad_builtin in ('int', 'float'):
+      bad_builtin_for = f"""
+def bad_builtin_loop(op: LoopMetaOp, n: int) -> None:
+  dt = op.a.type
+  for _ in range(n):
+    dt = {bad_builtin}
+"""
+      with self.assertRaisesRegex(ValueError, err_re):
+        for stmt in ast.parse(bad_builtin_for).body:
+          self.converter.visit(stmt)
+
+    ok_concrete_join = """
+def ok_concrete(op: LoopMetaOp, flag: bool, n: int) -> type_meta:
+  dt = f32 if flag else str
+  for _ in range(n):
+    dt = f32
+  return dt
+"""
+    for stmt in ast.parse(ok_concrete_join).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+
+  def test_type_compatible_for_carried_nested_and_signedness(self):
+    """Checks nested struct recursion and exact `ValueType` signedness."""
+    list_int_t = types_mod.ListType(types_mod.DEFAULT_INT_TYPE)
+    opt_list_t = types_mod.OptionalType(list_int_t)
+    inner_wide = types_mod.StructType('InnerBox', {'shape': opt_list_t})
+    inner_narrow = types_mod.StructType('InnerBox', {'shape': list_int_t})
+    outer_narrow = types_mod.StructType('OuterBox', {'inner': inner_narrow})
+    outer_wide = types_mod.StructType('OuterBox', {'inner': inner_wide})
+    self.assertFalse(
+        control_flow._type_compatible_for_carried(
+            types_mod.TypeMetaType(outer_narrow),
+            types_mod.TypeMetaType(outer_wide),
+        )
+    )
+    self.assertTrue(
+        control_flow._type_compatible_for_carried(
+            types_mod.TypeMetaType(outer_wide),
+            types_mod.TypeMetaType(outer_narrow),
+        )
+    )
+    self.assertFalse(
+        control_flow._type_compatible_for_carried(
+            types_mod.ValueType(types_mod.IntegerType(32, None)),
+            types_mod.ValueType(types_mod.IntegerType(32, True)),
+        )
+    )
+    self.assertTrue(
+        control_flow._type_compatible_for_carried(
+            types_mod.TypeMetaType(types_mod.IntegerType(None, None)),
+            types_mod.TypeMetaType(types_mod.IntegerType(32, True)),
+        )
+    )
+
+  def test_short_circuit_div_and_typeref_cast_fallible(self):
+    """Short-circuits `/` (`DIV`) and treats `TypeRef` casts as fallible."""
+    div_code = """
+def check_div(n: int) -> bool:
+  return n > 0 and 10 / n == 1
+"""
+    for stmt in ast.parse(div_code).body:
+      self.converter.visit(stmt)
+    self.assertTrue(self.mlir_module.operation.verify())
+    self.assertEqual(str(self.mlir_module).count('scf.if'), 1)
+
+    dummy_rt = clover_ops.literal(
+        result=types_mod.RuntimeType().to_mlir_type(),
+        value=ir.IntegerAttr.get(ir.IntegerType.get_signless(64), 0),
+        loc=self.loc,
+    )
+    cast_op = clover_ops.cast(
+        result=ir.Type.parse('!clover.typeref<tensor>'),
+        input=dummy_rt,
+        loc=self.loc,
+    )
+    self.assertTrue(
+        control_flow._is_fallible_binop_cast_or_call(cast_op.owner)
     )
 
 

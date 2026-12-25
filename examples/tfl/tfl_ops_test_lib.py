@@ -235,6 +235,7 @@ class TflOpsTestBase(absltest.TestCase):
       self, generator: z3_emitter_lib.Z3InputGenerator, tensor_expr: Any
   ) -> tuple[clover_types.StructType, Any]:
     """Returns `(tensor_type, unwrapped_tensor_z3)` for a tensor operand."""
+    tensor_expr = z3_utils.unwrap_value_expr(tensor_expr)
     tensor_type = generator.name_to_clover_type["tensor"]
     assert isinstance(tensor_type, clover_types.StructType)
     tensor_sort = generator.clover_to_z3_sort[tensor_type]

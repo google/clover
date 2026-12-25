@@ -43,6 +43,7 @@ py_library(
     name = "attributes",
     srcs = ["attributes.py"],
     deps = [
+        ":ast_utils",
         ":ir_utils",
         ":scope",
         ":value_resolver",
@@ -77,19 +78,21 @@ py_library(
         "@abseil-py//absl:app",
         "@abseil-py//absl/flags",
         "//clover:symbols",
+        "//clover:utils",
     ],
 )
 
 py_binary(
     name = "cloverc",
     srcs = ["cloverc.py"],
+    visibility = ["//clover:users"],
     deps = [
         ":ast_utils",
         ":cloverc_lib",
-        ":cloverc_main_lib",
         "@abseil-py//absl:app",
         "@abseil-py//absl/flags",
         "//clover:symbols",
+        "//clover:utils",
     ],
 )
 
@@ -114,6 +117,7 @@ py_library(
         ":value_resolver",
         "@abseil-py//absl/logging",
         "//clover:clover_attrs_py",
+        "//clover:clover_dialect_py",
         "//clover:clover_ops_py",
         "//clover:symbols",
         "//clover:types",
@@ -139,6 +143,7 @@ py_test(
         "@abseil-py//absl/testing:absltest",
         "@abseil-py//absl/testing:flagsaver",
         "//clover:clover_attrs_py",
+        "//clover:clover_ops_py",
         "//clover:types",
         "//clover:utils",
         "//deps/mlir:ir",

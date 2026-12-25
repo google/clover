@@ -30,6 +30,24 @@ include "clover/ir/clover_types.td"
 class CloverOp<string mnemonic, list<Trait> traits = []>
     : Op<Clover_Dialect, mnemonic, traits>;
 
+def Clover_BinOpType
+    : AnyTypeOf<[AnyInteger, AnyFloat, Clover_ListType, Clover_StringType],
+                "integer, float, Clover list, or Clover string">;
+
+// Index-like operands for list element access and slicing. `i1` (Clover's
+// `bool`) and unsigned integers are excluded: backends treat indices as signed
+// 64-bit values, so an unsigned value above `INT64_MAX` would silently become a
+// negative (end-relative) index.
+def Clover_IndexLikeType : Type<
+    Or<[Index.predicate,
+        And<[CPred<"::llvm::isa<::mlir::IntegerType>($_self)">,
+             CPred<"!::llvm::cast<::mlir::IntegerType>($_self).isUnsigned()">,
+             CPred<"::llvm::cast<::mlir::IntegerType>($_self).getWidth() > 1">]>]>,
+    "signed or signless integer wider than i1, or index">;
+
+def Clover_NumericType
+    : AnyTypeOf<[AnyInteger, AnyFloat], "integer or float">;
+
 // Since we need 'self' in the C++, should assert capture that var/value?
 def Clover_AssertOp : CloverOp<"assert_"> {
   let summary = "Assert operation";
@@ -77,11 +95,24 @@ def Clover_AssertOp : CloverOp<"assert_"> {
 def Clover_BinOp : CloverOp<"binop", [AllTypesMatch<["lhs", "rhs", "result"]>, Pure]> {
   let summary = "Binary operation";
   let description = [{
-    Binary operation.
+    Applies `$kind` to two operands of the same type.
+
+    - `add` accepts non-`i1` integers, floats, Clover lists (concatenation),
+      and Clover strings (concatenation).
+    - `sub`, `mul`, `div`, `floordiv`, and `mod` accept non-`i1` integers and
+      floats.
+    - `lshift` and `rshift` accept non-`i1` integers.
+    - `bitand`, `bitor`, and `bitxor` accept integers, including `i1`.
+    - `logical_and` and `logical_or` accept only `i1`.
   }];
-  let arguments = (ins Clover_BinOpKindAttr:$kind, AnyType:$lhs, AnyType:$rhs);
-  let results = (outs AnyType:$result);
+  let arguments = (ins
+    Clover_BinOpKindAttr:$kind,
+    Clover_BinOpType:$lhs,
+    Clover_BinOpType:$rhs
+  );
+  let results = (outs Clover_BinOpType:$result);
   let assemblyFormat = "$lhs $kind $rhs attr-dict `:` type($lhs)";
+  let hasVerifier = 1;
 }
 
 // Design note on `CallOpInterface`:
@@ -120,6 +151,7 @@ def Clover_CompareOp : CloverOp<"compare", [AllTypesMatch<["lhs", "rhs"]>, Pure]
   let arguments = (ins Clover_ComparePredAttr:$pred, AnyType:$lhs, AnyType:$rhs);
   let results = (outs I1:$result);
   let assemblyFormat = "$lhs $pred $rhs attr-dict `:` type($lhs)";
+  let hasFolder = 1;
 }
 
 def Clover_ContainsOp : CloverOp<"contains", [Pure]> {
@@ -131,10 +163,14 @@ def Clover_ContainsOp : CloverOp<"contains", [Pure]> {
     frontend into equality disjunctions, whereas runtime-valued sequences
     (such as tensor shapes or `list` parameters) lower to `clover.contains` so
     backends can evaluate whole-sequence membership directly.
+
+    `element` must have the sequence's element type, except that any two
+    non-`i1` integer types (of any width or signedness) may be mixed.
   }];
-  let arguments = (ins AnyType:$sequence, AnyType:$element);
+  let arguments = (ins Clover_ListType:$sequence, AnyType:$element);
   let results = (outs I1:$result);
   let assemblyFormat = "$sequence `,` $element attr-dict `:` functional-type(operands, $result)";
+  let hasVerifier = 1;
 }
 
 def Clover_LiteralOp :
@@ -184,7 +220,7 @@ def Clover_DeclareBuiltinTypeOp : CloverSymbolOp<"declare_builtin_type"> {
 
 def Clover_DeclareEnumOp : CloverSymbolOp<"declare_enum"> {
   let summary = "Declare enum operation";
-  let arguments = (ins SymbolNameAttr:$sym_name, ArrayAttr:$values);
+  let arguments = (ins SymbolNameAttr:$sym_name, StrArrayAttr:$values);
   let results = (outs);
   let assemblyFormat = "$sym_name `(` $values `)` attr-dict";
 }
@@ -192,7 +228,7 @@ def Clover_DeclareEnumOp : CloverSymbolOp<"declare_enum"> {
 def Clover_DeclareFnOp : CloverSymbolOp<"declare_fn"> {
   let summary = "Declare function operation";
   let arguments = (ins SymbolNameAttr:$sym_name,
-                   TypeAttr:$function_type);
+                   TypeAttrOf<FunctionType>:$function_type);
   let results = (outs);
   let assemblyFormat = "$sym_name `:` $function_type attr-dict";
 }
@@ -279,6 +315,7 @@ def Clover_FormatOp : CloverOp<"format", [Pure]> {
   );
   let results = (outs Clover_StringType:$result);
   let assemblyFormat = "$fmt_pieces (`(` $args^ `:` type($args) `)`)? attr-dict `:` type($result)";
+  let hasVerifier = 1;
 }
 
 def Clover_GetElementOp : CloverOp<"get_element", [Pure]> {
@@ -293,9 +330,10 @@ def Clover_GetElementOp : CloverOp<"get_element", [Pure]> {
     passed directly, and target backends are expected to enforce bounds
     (`0 <= index < len(sequence)`).
   }];
-  let arguments = (ins AnyType:$sequence, AnyType:$index);
+  let arguments = (ins Clover_ListType:$sequence, Clover_IndexLikeType:$index);
   let results = (outs AnyType:$result);
   let assemblyFormat = "$sequence `[` $index `]` attr-dict `:` functional-type(operands, $result)";
+  let hasVerifier = 1;
 }
 
 def Clover_GetGlobalSymbolOp : CloverOp<"get_global_symbol", [Pure]> {
@@ -337,8 +375,9 @@ def Clover_ListOp : CloverOp<"list", [Pure]> {
     Declares a list value.
   }];
   let arguments = (ins Variadic<AnyType>:$elements);
-  let results = (outs AnyType:$result);
-  let assemblyFormat = "($elements^ `:` type($elements))? attr-dict `:` type($result)";
+  let results = (outs Clover_ListType:$result);
+  let assemblyFormat = "($elements^ `:` type($elements))? attr-dict `:` qualified(type($result))";
+  let hasVerifier = 1;
 }
 
 def Clover_SliceOp : CloverOp<"slice", [AllTypesMatch<["sequence", "result"]>, Pure]> {
@@ -351,19 +390,32 @@ def Clover_SliceOp : CloverOp<"slice", [AllTypesMatch<["sequence", "result"]>, P
     indices from `len($sequence)` and clamping endpoints to
     `[0, len($sequence)]` with `stop >= start`.
   }];
-  let arguments = (ins AnyType:$sequence, AnyType:$start, AnyType:$stop);
-  let results = (outs AnyType:$result);
+  let arguments = (ins
+    Clover_ListType:$sequence,
+    Clover_IndexLikeType:$start,
+    Clover_IndexLikeType:$stop
+  );
+  let results = (outs Clover_ListType:$result);
   let assemblyFormat = "$sequence `[` $start `,` $stop `]` attr-dict `:` functional-type(operands, $result)";
 }
 
 def Clover_UnaryOp : CloverOp<"unaryop", [AllTypesMatch<["operand", "result"]>, Pure]> {
   let summary = "Unary operation";
   let description = [{
-    Unary operation.
+    Applies `$kind` to `$operand`.
+
+    - `not` accepts only `i1`.
+    - `neg` accepts floats and signed or signless integers wider than `i1`;
+      unsigned integers are rejected because backends disagree on their
+      negation (C++ wraps modulo 2^N, whereas Z3 integers are unbounded).
   }];
-  let arguments = (ins Clover_UnaryOpKindAttr:$kind, AnyType:$operand);
-  let results = (outs AnyType:$result);
+  let arguments = (ins
+    Clover_UnaryOpKindAttr:$kind,
+    Clover_NumericType:$operand
+  );
+  let results = (outs Clover_NumericType:$result);
   let assemblyFormat = "$kind $operand attr-dict `:` type($operand)";
+  let hasVerifier = 1;
 }
 
 #endif // CLOVER_OPS_TD

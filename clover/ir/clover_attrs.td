@@ -57,27 +57,11 @@ def Clover_ComparePredAttr : I32EnumAttr<
 def Clover_RuntimeTypeKindEnum : I32EnumAttr<
     "RuntimeTypeKind", "Clover runtime type kind",
     [
-      I32EnumAttrCase<"INT", 0>,
-      I32EnumAttrCase<"FLOAT", 1>,
-      I32EnumAttrCase<"BOOL", 2>,
-      I32EnumAttrCase<"STRING", 3>,
-      I32EnumAttrCase<"TUPLE", 4>,
-      I32EnumAttrCase<"STRUCT", 5>,
-      I32EnumAttrCase<"ANY", 6>,
-      I32EnumAttrCase<"NONE", 7>,
-      I32EnumAttrCase<"TYPE_META", 8>,
-      I32EnumAttrCase<"APINT_ATTR", 9>,
-      I32EnumAttrCase<"AFFINE_MAP_ATTR", 10>,
-      I32EnumAttrCase<"ANY_ATTR", 11>,
-      I32EnumAttrCase<"STR_ATTR", 12>,
-      I32EnumAttrCase<"TENSOR", 13>,
-      I32EnumAttrCase<"IMPORTED_MLIR_TYPE", 14>,
+      I32EnumAttrCase<"ANY", 0>,
+      I32EnumAttrCase<"TYPE_META", 1>,
     ]> {
   let cppNamespace = "::mlir::clover";
 }
-
-def Clover_RuntimeTypeKindAttr
-    : EnumAttr<Clover_Dialect, Clover_RuntimeTypeKindEnum, "runtime_type_kind">;
 
 def Clover_UnaryOpKindAttr : I32EnumAttr<
     "UnaryOpKind", "Clover unary operation kind",

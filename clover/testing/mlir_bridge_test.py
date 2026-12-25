@@ -658,7 +658,7 @@ class MlirBridgeTest(absltest.TestCase):
           {name = "mode", type = !clover.typeref<Mode>},
           {name = "paddings", type = !clover.list<i64>},
           {name = "strides", type = !clover.list<i64>},
-          {name = "pad_val", type = !clover.attribute}
+          {name = "pad_val", type = !clover.attribute<mlir::Attribute>}
         ]
       } : () -> ()
     }
@@ -1002,7 +1002,7 @@ class MlirBridgeTest(absltest.TestCase):
         members = [
           {name = "x", ods_operand_index = 0 : i64, type = !clover.typeref<tensor>},
           {name = "out", ods_result_index = 0 : i64, type = !clover.typeref<tensor>},
-          {name = "pad_val", type = !clover.attribute}
+          {name = "pad_val", type = !clover.attribute<mlir::Attribute>}
         ]
       } : () -> ()
     }
@@ -1085,7 +1085,12 @@ class MlirBridgeTest(absltest.TestCase):
     )
     self.assertEqual(
         mlir_bridge._format_attr_value(
-            'pad_val', '!clover.attribute', '', 'tok', (), no_results_res
+            'pad_val',
+            '!clover.attribute<mlir::Attribute>',
+            '',
+            'tok',
+            (),
+            no_results_res,
         ),
         '0 : i32',
     )
@@ -1345,6 +1350,261 @@ class MlirBridgeTest(absltest.TestCase):
     self.assertEqual(derived['len(out.shape)'], 4)
     self.assertNotIn('len(cfg.shape)', derived)
     self.assertNotIn('max(cfg.shape)', derived)
+
+  def test_value_type_operands_format_without_tensor_dict(self):
+    """Formats `!clover.value<T>` operands/results directly as MLIR types."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.ScalarValOp",
+        has_operand_segments = true,
+        has_result_segments = false,
+        members = [
+          {name = "cond", ods_operand_index = 0 : i64, type = !clover.value<i1>},
+          {name = "msg", ods_operand_index = 1 : i64, type = !clover.value<!clover.string>},
+          {name = "any_val", ods_operand_index = 2 : i64, type = !clover.value<!clover.runtime_type>},
+          {name = "opt_n", ods_operand_index = 3 : i64, is_optional = true, type = !clover.optional<!clover.value<si32>>},
+          {name = "extras", ods_operand_index = 4 : i64, is_variadic = true, type = !clover.list<!clover.value<f32>>},
+          {name = "res", ods_result_index = 0 : i64, type = !clover.value<i1>}
+        ]
+      } : () -> ()
+    }
+    """
+    sample = {
+        'cond': {'type': 'bool'},
+        'msg': {'type': 'str'},
+        'any_val': {'type': 'i32'},
+        'opt_n': {'type': 'si32'},
+        'extras': [{'type': 'f32'}, {'type': 'f32'}],
+        'res': {'type': 'bool'},
+    }
+    spec = mlir_bridge.sample_to_mlir_spec(
+        ir_text, sample, clover_op_name='test.ScalarValOp'
+    )
+    self.assertEqual(
+        spec.operand_type_strings,
+        ('i1', '!clover.string', 'i32', 'si32', 'f32', 'f32'),
+    )
+    self.assertEqual(spec.result_type_strings, ('i1',))
+    self.assertEqual(
+        spec.attributes.get('operandSegmentSizes'),
+        'array<i32: 1, 1, 1, 1, 2>',
+    )
+    derived = mlir_bridge.derive_sampler_bounds(ir_text, 'test.ScalarValOp')
+    self.assertIn('len(extras)', derived)
+    self.assertNotIn('len(extras.shape)', derived)
+    self.assertNotIn('max(extras.shape)', derived)
+
+    absent_sample = {
+        'cond': {'type': 'bool'},
+        'msg': {'type': 'str'},
+        'any_val': 'opaque_runtime_type!val!0',
+        'opt_n': None,
+        'extras': [],
+        'res': {'type': 'bool'},
+    }
+    absent_spec = mlir_bridge.sample_to_mlir_spec(
+        ir_text, absent_sample, clover_op_name='test.ScalarValOp'
+    )
+    self.assertEqual(
+        absent_spec.operand_type_strings,
+        ('i1', '!clover.string', 'none'),
+    )
+    self.assertIsNotNone(ir.Module.parse(absent_spec.to_mlir_func(), self.ctx))
+
+    # Exercise `{'tensor': None}` and `None` on `!clover.value<runtime_type>`
+    # (e.g., `TFL_TensorOfOrNone` bias operands) through `sample_to_mlir_spec`.
+    for absent_runtime in ({'tensor': None}, None):
+      none_tensor_sample = {
+          **absent_sample,
+          'any_val': absent_runtime,
+      }
+      none_tensor_spec = mlir_bridge.sample_to_mlir_spec(
+          ir_text, none_tensor_sample, clover_op_name='test.ScalarValOp'
+      )
+      self.assertEqual(
+          none_tensor_spec.operand_type_strings,
+          ('i1', '!clover.string', 'none'),
+      )
+      self.assertIsNotNone(
+          ir.Module.parse(none_tensor_spec.to_mlir_func(), self.ctx)
+      )
+
+    # Positional `!clover.optional<!clover.value<...>>` (`is_optional=False`).
+    pos_opt_ir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.PosOptValOp",
+        members = [
+          {name = "x", ods_operand_index = 0 : i64, type = !clover.optional<!clover.value<si32>>}
+        ]
+      } : () -> ()
+    }
+    """
+    pos_opt_spec = mlir_bridge.sample_to_mlir_spec(
+        pos_opt_ir, {'x': None}, clover_op_name='test.PosOptValOp'
+    )
+    self.assertEqual(pos_opt_spec.operand_type_strings, ('none',))
+    self.assertIsNotNone(ir.Module.parse(pos_opt_spec.to_mlir_func(), self.ctx))
+
+    parsed = ir.Module.parse(spec.to_mlir_func(), self.ctx)
+    self.assertIsNotNone(parsed)
+
+  def test_format_value_type_fallback_and_variadic_runtime_bounds(self):
+    """Formats absent scalar ValueTypes via config and bounds runtime variadics."""
+    custom_cfg = mlir_bridge.DialectBridgeConfig(
+        elem_type_overrides={('test.VarRtOp', 's', 'si32'): 'i32'}
+    )
+    self.assertEqual(
+        mlir_bridge._format_value_type(
+            'test.VarRtOp', 's', '!clover.value<si32>', None, custom_cfg
+        ),
+        'i32',
+    )
+    for clover_inner in (
+        '!clover.value<!clover.imported_mlir_type>',
+        '!clover.value<!clover.list<i32>>',
+        '!clover.value<!clover.clover_type<ANY>>',
+        '!clover.value<!clover.runtime_type>',
+        '!clover.value<complex<f8E4M3FN>>',
+        '!clover.value<complex<str>>',
+    ):
+      self.assertEqual(
+          mlir_bridge._format_value_type(
+              'test.VarRtOp', 'x', clover_inner, None
+          ),
+          'none',
+          clover_inner,
+      )
+    for non_mlir_sample in (
+        {'type': 'MyEnum'},
+        {'type': 'unknown_nominal_0'},
+        {'type': 'list<i32>'},
+        {'type': 'complex<f8E4M3FN>'},
+        {'type': 'complex<str>'},
+        {'type': 'complex<MyEnum>'},
+        {'type': 'NoneType'},
+        {'type': 'any'},
+        {'type': '*'},
+        {'type': 'none'},
+    ):
+      self.assertEqual(
+          mlir_bridge._format_value_type(
+              'test.VarRtOp',
+              'x',
+              '!clover.value<!clover.runtime_type>',
+              non_mlir_sample,
+          ),
+          'none',
+          non_mlir_sample,
+      )
+
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.VarRtOp",
+        has_operand_segments = true,
+        has_result_segments = true,
+        members = [
+          {name = "rt_in", ods_operand_index = 0 : i64, is_variadic = true, type = !clover.list<!clover.runtime_type>},
+          {name = "custom_in", ods_operand_index = 1 : i64, is_variadic = true, type = !clover.list<!clover.typeref<custom_shaped>>},
+          {name = "val_rt_in", ods_operand_index = 2 : i64, is_variadic = true, type = !clover.list<!clover.value<!clover.runtime_type>>},
+          {name = "rt_out", ods_result_index = 0 : i64, is_variadic = true, type = !clover.list<!clover.value<!clover.runtime_type>>}
+        ]
+      } : () -> ()
+    }
+    """
+    derived = mlir_bridge.derive_sampler_bounds(
+        ir_text, 'test.VarRtOp', max_rank=5, max_dim=8
+    )
+    for name in ('rt_in', 'custom_in'):
+      self.assertEqual(derived[f'len({name}.shape)'], 4, name)
+      self.assertEqual(derived[f'max({name}.shape)'], 8, name)
+    for name in ('val_rt_in', 'rt_out'):
+      self.assertEqual(derived[f'len({name})'], 4, name)
+      self.assertNotIn(f'len({name}.shape)', derived, name)
+      self.assertNotIn(f'max({name}.shape)', derived, name)
+
+    shaped_ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "shaped",
+        members = [
+          {name = "shape", type = !clover.optional<!clover.list<si64>>},
+          {name = "element_type", type = !clover.clover_type<TYPE_META>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        parent = "shaped",
+        members = []
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "custom_shaped",
+        parent = "shaped",
+        members = []
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.VarRtOp",
+        has_operand_segments = true,
+        has_result_segments = true,
+        members = [
+          {name = "rt_in", ods_operand_index = 0 : i64, is_variadic = true, type = !clover.list<!clover.runtime_type>},
+          {name = "val_rt_in", ods_operand_index = 1 : i64, is_variadic = true, type = !clover.list<!clover.value<!clover.runtime_type>>},
+          {name = "val_custom_in", ods_operand_index = 2 : i64, is_variadic = true, type = !clover.list<!clover.value<!clover.typeref<custom_shaped>>>},
+          {name = "rt_out", ods_result_index = 0 : i64, is_variadic = true, type = !clover.list<!clover.value<!clover.runtime_type>>},
+          {name = "val_custom_out", ods_result_index = 1 : i64, type = !clover.value<!clover.typeref<custom_shaped>>}
+        ]
+      } : () -> ()
+    }
+    """
+    shaped_derived = mlir_bridge.derive_sampler_bounds(
+        shaped_ir_text, 'test.VarRtOp', max_rank=5, max_dim=8
+    )
+    for name in ('val_rt_in', 'val_custom_in', 'rt_out', 'val_custom_out'):
+      self.assertEqual(shaped_derived[f'len({name}.shape)'], 4, name)
+      self.assertEqual(shaped_derived[f'max({name}.shape)'], 8, name)
+
+  def test_value_type_tensor_and_shaped_formatting(self):
+    """Formats `!clover.value` wrapping `tensor` or `shaped` (and defaults)."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.WrappedShapedOp",
+        members = [
+          {name = "x", ods_operand_index = 0 : i64, type = !clover.value<!clover.typeref<tensor>>},
+          {name = "s", ods_operand_index = 1 : i64, type = !clover.value<!clover.typeref<shaped>>},
+          {name = "s_absent", ods_operand_index = 2 : i64, type = !clover.value<!clover.typeref<shaped>>},
+          {name = "out", ods_result_index = 0 : i64, type = !clover.value<!clover.typeref<tensor>>}
+        ]
+      } : () -> ()
+    }
+    """
+    spec = mlir_bridge.sample_to_mlir_spec(
+        ir_text,
+        {
+            'x': {'element_type': 'f32', 'shape': [2, 3]},
+            's': {'shaped': {'element_type': 'i32', 'shape': [4]}},
+            's_absent': None,
+            'out': None,
+        },
+        clover_op_name='test.WrappedShapedOp',
+    )
+    self.assertEqual(
+        spec.operand_type_strings,
+        ('tensor<2x3xf32>', 'memref<4xi32>', 'memref<f32>'),
+    )
+    self.assertEqual(spec.result_type_strings, ('tensor<f32>',))
+    self.assertEqual(
+        mlir_bridge._format_value_type(
+            'test.WrappedShapedOp',
+            'cap_t',
+            '!clover.value<!clover.typeref<Tensor>>',
+            None,
+        ),
+        'tensor<f32>',
+    )
+    self.assertIsNotNone(ir.Module.parse(spec.to_mlir_func(), self.ctx))
 
 
 if __name__ == '__main__':

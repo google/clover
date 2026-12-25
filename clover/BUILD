@@ -45,7 +45,7 @@ package_group(
 package_group(
     name = "users",
     includes = [":friends"],
-    packages = [],
+    packages = ["public"],
 )
 
 exports_files(
@@ -157,7 +157,7 @@ py_library(
         "clover_dialect.py",
         "//clover/dialects:clover.py",
     ],
-    visibility = [":friends"],
+    visibility = [":users"],
     deps = [
         ":_clover_ext",
         "//deps/mlir:builtin_dialect",
@@ -174,6 +174,8 @@ py_test(
     deps = [
         ":_clover_ext",
         ":clover_dialect_py",
+        ":floating_point",
+        ":types",
         "@abseil-py//absl/testing:absltest",
         "//deps/mlir:core",
         "//deps/mlir:ir",
@@ -193,6 +195,7 @@ clover_ops(
 py_library(
     name = "emitter_common",
     srcs = ["emitter_common.py"],
+    deps = ["//deps/mlir:ir"],
 )
 
 py_library(
@@ -234,7 +237,7 @@ py_test(
 py_library(
     name = "types",
     srcs = ["types.py"],
-    visibility = [":friends"],
+    visibility = [":users"],
     deps = [
         ":floating_point",
         "//deps/mlir:ir",
@@ -255,7 +258,7 @@ py_test(
 py_library(
     name = "utils",
     srcs = ["utils.py"],
-    visibility = [":friends"],
+    visibility = [":users"],
     deps = [":_runfiles"],
 )
 
@@ -265,6 +268,7 @@ py_test(
     data = ["//:LICENSE"],
     deps = [
         ":utils",
+        "@abseil-py//absl/flags",
         "@abseil-py//absl/testing:absltest",
         "@abseil-py//absl/testing:parameterized",
     ],

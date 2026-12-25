@@ -35,9 +35,9 @@
 // CHECK:   MLIRContext* [[CTX2:v[0-9]+]] = [[ARG0]].getContext();
 // CHECK:   Type [[VAL2:v[0-9]+]] = parseType(llvm::StringRef("complex<f32>"), [[CTX2]]);
 // CHECK-NOT: parseType(llvm::StringRef("f32")
-// CHECK:   bool [[IS_QUANT:v[0-9]+]] = llvm::isa<quant::QuantizedType>([[VAL2]]);
-// CHECK:   bool [[IS_FLOAT:v[0-9]+]] = llvm::isa<FloatType>([[VAL2]]);
-// CHECK:   bool [[IS_COMPLEX:v[0-9]+]] = llvm::isa<ComplexType>([[VAL2]]);
+// CHECK:   bool [[IS_QUANT:v[0-9]+]] = llvm::isa_and_present<quant::QuantizedType>([[VAL2]]);
+// CHECK:   bool [[IS_FLOAT:v[0-9]+]] = llvm::isa_and_present<FloatType>([[VAL2]]);
+// CHECK:   bool [[IS_COMPLEX:v[0-9]+]] = llvm::isa_and_present<ComplexType>([[VAL2]]);
 // CHECK:   MLIRContext* [[CTX3:v[0-9]+]] = [[ARG0]].getContext();
 // CHECK:   Type [[VAL3:v[0-9]+]] = parseType(llvm::StringRef("complex<f32>"), [[CTX3]]);
 // CHECK:   bool [[IS_COMPLEX_F32:v[0-9]+]] = [[VAL2]] == [[VAL3]];

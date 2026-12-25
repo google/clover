@@ -17,11 +17,13 @@
 
 import ast
 from collections.abc import Sequence
+import os
 import sys
 
 from absl import app
 from absl import flags
 from clover import symbols
+from clover import utils
 from clover.cloverc import ast_utils
 from clover.cloverc import cloverc_lib
 
@@ -95,6 +97,14 @@ _SPLIT_INPUT_FILE = flags.DEFINE_bool(
     'Whether to split the input file into multiple units for Lit testing.',
 )
 
+_WRAP_SSA_VALUES = flags.DEFINE_bool(
+    'wrap_ssa_values',
+    False,
+    'Temporary migration flag: if true, wrap all SSA operand and result types'
+    ' (including tensor/shaped and runtime_type) in ValueType and import the'
+    ' migrated built-in modules.',
+)
+
 
 def parse_clover_module_flags(
     entries: Sequence[str],
@@ -127,31 +137,53 @@ def main(argv: Sequence[str]) -> None:
   if _INPUT_FILE.value is None or _JSON_SCHEMA.value is None:
     raise app.UsageError('Flags --input and --json_schema are required.')
 
-  module_map = parse_clover_module_flags(_CLOVER_MODULE.value)
+  module_map = {
+      name: [utils.resolve_cli_path(p) for p in paths]
+      for name, paths in parse_clover_module_flags(_CLOVER_MODULE.value).items()
+  }
+
+  working_dir = os.environ.get('BUILD_WORKING_DIRECTORY')
+  search_paths = []
+  for p in _CLOVER_PATH.value:
+    if p and not os.path.isabs(p) and working_dir:
+      candidate = os.path.join(working_dir, p)
+      if os.path.isdir(candidate):
+        search_paths.append(candidate)
+        continue
+    search_paths.append(p)
+
+  input_path = utils.resolve_cli_path(_INPUT_FILE.value)
+  json_schema_path = utils.resolve_cli_path(_JSON_SCHEMA.value)
 
   if _SPLIT_INPUT_FILE.value:
-    with open(_INPUT_FILE.value, 'r', encoding='utf-8') as f:
+    with open(input_path, 'r', encoding='utf-8') as f:
       inputs = f.read().split('# -----')
     for case in inputs:
       # Allow cases to fail & continue to support expected test failures.
+      loaded_sources: dict[str, str] = {}
       try:
-        module = ast.parse(case)
+        module = ast.parse(case, filename=input_path)
         mlir_module = cloverc_lib.translate_verifier_module(
             module,
-            _INPUT_FILE.value,
-            _JSON_SCHEMA.value,
+            input_path,
+            json_schema_path,
             dialect_prefix=_DIALECT_PREFIX.value,
             ignore_environment=_CLOVER_IGNORE_ENVIRONMENT.value,
             module_map=module_map,
             no_implicit_search=_CLOVER_NO_IMPLICIT_SEARCH.value,
-            search_paths=_CLOVER_PATH.value,
+            search_paths=search_paths,
             source_text=case,
+            source_files=loaded_sources,
+            wrap_ssa_values=_WRAP_SSA_VALUES.value,
         )
         print(mlir_module)
       except (SyntaxError, ValueError) as e:
         print(
             ast_utils.format_compile_error(
-                e, source_text=case, default_filename=_INPUT_FILE.value
+                e,
+                source_text=case,
+                default_filename=input_path,
+                source_files=loaded_sources,
             )
         )
       except Exception as e:  # pylint: disable=broad-except
@@ -160,30 +192,37 @@ def main(argv: Sequence[str]) -> None:
         print(e)
     return
 
-  with open(_INPUT_FILE.value, 'r', encoding='utf-8') as f:
+  with open(input_path, 'r', encoding='utf-8') as f:
     source_text = f.read()
+  loaded_sources: dict[str, str] = {}
   try:
-    module = ast.parse(source_text)
+    module = ast.parse(source_text, filename=input_path)
     mlir_module = cloverc_lib.translate_verifier_module(
         module,
-        _INPUT_FILE.value,
-        _JSON_SCHEMA.value,
+        input_path,
+        json_schema_path,
         dialect_prefix=_DIALECT_PREFIX.value,
         ignore_environment=_CLOVER_IGNORE_ENVIRONMENT.value,
         module_map=module_map,
         no_implicit_search=_CLOVER_NO_IMPLICIT_SEARCH.value,
-        search_paths=_CLOVER_PATH.value,
+        search_paths=search_paths,
         source_text=source_text,
+        source_files=loaded_sources,
+        wrap_ssa_values=_WRAP_SSA_VALUES.value,
     )
     if _OUTPUT_FILE.value:
-      with open(_OUTPUT_FILE.value, 'wt', encoding='utf-8') as f:
+      out_path = utils.resolve_cli_output_path(_OUTPUT_FILE.value)
+      with open(out_path, 'wt', encoding='utf-8') as f:
         f.write(str(mlir_module))
     else:
       print(mlir_module)
   except (SyntaxError, ValueError) as e:
     raise ast_utils.CloverCompileError(
         ast_utils.format_compile_error(
-            e, source_text=source_text, default_filename=_INPUT_FILE.value
+            e,
+            source_text=source_text,
+            default_filename=input_path,
+            source_files=loaded_sources,
         )
     ) from None
 
@@ -191,6 +230,6 @@ def main(argv: Sequence[str]) -> None:
 if __name__ == '__main__':
   try:
     app.run(main)
-  except (SyntaxError, ValueError) as e:
+  except (OSError, SyntaxError, ValueError) as e:
     sys.stderr.write(f'{e}\n')
     sys.exit(1)

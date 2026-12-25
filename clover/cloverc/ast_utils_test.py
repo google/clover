@@ -278,6 +278,42 @@ def outer(self, a: int):
     )
     self.assertEqual(formatted, expected)
 
+  def test_format_compile_error_syntax_error_unknown_filename_uses_default(
+      self,
+  ):
+    source = "def foo(\n  return 42\n"
+    with self.assertRaises(SyntaxError) as ctx:
+      ast.parse(source)
+    formatted = ast_utils.format_compile_error(
+        ctx.exception, source_text=source, default_filename="my_ops.clover"
+    )
+    self.assertStartsWith(formatted, "my_ops.clover:1:")
+    self.assertNotIn("<unknown>", formatted)
+
+  def test_format_compile_error_imported_file_uses_loaded_sources_only(self):
+    imported_content = "line1\n  bad_expr = unknown_var\n"
+    imported = self.create_tempfile(content=imported_content).full_path
+    root_source = "# root line 1\n# root line 2\n"
+    err = ValueError(f'Symbol unknown_var not found @ loc("{imported}":2:13)')
+
+    # Without source_files, arbitrary paths parsed from exception text are not
+    # opened from disk.
+    without_map = ast_utils.format_compile_error(
+        err, source_text=root_source, default_filename="root.clover"
+    )
+    self.assertNotIn("bad_expr = unknown_var", without_map)
+    self.assertNotIn("# root line 2", without_map)
+
+    # With source_files populated for loaded imports, the snippet is shown
+    # even when default_filename is omitted ('<unknown>').
+    with_map = ast_utils.format_compile_error(
+        err,
+        source_text=root_source,
+        source_files={imported: imported_content},
+    )
+    self.assertIn("bad_expr = unknown_var", with_map)
+    self.assertNotIn("# root line 2", with_map)
+
 
 if __name__ == "__main__":
   absltest.main()

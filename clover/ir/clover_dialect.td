@@ -30,14 +30,10 @@ def Clover_Dialect : Dialect {
   }];
 
   let cppNamespace = "::mlir::clover";
+  let hasConstantMaterializer = 1;
+  let useDefaultTypePrinterParser = 1;
   let extraClassDeclaration = [{
     void registerTypes();
-    ::mlir::Type parseType(::mlir::DialectAsmParser &parser) const override;
-    void printType(::mlir::Type type, ::mlir::DialectAsmPrinter &printer) const override;
-    ::mlir::Attribute parseAttribute(::mlir::DialectAsmParser &parser,
-                                     ::mlir::Type type) const override;
-    void printAttribute(::mlir::Attribute attr,
-                        ::mlir::DialectAsmPrinter &printer) const override;
   }];
 }
 

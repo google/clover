@@ -15,8 +15,8 @@
 
 """Generates valid and invalid `tensor` fuzz samples from Clover verifiers.
 
-Thin wrapper over the generic `//clover/sampler:fuzz` CLI (`fuzz_cli`) that
-binds the compiled `tensor` Clover IR and `tensor_fuzz_config.json`.
+Thin wrapper over the generic `sampler:fuzz` CLI (`fuzz_cli`) that binds the
+compiled `tensor` Clover IR and `tensor_fuzz_config.json`.
 """
 
 from collections.abc import Sequence

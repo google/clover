@@ -123,6 +123,7 @@ class Z3EmitterBroadcastTest(z3_emitter_test_lib.Z3EmitterTestBase):
         'broadcast_test.clover',
         schema_file.full_path,
         dialect_prefix='test',
+        wrap_ssa_values=True,
     )
     return ir.Module.parse(mlir_str, context=self.ctx)
 
@@ -135,7 +136,7 @@ class Z3EmitterBroadcastTest(z3_emitter_test_lib.Z3EmitterTestBase):
     opt_shape_sort: Any = domain.get_or_create_sort(
         generator, '!clover.optional<!clover.list<si64>>'
     )
-    shape_opt = tensor_expr.members.shape
+    shape_opt = utils.unwrap_value_expr(tensor_expr).members.shape
     if shape is None:
       return opt_shape_sort.is_none(shape_opt)
     return z3.And(
@@ -171,12 +172,12 @@ class Z3EmitterBroadcastTest(z3_emitter_test_lib.Z3EmitterTestBase):
     """All `broadcast` helpers resolve loop bounds to single inputs without location keys."""
     module = self._compile_broadcast_verifier("""
 assert broadcast.tensors_broadcastable(self.lhs, self.rhs, self.output), "tensors"
-if self.lhs.shape is not None and self.rhs.shape is not None:
-  assert broadcast.shapes_compatible(self.lhs.shape, self.rhs.shape), "compat"
-  assert broadcast.shapes_statically_compatible(self.lhs.shape, self.rhs.shape), "static"
-  if self.output.shape is not None:
+if self.lhs.type.shape is not None and self.rhs.type.shape is not None:
+  assert broadcast.shapes_compatible(self.lhs.type.shape, self.rhs.type.shape), "compat"
+  assert broadcast.shapes_statically_compatible(self.lhs.type.shape, self.rhs.type.shape), "static"
+  if self.output.type.shape is not None:
     assert broadcast.shapes_output_compatible(
-        self.lhs.shape, self.rhs.shape, self.output.shape
+        self.lhs.type.shape, self.rhs.type.shape, self.output.type.shape
     ), "output"
 """)
     bounds_list = z3_emitter_lib.list_required_bounds(
@@ -201,20 +202,20 @@ if self.lhs.shape is not None and self.rhs.shape is not None:
     """Tests `broadcast.dim` and `broadcast.right_aligned_dim` semantics in Z3."""
     module = self._compile_broadcast_verifier("""
 assert (
-    self.lhs.shape is not None
-    and self.rhs.shape is not None
-    and self.output.shape is not None
+    self.lhs.type.shape is not None
+    and self.rhs.type.shape is not None
+    and self.output.type.shape is not None
 ), "ranked"
-assert broadcast.shapes_compatible(self.lhs.shape, self.rhs.shape), "compat"
+assert broadcast.shapes_compatible(self.lhs.type.shape, self.rhs.type.shape), "compat"
 expected_rank = (
-    len(self.lhs.shape)
-    if len(self.lhs.shape) > len(self.rhs.shape)
-    else len(self.rhs.shape)
+    len(self.lhs.type.shape)
+    if len(self.lhs.type.shape) > len(self.rhs.type.shape)
+    else len(self.rhs.type.shape)
 )
-assert len(self.output.shape) == expected_rank, "rank"
-for i in range(len(self.output.shape)):
-  assert self.output.shape[i] == broadcast.right_aligned_dim(
-      self.lhs.shape, self.rhs.shape, len(self.output.shape), i
+assert len(self.output.type.shape) == expected_rank, "rank"
+for i in range(len(self.output.type.shape)):
+  assert self.output.type.shape[i] == broadcast.right_aligned_dim(
+      self.lhs.type.shape, self.rhs.type.shape, len(self.output.type.shape), i
   ), "dim"
 """)
     generator = z3_emitter_lib.Z3InputGenerator(
@@ -262,12 +263,12 @@ for i in range(len(self.output.shape)):
   def test_shapes_compatible_vs_statically_compatible_z3(self):
     """Compares `shapes_compatible` and `shapes_statically_compatible` in Z3."""
     compat_mod = self._compile_broadcast_verifier("""
-assert self.lhs.shape is not None and self.rhs.shape is not None, "ranked"
-assert broadcast.shapes_compatible(self.lhs.shape, self.rhs.shape), "compat"
+assert self.lhs.type.shape is not None and self.rhs.type.shape is not None, "ranked"
+assert broadcast.shapes_compatible(self.lhs.type.shape, self.rhs.type.shape), "compat"
 """)
     static_mod = self._compile_broadcast_verifier("""
-assert self.lhs.shape is not None and self.rhs.shape is not None, "ranked"
-assert broadcast.shapes_statically_compatible(self.lhs.shape, self.rhs.shape), "static"
+assert self.lhs.type.shape is not None and self.rhs.type.shape is not None, "ranked"
+assert broadcast.shapes_statically_compatible(self.lhs.type.shape, self.rhs.type.shape), "static"
 """)
     compat_gen = z3_emitter_lib.Z3InputGenerator(
         compat_mod, 'test.BroadcastOp', bounds={'len(lhs.shape)': 4}
@@ -329,12 +330,12 @@ assert broadcast.shapes_statically_compatible(self.lhs.shape, self.rhs.shape), "
     """Tests `shapes_output_compatible` and `tensors_broadcastable` in Z3."""
     out_mod = self._compile_broadcast_verifier("""
 assert (
-    self.lhs.shape is not None
-    and self.rhs.shape is not None
-    and self.output.shape is not None
+    self.lhs.type.shape is not None
+    and self.rhs.type.shape is not None
+    and self.output.type.shape is not None
 ), "ranked"
 assert broadcast.shapes_output_compatible(
-    self.lhs.shape, self.rhs.shape, self.output.shape
+    self.lhs.type.shape, self.rhs.type.shape, self.output.type.shape
 ), "out"
 """)
     out_gen = z3_emitter_lib.Z3InputGenerator(
@@ -399,7 +400,7 @@ assert broadcast.tensors_broadcastable(self.lhs, self.rhs, self.output), "trait"
     opt_shape_sort: Any = domain.get_or_create_sort(
         generator, '!clover.optional<!clover.list<si64>>'
     )
-    shape_opt = tensor_expr.members.shape
+    shape_opt = utils.unwrap_value_expr(tensor_expr).members.shape
     if not z3.is_true(
         model.eval(opt_shape_sort.is_some(shape_opt), model_completion=True)
     ):
@@ -452,9 +453,15 @@ assert broadcast.tensors_broadcastable(self.lhs, self.rhs, self.output), "trait"
     trait_gen.solver.push()
     try:
       trait_gen.solver.add(
-          opt_shape_sort.is_some(members.lhs.members.shape),
-          opt_shape_sort.is_some(members.rhs.members.shape),
-          opt_shape_sort.is_some(members.output.members.shape),
+          opt_shape_sort.is_some(
+              utils.unwrap_value_expr(members.lhs).members.shape
+          ),
+          opt_shape_sort.is_some(
+              utils.unwrap_value_expr(members.rhs).members.shape
+          ),
+          opt_shape_sort.is_some(
+              utils.unwrap_value_expr(members.output).members.shape
+          ),
       )
       self.assertEqual(self._check(trait_gen.solver), z3.sat)
       for _ in range(5):

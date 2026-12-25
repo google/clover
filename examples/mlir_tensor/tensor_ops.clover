@@ -67,12 +67,12 @@ def is_bitcast_elem_type(elem_type: type_meta) -> bool:
   )
 
 
-def tensors_shapes_compatible(a: tensor, b: tensor) -> bool:
+def tensors_shapes_compatible(a: value[tensor], b: value[tensor]) -> bool:
   """Returns True if `a` or `b` is unranked or their shapes are compatible."""
   return (
       not clover.is_ranked(a)
       or not clover.is_ranked(b)
-      or clover.shapes_compatible(a.shape, b.shape)
+      or clover.shapes_compatible(a.type.shape, b.type.shape)
   )
 
 
@@ -80,20 +80,20 @@ class BitcastOp(clover.Verifier, tensor.BitcastOp):
   """Verifier for `tensor.bitcast`."""
 
   def verify(self):
-    assert is_bitcast_elem_type(self.source.element_type), (
+    assert is_bitcast_elem_type(self.source.type.element_type), (
         'operand #0 must be tensor of signless integer or unsigned integer or'
         ' signed integer or floating-point values'
     )
-    assert is_bitcast_elem_type(self.dest.element_type), (
+    assert is_bitcast_elem_type(self.dest.type.element_type), (
         'result #0 must be tensor of signless integer or unsigned integer or'
         ' signed integer or floating-point values'
     )
     # Identical element types are always width-compatible; otherwise both
     # widths must be known (see `FINDINGS_TENSOR.md` #2) and equal.
-    src_width = bitcast_width(self.source.element_type)
-    dst_width = bitcast_width(self.dest.element_type)
+    src_width = bitcast_width(self.source.type.element_type)
+    dst_width = bitcast_width(self.dest.type.element_type)
     assert (
-        self.source.element_type == self.dest.element_type
+        self.source.type.element_type == self.dest.type.element_type
         or (src_width > 0 and src_width == dst_width)
     ) and tensors_shapes_compatible(
         self.source, self.dest
@@ -105,7 +105,7 @@ class CastOp(clover.Verifier, tensor.CastOp):
 
   def verify(self):
     assert (
-        self.source.element_type == self.dest.element_type
+        self.source.type.element_type == self.dest.type.element_type
         and tensors_shapes_compatible(self.source, self.dest)
     ), 'are cast incompatible'
 
@@ -119,16 +119,16 @@ class ConcatOp(clover.Verifier, tensor.ConcatOp):
       assert clover.is_ranked(inp), 'must be variadic of ranked tensor'
     assert clover.is_ranked(self.result), 'result #0 must be ranked tensor'
     assert len(self.inputs) >= 1, 'requires at least one input'
-    rank = len(self.result.shape)
+    rank = len(self.result.type.shape)
     for i in range(len(self.inputs)):
       inp = self.inputs[i]
       if clover.is_ranked(inp):
         assert (
-            len(inp.shape) == rank
+            len(inp.type.shape) == rank
         ), 'rank of concatenated inputs must match result rank'
     for i in range(len(self.inputs)):
       assert (
-          self.inputs[i].element_type == self.result.element_type
+          self.inputs[i].type.element_type == self.result.type.element_type
       ), 'inputs and result element type must match'
     # clover: upstream-crash(FINDINGS_TENSOR #1)
     assert self.dim >= 0, 'concatenation dim must be non-negative'
@@ -139,11 +139,11 @@ class ConcatOp(clover.Verifier, tensor.ConcatOp):
     concat_dynamic = False
     for axis in range(rank):
       if axis == self.dim:
-        concat_dynamic = clover.is_dynamic_dim(self.result.shape[axis])
+        concat_dynamic = clover.is_dynamic_dim(self.result.type.shape[axis])
         for j in range(len(self.inputs)):
           inp_j = self.inputs[j]
           if clover.is_ranked(inp_j):
-            dim_j = inp_j.shape[axis]
+            dim_j = inp_j.type.shape[axis]
             if clover.is_dynamic_dim(dim_j):
               concat_dynamic = True
             else:
@@ -156,7 +156,7 @@ class ConcatOp(clover.Verifier, tensor.ConcatOp):
               inp_k = self.inputs[k]
               if clover.is_ranked(inp_k):
                 assert clover.dims_compatible(
-                    inp_k.shape[axis], inp_j.shape[axis]
+                    inp_k.type.shape[axis], inp_j.type.shape[axis]
                 ), (
                     'static concatenation size mismatch along non-concatenated'
                     f' dimension {axis}'
@@ -165,14 +165,14 @@ class ConcatOp(clover.Verifier, tensor.ConcatOp):
       if axis == self.dim:
         if not concat_dynamic:
           assert (
-              concat_sum == self.result.shape[axis]
+              concat_sum == self.result.type.shape[axis]
           ), 'does not match inferred shape'
       else:
         for j in range(len(self.inputs)):
           inp_j = self.inputs[j]
           if clover.is_ranked(inp_j):
             assert clover.dims_compatible(
-                inp_j.shape[axis], self.result.shape[axis]
+                inp_j.type.shape[axis], self.result.type.shape[axis]
             ), 'does not match inferred shape'
 
 
@@ -184,14 +184,14 @@ class ReshapeOp(clover.Verifier, tensor.ReshapeOp):
         self.shape
     ), 'operand #1 must be 1D tensor of signless integer or index values'
     assert (
-        len(self.shape.shape) == 1
+        len(self.shape.type.shape) == 1
     ), 'operand #1 must be 1D tensor of signless integer or index values'
     assert (
-        not isinstance(self.shape.element_type, float)
-        and not isinstance(self.shape.element_type, complex)
-        and not isinstance(self.shape.element_type, quantized)
+        not isinstance(self.shape.type.element_type, float)
+        and not isinstance(self.shape.type.element_type, complex)
+        and not isinstance(self.shape.type.element_type, quantized)
     ), 'operand #1 must be 1D tensor of signless integer or index values'
-    assert self.shape.element_type not in [
+    assert self.shape.type.element_type not in [
         si2,
         si4,
         si8,
@@ -205,7 +205,7 @@ class ReshapeOp(clover.Verifier, tensor.ReshapeOp):
         ui32,
         ui64,
     ], 'operand #1 must be 1D tensor of signless integer or index values'
-    assert self.source.element_type == self.result.element_type, (
+    assert self.source.type.element_type == self.result.type.element_type, (
         'element types of source and destination tensor types should be the'
         ' same'
     )
@@ -216,14 +216,14 @@ class ReshapeOp(clover.Verifier, tensor.ReshapeOp):
           and clover.has_static_shape(self.result)
       ):
         assert clover.num_static_elements(
-            self.source.shape
+            self.source.type.shape
         ) == clover.num_static_elements(
-            self.result.shape
+            self.result.type.shape
         ), 'source and destination tensor should have the same number of elements'
-      assert not clover.is_dynamic_dim(self.shape.shape[0]), (
+      assert not clover.is_dynamic_dim(self.shape.type.shape[0]), (
           'cannot use shape operand with dynamic length to reshape to'
           ' statically-ranked tensor type'
       )
       assert (
-          self.shape.shape[0] == len(self.result.shape)
+          self.shape.type.shape[0] == len(self.result.type.shape)
       ), "length of shape operand differs from the result's tensor rank"

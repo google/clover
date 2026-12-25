@@ -26,6 +26,31 @@ from clover.cpp_emitter import emitc_utils
 from clover.cpp_emitter import prologue
 
 
+class _GuardEmitter:
+  """Minimal fake emitter for testing `emit_verifier_prologue`."""
+
+  def __init__(self, target_namespace: str = ''):
+    self.is_verifier = True
+    self.has_op_receiver = True
+    self.fn_args: list[ir.Value] = []
+    self.target_namespace = target_namespace
+    self.struct_metadata: dict[str, prologue.StructMetadata] = {}
+    self.struct_num_operands: dict[str, int] = {}
+    self.struct_num_results: dict[str, int] = {}
+    self.struct_min_operands: dict[str, int] = {}
+    self.struct_min_results: dict[str, int] = {}
+    self.struct_has_operand_segments: dict[str, bool] = {}
+    self.struct_has_result_segments: dict[str, bool] = {}
+    self.struct_operand_groups = {}
+    self.struct_result_groups = {}
+    self.struct_attr_members = {}
+    self.struct_member_types = {}
+    self.struct_member_ods_getters = {}
+
+  def get_clover_type(self, ir_t: ir.Type) -> types_mod.Type:
+    return types_mod.parse_clover_type(str(ir_t))
+
+
 class PrologueTest(absltest.TestCase):
   """Tests for verifier prologue snippet helpers in `prologue.py`."""
 
@@ -949,30 +974,7 @@ class PrologueTest(absltest.TestCase):
         self.ctx,
     )
 
-    class GuardEmitter:
-
-      def __init__(self):
-        self.is_verifier = True
-        self.has_op_receiver = True
-        self.fn_args: list[ir.Value] = []
-        self.target_namespaces: tuple[str, ...] = ()
-        self.struct_metadata: dict[str, prologue.StructMetadata] = {}
-        self.struct_num_operands: dict[str, int] = {}
-        self.struct_num_results: dict[str, int] = {}
-        self.struct_min_operands: dict[str, int] = {}
-        self.struct_min_results: dict[str, int] = {}
-        self.struct_has_operand_segments: dict[str, bool] = {}
-        self.struct_has_result_segments: dict[str, bool] = {}
-        self.struct_operand_groups = {}
-        self.struct_result_groups = {}
-        self.struct_attr_members = {}
-        self.struct_member_types = {}
-        self.struct_member_ods_getters = {}
-
-      def get_clover_type(self, ir_t: ir.Type) -> types_mod.Type:
-        return types_mod.parse_clover_type(str(ir_t))
-
-    emitter = GuardEmitter()
+    emitter = _GuardEmitter()
     prologue.populate_struct_metadata(emitter, mod)
     func_op = [op for op in mod.body.operations if isinstance(op, func.FuncOp)][
         0
@@ -987,6 +989,292 @@ class PrologueTest(absltest.TestCase):
     self.assertIn('opt_in must be a shaped type', mod_str)
     self.assertIn('var_in must be shaped types', mod_str)
     self.assertIn('sub_in must be a shaped type', mod_str)
+
+  def test_emit_verifier_prologue_guards_value_type_members(self):
+    """Emits fallible type guards for scalar and shaped `ValueType` members."""
+    mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_struct"() {
+            sym_name = "shaped",
+            members = [{name = "shape", type = !clover.optional<!clover.list<si64>>}]
+          } : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "tensor",
+            parent = "shaped",
+            members = [{name = "shape", type = !clover.optional<!clover.list<si64>>}]
+          } : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "custom_shaped",
+            parent = "shaped",
+            members = []
+          } : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "test.ValueGuardOp",
+            members = [
+              {name = "cond", type = !clover.value<i1>, ods_operand_index = 0 : i64},
+              {name = "msg", type = !clover.value<!clover.string>, ods_operand_index = 1 : i64},
+              {name = "opt_n", type = !clover.optional<!clover.value<si32>>, ods_operand_index = 2 : i64, is_optional = true},
+              {name = "any_val", type = !clover.value<!clover.runtime_type>, ods_operand_index = 3 : i64},
+              {name = "var_f32", type = !clover.list<!clover.value<f32>>, ods_operand_index = 4 : i64, is_variadic = true},
+              {name = "byte_val", type = !clover.value<i8>, ods_operand_index = 5 : i64},
+              {name = "f8_val", type = !clover.value<f8E4M3FN>, ods_operand_index = 6 : i64},
+              {name = "f6_val", type = !clover.value<f6E2M3FN>, ods_operand_index = 7 : i64},
+              {name = "f4_val", type = !clover.value<f4E2M1FN>, ods_operand_index = 8 : i64},
+              {name = "cplx_f64", type = !clover.value<complex<f64>>, ods_operand_index = 9 : i64},
+              {name = "opt_cplx_f32", type = !clover.optional<!clover.value<complex<f32>>>, ods_operand_index = 10 : i64, is_optional = true},
+              {name = "quant_val", type = !clover.value<!clover.imported_mlir_type>, ods_operand_index = 11 : i64},
+              {name = "s_val", type = !clover.value<!clover.typeref<shaped>>, ods_operand_index = 12 : i64},
+              {name = "sub_val", type = !clover.value<!clover.typeref<custom_shaped>>, ods_operand_index = 13 : i64},
+              {name = "i32_val", type = !clover.value<i32>, ods_operand_index = 14 : i64},
+              {name = "ui32_val", type = !clover.value<ui32>, ods_operand_index = 15 : i64},
+              {name = "cplx_i32", type = !clover.value<complex<i32>>, ods_operand_index = 16 : i64},
+              {name = "t_val", type = !clover.value<!clover.typeref<tensor>>, ods_result_index = 0 : i64}
+            ]
+          } : () -> ()
+          func.func @verify(%arg0: !emitc.opaque<"test::ValueGuardOp">)
+              attributes {clover_base_op = "test.ValueGuardOp"} {
+            func.return
+          }
+        }
+        """,
+        self.ctx,
+    )
+
+    emitter = _GuardEmitter()
+    prologue.populate_struct_metadata(emitter, mod)
+    func_op = [op for op in mod.body.operations if isinstance(op, func.FuncOp)][
+        0
+    ]
+    entry_block = func_op.entry_block
+    emitter.fn_args.append(entry_block.arguments[0])
+    with ir.InsertionPoint.at_block_begin(entry_block):
+      prologue.emit_verifier_prologue(emitter, func_op)
+    mod_str = str(mod)
+    self.assertIn('.isSignlessInteger(1)', mod_str)
+    self.assertIn('cond must be a 1-bit signless integer (i1)', mod_str)
+    self.assertIn('!llvm::isa<mlir::clover::StringType>', mod_str)
+    self.assertIn('msg must be a Clover string', mod_str)
+    self.assertIn('!{}.getODSOperands(2).empty()', mod_str)
+    self.assertIn('.isSignedInteger(32)', mod_str)
+    self.assertIn('opt_n must be a 32-bit signed integer', mod_str)
+    self.assertIn('for (mlir::Value element : {}.getODSOperands(4))', mod_str)
+    self.assertIn('.isF32()', mod_str)
+    self.assertIn('var_f32 must be 32-bit floats', mod_str)
+    self.assertIn('byte_val must be an 8-bit signless integer', mod_str)
+    self.assertIn('!llvm::isa<mlir::Float8E4M3FNType>', mod_str)
+    self.assertIn('f8_val must be an f8E4M3FN float', mod_str)
+    self.assertIn('!llvm::isa<mlir::Float6E2M3FNType>', mod_str)
+    self.assertIn('!llvm::isa<mlir::Float4E2M1FNType>', mod_str)
+    self.assertIn(
+        '[](mlir::Type ty) {{ auto c ='
+        ' llvm::dyn_cast<mlir::ComplexType>(ty); return !c ||'
+        ' (!c.getElementType().isF64()); }',
+        mod_str,
+    )
+    self.assertIn('cplx_f64 must be a complex value of 64-bit floats', mod_str)
+    self.assertIn(
+        '!{}.getODSOperands(10).empty() && [](mlir::Type ty)',
+        mod_str,
+    )
+    self.assertIn('!c.getElementType().isF32()', mod_str)
+    self.assertIn('!llvm::isa<mlir::quant::QuantizedType>', mod_str)
+    self.assertIn('quant_val must be a quantized value', mod_str)
+    self.assertEqual(mod_str.count('!llvm::isa<mlir::ShapedType>'), 2)
+    self.assertIn('s_val must be a shaped type', mod_str)
+    self.assertIn('sub_val must be a shaped type', mod_str)
+    self.assertIn('i32_val must be a 32-bit signless integer', mod_str)
+    self.assertIn('.isSignlessInteger(32)', mod_str)
+    self.assertIn('ui32_val must be a 32-bit unsigned integer', mod_str)
+    self.assertIn('.isUnsignedInteger(32)', mod_str)
+    self.assertIn('!c.getElementType().isSignlessInteger(32)', mod_str)
+    self.assertIn(
+        'cplx_i32 must be a complex value of 32-bit signless integers',
+        mod_str,
+    )
+    self.assertIn('getODSResults(0)', mod_str)
+    self.assertIn('!llvm::isa<mlir::TensorType>', mod_str)
+    self.assertNotIn('any_val must be', mod_str)
+
+  def test_emit_verifier_prologue_value_type_namespace_qualification(self):
+    """Shortens qualified C++ names under non-empty `target_namespace`."""
+    mod = ir.Module.parse(
+        """
+        module {
+          "clover.declare_struct"() {
+            sym_name = "test.NsValOp",
+            members = [
+              {name = "msg", type = !clover.value<!clover.string>, ods_operand_index = 0 : i64},
+              {name = "var_cplx", type = !clover.list<!clover.value<complex<f32>>>, ods_operand_index = 1 : i64, is_variadic = true}
+            ]
+          } : () -> ()
+          func.func @verify(%arg0: !emitc.opaque<"NsValOp">)
+              attributes {clover_base_op = "test.NsValOp"} {
+            func.return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    emitter = _GuardEmitter(target_namespace='mlir::clover')
+    prologue.populate_struct_metadata(emitter, mod)
+    func_op = [op for op in mod.body.operations if isinstance(op, func.FuncOp)][
+        0
+    ]
+    entry_block = func_op.entry_block
+    emitter.fn_args.append(entry_block.arguments[0])
+    with ir.InsertionPoint.at_block_begin(entry_block):
+      prologue.emit_verifier_prologue(emitter, func_op)
+    mod_str = str(mod)
+    self.assertIn('!llvm::isa<StringType>', mod_str)
+    self.assertNotIn('mlir::clover::StringType', mod_str)
+    self.assertIn('for (Value element : {}.getODSOperands(1))', mod_str)
+    self.assertIn(
+        '[](Type ty) {{ auto c = llvm::dyn_cast<ComplexType>', mod_str
+    )
+
+  def test_emit_verifier_prologue_wildcard_value_types(self):
+    """Guards wildcard numeric inner types constructed in `StructMetadata`."""
+    mod = ir.Module.parse(
+        """
+        module {
+          func.func @verify(%arg0: !emitc.opaque<"test::WildOp">)
+              attributes {clover_base_op = "test.WildOp"} {
+            func.return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    emitter = _GuardEmitter()
+    emitter.struct_metadata['test.WildOp'] = prologue.StructMetadata(
+        member_types={
+            'si_any': types_mod.ValueType(
+                types_mod.IntegerType(width=None, signed=True)
+            ),
+            'ui_any': types_mod.ValueType(
+                types_mod.IntegerType(width=None, signed=False)
+            ),
+            'i_any': types_mod.ValueType(
+                types_mod.IntegerType(width=None, signed=None)
+            ),
+            'f_any': types_mod.ValueType(types_mod.FloatType(fmt=None)),
+            'cplx_any': types_mod.ValueType(
+                types_mod.ComplexType(element_type=None)
+            ),
+            'any_val': types_mod.ValueType(types_mod.AnyType()),
+        },
+        member_ods_getters={
+            'si_any': 'getODSOperands(0)',
+            'ui_any': 'getODSOperands(1)',
+            'i_any': 'getODSOperands(2)',
+            'f_any': 'getODSOperands(3)',
+            'cplx_any': 'getODSOperands(4)',
+            'any_val': 'getODSOperands(5)',
+        },
+        operand_groups=[
+            prologue.OdsGroupInfo(index=0, name='si_any'),
+            prologue.OdsGroupInfo(index=1, name='ui_any'),
+            prologue.OdsGroupInfo(index=2, name='i_any'),
+            prologue.OdsGroupInfo(index=3, name='f_any'),
+            prologue.OdsGroupInfo(index=4, name='cplx_any'),
+            prologue.OdsGroupInfo(index=5, name='any_val'),
+        ],
+    )
+    func_op = [op for op in mod.body.operations if isinstance(op, func.FuncOp)][
+        0
+    ]
+    entry_block = func_op.entry_block
+    emitter.fn_args.append(entry_block.arguments[0])
+    with ir.InsertionPoint.at_block_begin(entry_block):
+      prologue.emit_verifier_prologue(emitter, func_op)
+    mod_str = str(mod)
+    self.assertIn('.isSignedInteger()', mod_str)
+    self.assertIn('.isUnsignedInteger()', mod_str)
+    self.assertIn('!llvm::isa<mlir::IntegerType>', mod_str)
+    self.assertIn('!llvm::isa<mlir::FloatType>', mod_str)
+    self.assertIn('!llvm::isa<mlir::ComplexType>', mod_str)
+    self.assertNotIn('any_val must be', mod_str)
+
+  def test_emit_verifier_prologue_rejects_unsupported_value_types(self):
+    """Rejects unhandled concrete `ValueType` inner types instead of skipping."""
+    list_wrapped_val = types_mod.ValueType.__new__(types_mod.ValueType)
+    list_wrapped_val.inner_type = types_mod.ListType(types_mod.IntegerType(32))
+    for bad_name, bad_member_type, expected_msg in [
+        (
+            'test.BadOp',
+            list_wrapped_val,
+            'Unsupported ValueType inner type for prologue guard',
+        ),
+        (
+            'test.BadTypeRefOp',
+            types_mod.ValueType(types_mod.TypeRef('unknown')),
+            "Unsupported ValueType inner TypeRef for prologue guard: 'unknown'",
+        ),
+    ]:
+      bad_mod = ir.Module.parse(
+          f"""
+          module {{
+            func.func @verify(%arg0: !emitc.opaque<"test::BadOp">)
+                attributes {{clover_base_op = "{bad_name}"}} {{
+              func.return
+            }}
+          }}
+          """,
+          self.ctx,
+      )
+      bad_emitter = _GuardEmitter()
+      bad_emitter.struct_metadata[bad_name] = prologue.StructMetadata(
+          member_types={'bad': bad_member_type},
+          member_ods_getters={'bad': 'getODSOperands(0)'},
+          operand_groups=[prologue.OdsGroupInfo(index=0, name='bad')],
+      )
+      bad_fn = [
+          op for op in bad_mod.body.operations if isinstance(op, func.FuncOp)
+      ][0]
+      bad_block = bad_fn.entry_block
+      bad_emitter.fn_args.append(bad_block.arguments[0])
+      with ir.InsertionPoint.at_block_begin(bad_block):
+        with self.assertRaisesRegex(ValueError, expected_msg):
+          prologue.emit_verifier_prologue(bad_emitter, bad_fn)
+
+  def test_emit_verifier_prologue_value_types_without_ods_getter(self):
+    """Uses typed op getters (and null-guards optionals) without ODS getters."""
+    no_ods_mod = ir.Module.parse(
+        """
+        module {
+          func.func @verify(%arg0: !emitc.opaque<"test::NoOdsOp">)
+              attributes {clover_base_op = "test.NoOdsOp"} {
+            func.return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    no_ods_emitter = _GuardEmitter()
+    no_ods_emitter.struct_metadata['test.NoOdsOp'] = prologue.StructMetadata(
+        member_types={
+            'cond': types_mod.ValueType(types_mod.BoolType()),
+            'opt_n': types_mod.OptionalType(
+                types_mod.ValueType(types_mod.IntegerType(32))
+            ),
+        },
+    )
+    no_ods_fn = [
+        op for op in no_ods_mod.body.operations if isinstance(op, func.FuncOp)
+    ][0]
+    no_ods_block = no_ods_fn.entry_block
+    no_ods_emitter.fn_args.append(no_ods_block.arguments[0])
+    with ir.InsertionPoint.at_block_begin(no_ods_block):
+      prologue.emit_verifier_prologue(no_ods_emitter, no_ods_fn)
+    no_ods_str = str(no_ods_mod)
+    self.assertIn('getCond()', no_ods_str)
+    self.assertIn('getOptN()', no_ods_str)
+    self.assertIn('!{}.getCond().getType().isSignlessInteger(1)', no_ods_str)
+    self.assertIn(
+        '{}.getOptN() && !{}.getOptN().getType().isSignlessInteger(32)',
+        no_ods_str,
+    )
 
 
 if __name__ == '__main__':

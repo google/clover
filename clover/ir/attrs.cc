@@ -17,56 +17,6 @@
 
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/StringSwitch.h"  // IWYU pragma: keep
-#include "llvm/Support/Casting.h"
-#include "mlir/IR/Attributes.h"
-#include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/BuiltinTypes.h"  // IWYU pragma: keep
-#include "mlir/IR/DialectImplementation.h"
-#include "mlir/IR/Types.h"
-#include "mlir/Support/LogicalResult.h"
-#include "clover/ir/dialect.h"
 
 // Include auto-generated TableGen definitions for enums.
 #include "clover/ir/clover_attrs_cc.cc.inc"
-
-namespace mlir::clover {
-
-::mlir::Attribute CloverDialect::parseAttribute(
-    ::mlir::DialectAsmParser& parser, ::mlir::Type type) const {
-  ::llvm::StringRef attrTag;
-  if (failed(parser.parseKeyword(&attrTag))) return {};
-
-  if (attrTag == "runtime_type_kind") {
-    bool hasAngle = parser.parseOptionalLess().succeeded();
-    ::llvm::StringRef enumStr;
-    if (failed(parser.parseKeyword(&enumStr))) return {};
-    if (hasAngle && failed(parser.parseGreater())) return {};
-    auto val = symbolizeRuntimeTypeKind(enumStr);
-    if (!val) {
-      parser.emitError(parser.getCurrentLocation(),
-                       "invalid runtime type kind: ")
-          << enumStr;
-      return {};
-    }
-    return RuntimeTypeKindAttr::get(getContext(), *val);
-  }
-
-  return ::mlir::OpaqueAttr::get(
-      ::mlir::StringAttr::get(getContext(), getNamespace()),
-      parser.getFullSymbolSpec(), type);
-}
-
-void CloverDialect::printAttribute(::mlir::Attribute attr,
-                                   ::mlir::DialectAsmPrinter& printer) const {
-  if (auto a = ::llvm::dyn_cast<RuntimeTypeKindAttr>(attr)) {
-    printer << "runtime_type_kind<" << stringifyRuntimeTypeKind(a.getValue())
-            << ">";
-    return;
-  }
-  if (auto opaqueAttr = ::llvm::dyn_cast<::mlir::OpaqueAttr>(attr)) {
-    printer << opaqueAttr.getAttrData();
-    return;
-  }
-}
-
-}  // namespace mlir::clover

@@ -26,6 +26,11 @@ load(
     "resolve_verifier_targets",
 )
 
+_E2E_OP_HEADER_LABEL = Label("//clover/test:e2e_mlir_ops.h")
+_E2E_OP_HEADER = paths.join(
+    _E2E_OP_HEADER_LABEL.package,
+    _E2E_OP_HEADER_LABEL.name,
+)
 _EXPECT_TYPE_CHECKING = False
 _EXPECTED_HARNESS_HEADER_LABEL = Label(
     "//clover/testing/differential:diff_harness.h",
@@ -61,6 +66,11 @@ def _diff_test_custom_budget_analysis_test(ctx):
     cmd = " ".join(actions[0].argv)
     asserts.true(env, "--samples_per_op=7" in cmd, cmd)
     asserts.true(env, "--probe_budget=9" in cmd, cmd)
+    asserts.true(
+        env,
+        "--runtime_constraints_header=" + _E2E_OP_HEADER in cmd,
+        cmd,
+    )
     return analysistest.end(env)
 
 diff_test_custom_budget_analysis_test = analysistest.make(
@@ -191,8 +201,6 @@ resolve_verifier_targets_test = unittest.make(
 
 def build_defs_test_suite(name = "build_defs_test"):
     """Creates the test suite for Clover differential and Z3 harness macros."""
-    e2e_op_hdr_label = Label("//clover/test:e2e_mlir_ops.h")
-    e2e_op_header = paths.join(e2e_op_hdr_label.package, e2e_op_hdr_label.name)
     custom_diff_name = name + "_custom_diff_test"
     clover_differential_test(
         name = custom_diff_name,
@@ -202,8 +210,9 @@ def build_defs_test_suite(name = "build_defs_test"):
         dialect_deps = ["//clover/test:e2e_mlir_ops"],
         diff_config = "//clover/test:e2e_diff_config.json",
         findings_doc = "//clover/test:FINDINGS_TEST.md",
-        op_header = e2e_op_header,
+        op_header = _E2E_OP_HEADER,
         probe_budget = 9,
+        runtime_constraints_header = _E2E_OP_HEADER,
         samples_per_op = 7,
         tags = ["manual"],
         verifier_lib = "//clover/test:e2e_mlir_ops_verifiers",
@@ -219,7 +228,7 @@ def build_defs_test_suite(name = "build_defs_test"):
         dialect_deps = ["//clover/test:e2e_mlir_ops"],
         diff_config = "//clover/test:e2e_diff_config.json",
         findings_doc = "//clover/test:FINDINGS_TEST.md",
-        op_header = e2e_op_header,
+        op_header = _E2E_OP_HEADER,
         tags = ["manual"],
         verifier_lib = "//clover/test:e2e_mlir_ops_verifiers",
     )
@@ -251,7 +260,7 @@ def build_defs_test_suite(name = "build_defs_test"):
         name = mutable_diff_name,
         dialect_class = "::mlir::test::TestDialect",
         dialect_deps = ["//clover/test:e2e_mlir_ops"],
-        op_header = e2e_op_header,
+        op_header = _E2E_OP_HEADER,
         tags = ["manual"],
         verifier_lib = "//clover/test:e2e_mlir_ops_verifiers_mutable",
     )
@@ -261,6 +270,12 @@ def build_defs_test_suite(name = "build_defs_test"):
         name = runner_name,
         corpus_files = [
             "//clover/test:e2e_ops_diff_test_corpus.jsonl",
+        ],
+        data = [
+            "//deps/mlir/_mlir_libs:_mlirRegisterEverything",
+        ],
+        deps = [
+            "@abseil-py//absl:app",
         ],
         diff_configs = [
             "//clover/test:e2e_diff_config.json",
@@ -347,6 +362,15 @@ def build_defs_test_suite(name = "build_defs_test"):
         ("same_pkg_abs", "//" + pkg + ":foo", [":foo.clover.mlir", paths.join(pkg, "foo.h"), ":foo"]),
         ("explicit_pkg", "//pkg/sub:verifiers", ["//pkg/sub:verifiers.clover.mlir", "pkg/sub/verifiers.h", "//pkg/sub:verifiers"]),
         ("shorthand_pkg", "//pkg/sub", ["//pkg/sub:sub.clover.mlir", "pkg/sub/sub.h", "//pkg/sub:sub"]),
+        (
+            "canonical_ext_repo",
+            "@@ext_repo+//pkg/sub:verifiers",
+            [
+                "@@ext_repo+//pkg/sub:verifiers.clover.mlir",
+                "external/ext_repo+/pkg/sub/verifiers.h",
+                "@@ext_repo+//pkg/sub:verifiers",
+            ],
+        ),
     ]
     resolve_test_names = []
     for suffix, label_arg, expected in resolved_cases:

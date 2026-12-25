@@ -84,6 +84,8 @@ class CompilationContext:
       search_paths: Sequence[str] | None = None,
       src_path: str | None = None,
       source_text: str | None = None,
+      source_files: dict[str, str] | None = None,
+      wrap_ssa_values: bool = False,
   ):
     """Initializes a CompilationContext.
 
@@ -110,6 +112,10 @@ class CompilationContext:
         filesystem. If omitted, defaults to src_filename before normalization.
       source_text: Optional source text of the module, used for indexing
         comments and directives.
+      source_files: Optional mutable mapping populated with paths and contents
+        of actually loaded/imported source files for error snippet formatting.
+      wrap_ssa_values: Temporary migration flag. If True, resolve migrated
+        built-in modules and `ValueType`-wrapped tensor builtin signatures.
     """
     self.src_filename = utils.normalize_source_path(src_filename)
     self.src_path = src_filename if src_path is None else src_path
@@ -127,6 +133,8 @@ class CompilationContext:
         p for p in search_paths or () if p
     )
     self.source_text = source_text
+    self.source_files = source_files
+    self.wrap_ssa_values = wrap_ssa_values
     self.comment_index = (
         ast_utils.CloverCommentIndex(source_text, filename=src_filename)
         if source_text is not None

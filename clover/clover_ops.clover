@@ -18,5 +18,5 @@
 # TODO: len().
 class AssertOp(clover.Verifier, clover.AssertOp):
   def verify(self):
-    assert isinstance(self.message, str), "The assert message must be a string."
-    assert isinstance(self.condition, bool), "The failure condition must be a boolean."
+    assert isinstance(self.message.type, str), "The assert message must be a string."
+    assert isinstance(self.condition.type, bool), "The failure condition must be a boolean."

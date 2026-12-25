@@ -56,37 +56,37 @@ module {
 
   // 4. Member accessors: duplicate get_instance_member and get_scoped_member calls are deduplicated.
   // CHECK-LABEL: func.func @test_cse_get_instance_member(
-  // CHECK-SAME:    %[[STRUCT:.*]]: !clover.clover_type<STRUCT>) -> (i32, i32) {
-  // CHECK-NEXT:   %[[MEM:.*]] = clover.get_instance_member %[[STRUCT]]["field1"] : (!clover.clover_type<STRUCT>) -> i32
+  // CHECK-SAME:    %[[STRUCT:.*]]: !clover.typeref<MyStruct>) -> (i32, i32) {
+  // CHECK-NEXT:   %[[MEM:.*]] = clover.get_instance_member %[[STRUCT]]["field1"] : (!clover.typeref<MyStruct>) -> i32
   // CHECK-NOT:    clover.get_instance_member
   // CHECK:        return %[[MEM]], %[[MEM]] : i32, i32
-  func.func @test_cse_get_instance_member(%struct_val: !clover.clover_type<STRUCT>) -> (i32, i32) {
-    %0 = clover.get_instance_member %struct_val["field1"] : (!clover.clover_type<STRUCT>) -> i32
-    %1 = clover.get_instance_member %struct_val["field1"] : (!clover.clover_type<STRUCT>) -> i32
+  func.func @test_cse_get_instance_member(%struct_val: !clover.typeref<MyStruct>) -> (i32, i32) {
+    %0 = clover.get_instance_member %struct_val["field1"] : (!clover.typeref<MyStruct>) -> i32
+    %1 = clover.get_instance_member %struct_val["field1"] : (!clover.typeref<MyStruct>) -> i32
     return %0, %1 : i32, i32
   }
 
   // CHECK-LABEL: func.func @test_cse_get_scoped_member(
-  // CHECK-SAME:    %[[STRUCT:.*]]: !clover.clover_type<STRUCT>) -> (i32, i32) {
-  // CHECK-NEXT:   %[[MEM:.*]] = clover.get_scoped_member %[[STRUCT]]["field2"] : (!clover.clover_type<STRUCT>) -> i32
+  // CHECK-SAME:    %[[STRUCT:.*]]: !clover.typeref<MyStruct>) -> (i32, i32) {
+  // CHECK-NEXT:   %[[MEM:.*]] = clover.get_scoped_member %[[STRUCT]]["field2"] : (!clover.typeref<MyStruct>) -> i32
   // CHECK-NOT:    clover.get_scoped_member
   // CHECK:        return %[[MEM]], %[[MEM]] : i32, i32
-  func.func @test_cse_get_scoped_member(%struct_val: !clover.clover_type<STRUCT>) -> (i32, i32) {
-    %0 = clover.get_scoped_member %struct_val["field2"] : (!clover.clover_type<STRUCT>) -> i32
-    %1 = clover.get_scoped_member %struct_val["field2"] : (!clover.clover_type<STRUCT>) -> i32
+  func.func @test_cse_get_scoped_member(%struct_val: !clover.typeref<MyStruct>) -> (i32, i32) {
+    %0 = clover.get_scoped_member %struct_val["field2"] : (!clover.typeref<MyStruct>) -> i32
+    %1 = clover.get_scoped_member %struct_val["field2"] : (!clover.typeref<MyStruct>) -> i32
     return %0, %1 : i32, i32
   }
 
   // 5. Lists: duplicate clover.list calls with identical elements are deduplicated.
   // CHECK-LABEL: func.func @test_cse_list(
-  // CHECK-SAME:    %[[A:.*]]: i32, %[[B:.*]]: i32) -> (!clover.clover_type<TUPLE>, !clover.clover_type<TUPLE>) {
-  // CHECK-NEXT:   %[[LIST:.*]] = clover.list %[[A]], %[[B]] : i32, i32 : !clover.clover_type<TUPLE>
+  // CHECK-SAME:    %[[A:.*]]: i32, %[[B:.*]]: i32) -> (!clover.list<i32>, !clover.list<i32>) {
+  // CHECK-NEXT:   %[[LIST:.*]] = clover.list %[[A]], %[[B]] : i32, i32 : !clover.list<i32>
   // CHECK-NOT:    clover.list
-  // CHECK:        return %[[LIST]], %[[LIST]] : !clover.clover_type<TUPLE>, !clover.clover_type<TUPLE>
-  func.func @test_cse_list(%a: i32, %b: i32) -> (!clover.clover_type<TUPLE>, !clover.clover_type<TUPLE>) {
-    %0 = clover.list %a, %b : i32, i32 : !clover.clover_type<TUPLE>
-    %1 = clover.list %a, %b : i32, i32 : !clover.clover_type<TUPLE>
-    return %0, %1 : !clover.clover_type<TUPLE>, !clover.clover_type<TUPLE>
+  // CHECK:        return %[[LIST]], %[[LIST]] : !clover.list<i32>, !clover.list<i32>
+  func.func @test_cse_list(%a: i32, %b: i32) -> (!clover.list<i32>, !clover.list<i32>) {
+    %0 = clover.list %a, %b : i32, i32 : !clover.list<i32>
+    %1 = clover.list %a, %b : i32, i32 : !clover.list<i32>
+    return %0, %1 : !clover.list<i32>, !clover.list<i32>
   }
 
   // 6. Dominating blocks: redundant pure operations across nested dominating blocks are eliminated.

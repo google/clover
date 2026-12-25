@@ -203,6 +203,13 @@ def emit_list(converter: Any, node: ast.List) -> None:
     )
     return
 
+  for r in resolved_elts:
+    if ir_utils.is_non_materializable_type_meta(r):
+      raise ValueError(
+          f'Abstract type metadata `{r.type}` cannot be placed in a runtime'
+          f' list @ {converter._get_location(node)}'
+      )
+
   common_type = raw_elts[0][2]
   for _, _, e_type in raw_elts[1:]:
     try:
@@ -219,13 +226,27 @@ def emit_list(converter: Any, node: ast.List) -> None:
     return
 
   elems: list[ir.Value] = []
-  for e_node, e_val, _ in raw_elts:
+  elem_mlir_type = common_type.to_mlir_type()
+  for e_node, e_val, e_type in raw_elts:
     if e_val is None:
       coerced = converter._coerce_constant(e_node, common_type)
       if coerced is None:
         raise ValueError(
             'Cannot infer element type of empty list literal; add a type'
             f' annotation @ {converter._get_location(e_node)}'
+        )
+      e_val, _ = coerced
+    elif e_val.type != elem_mlir_type:
+      # `compute_lub` widened this element's type (e.g. `si64` to
+      # `optional[si64]` for `[1, None]`). Constants can be re-emitted at the
+      # wider type; other values cannot, since Clover IR has no op that wraps a
+      # value in an optional.
+      coerced = converter._coerce_constant(e_node, common_type)
+      if coerced is None:
+        raise ValueError(
+            f'List element of type {e_type} cannot be implicitly widened to'
+            f' the list element type {common_type} @'
+            f' {converter._get_location(e_node)}'
         )
       e_val, _ = coerced
     elems.append(e_val)
@@ -370,7 +391,8 @@ def emit_subscript(converter: Any, node: ast.Subscript) -> None:
   logging.vlog(2, f'visit_Subscript: {ast.dump(node)}')
 
   # `complex[T]`, `list[T]`, and `optional[T]` are type expressions, not
-  # indexing: the base names a type rather than a value. Anything else is an
+  # indexing: the base names a type rather than a value (`value[T]` is parsed
+  # directly in `value_resolver.resolve_annotation`). Anything else is an
   # element access.
   if isinstance(node.value, ast.Name):
     base_name = node.value.id
@@ -457,7 +479,7 @@ def handle_in_comparator(
 
   Compile-time sequences (list, tuple, and set literals, and symbols bound to
   `clover.list`) are unrolled into a series of `clover.compare{EQ}` /
-  `clover.binop{OR}` operations, while runtime lists (such as `t.shape` or
+  `clover.binop{OR}` operations, while runtime lists (such as `t.type.shape` or
   `list` parameters) lower to `clover.contains`.
 
   Args:

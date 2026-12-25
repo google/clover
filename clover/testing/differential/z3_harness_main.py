@@ -31,6 +31,7 @@ from clover.sampler import schema as schema_lib
 from clover.testing import mlir_bridge
 from clover.testing.differential import diff_config
 from clover.testing.differential import divergence
+from clover.z3_emitter import assertions
 from clover.z3_emitter import utils as z3_utils
 from clover.z3_emitter import z3_emitter_lib
 from mlir import ir
@@ -142,8 +143,6 @@ def verify_op_z3(
   # 3. Check non-vacuous (sat-when-true) and violable (sat-when-false)
   all_switches = [s.switch for s in gen.assertion_sites]
   for i, site in enumerate(gen.assertion_sites):
-    prefix_switches = [s.switch for s in gen.assertion_sites[:i]]
-
     # Sat-when-true: reachable and satisfiable with all assertions active.
     # Otherwise the site is still non-vacuous if its guard is reachable with
     # the earlier asserts held (and the op is satisfiable at all): a guarded
@@ -154,11 +153,18 @@ def verify_op_z3(
     gen.solver.add(site.guard_active_expr())
     res_true = gen.solver.check(*all_switches)
     gen.solver.pop()
+    check_prefix_switches = assertions.prefix_switches_for_site(
+        gen.assertion_sites, i
+    )
     if res_true != z3.sat:
+      guard_expr = (
+          assertions.guard_reachable_first_expr(gen.assertion_sites, i)
+          if assertions.is_tracked_site(site)
+          else site.guard_active_expr()
+      )
       if not (
           gen.solver.check(*all_switches) == z3.sat
-          and gen.solver.check(*prefix_switches, site.guard_active_expr())
-          == z3.sat
+          and gen.solver.check(*check_prefix_switches, guard_expr) == z3.sat
       ):
         raise AssertionError(
             f'Assertion #{site.index} in {op_name} ({site.loc_str}) is vacuous'
@@ -171,8 +177,8 @@ def verify_op_z3(
       div_kind = divergence.parse_divergence(site.divergence).kind
 
     gen.solver.push()
-    gen.solver.add(site.violate_expr())
-    res_false = gen.solver.check(*prefix_switches)
+    gen.solver.add(assertions.violate_first_expr(gen.assertion_sites, i))
+    res_false = gen.solver.check(*check_prefix_switches)
     gen.solver.pop()
 
     if div_kind == 'sampler-unviolable':

@@ -480,6 +480,26 @@ def resolve_annotation(
       and annot.value.id == 'complex'
   ):
     arg_type = resolve_complex_type(annot.slice, loc_str, scope, visit_node_cb)
+  elif (
+      isinstance(annot, ast.Subscript)
+      and isinstance(annot.value, ast.Name)
+      and annot.value.id == 'value'
+  ):
+    if isinstance(annot.slice, (ast.Tuple, ast.Slice)):
+      raise ValueError(
+          f'value[...] expects a single type argument @ {loc_str}'
+      )
+    inner_type = resolve_annotation(
+        annot=annot.slice,
+        kind='Value inner type',
+        loc_str=loc_str,
+        scope=scope,
+        visit_node_cb=visit_node_cb,
+    )
+    try:
+      arg_type = types_mod.ValueType(inner_type)
+    except ValueError as e:
+      raise ValueError(f'{e} @ {loc_str}') from e
   else:
     annotated_node = visit_node_cb(annot)
     annotated_type = annotated_node.type
@@ -766,21 +786,27 @@ def coerce_struct_value(
     *,
     narrowed_type: types_mod.Type | None = None,
 ) -> ir.Value:
-  """Coerces a struct or narrowed runtime SSA value to `target_type` if needed.
+  """Coerces a struct, `ValueType`, or narrowed runtime SSA value if needed.
 
   Uses formal `StructType` hierarchy queries (`is_subtype_of`) rather than raw
   IR-type comparisons to emit `clover.cast` for:
-  - Upcasts from a subtype to an ancestor struct (e.g. `tensor` -> `shaped`).
+  - Upcasts from a subtype to an ancestor struct (e.g. `tensor` -> `shaped`, or
+    `value[tensor]` -> `value[shaped]`).
   - Narrowed downcasts from an ancestor struct to a subtype (e.g. `shaped` ->
-    `tensor` after `isinstance(x, tensor)`).
-  - Narrowing a `!clover.runtime_type` local SSA value to a `StructType`. When
-    `narrowed_type` is a strict subtype of `target_type` (e.g. a `tensor`-
-    narrowed runtime value passed to a `shaped` helper parameter), emits a
-    two-step cast (`runtime_type -> narrowed_type -> target_type`) so downstream
-    analyzers see the static upcast rather than direct supertype narrowing.
+    `tensor` or `value[shaped]` -> `value[tensor]` after
+    `isinstance(x.type, tensor)`).
+  - Widening any `ValueType` (e.g. `value[tensor]` or `value[runtime_type]`)
+    to `value[Any]` (`!clover.value<!clover.clover_type<ANY>>`).
+  - Narrowing `!clover.runtime_type` / `!clover.value<!clover.runtime_type>` /
+    `!clover.value<!clover.clover_type<ANY>>` SSA values to a concrete
+    `StructType` or scalar `ValueType`. When `narrowed_type` is a strict
+    subtype of `target_type` (e.g. a `tensor`-narrowed runtime value passed to
+    a `value[shaped]` helper parameter), emits a two-step cast
+    (`runtime_type -> narrowed_type -> target_type`) so downstream analyzers see
+    the static upcast rather than direct supertype narrowing.
 
-  Non-struct targets (e.g. `Any`, primitives, lists, optionals) are returned
-  unchanged.
+  Non-struct, non-`ValueType` targets (e.g. `Any`, primitives, lists, optionals)
+  are returned unchanged.
 
   Args:
     val: The SSA value to coerce.
@@ -797,8 +823,10 @@ def coerce_struct_value(
     emitted `clover.cast` op.
 
   Raises:
-    ValueError: If `target_type` is a struct and `val`'s SSA type is neither a
-      runtime type nor related to `target_type` in the struct hierarchy.
+    ValueError: If `target_type` is a `ValueType` and `val`'s SSA type is not a
+      compatible `ValueType`, or if `target_type` is a struct and `val`'s SSA
+      type is neither a compatible runtime/any type nor related to `target_type`
+      in the struct hierarchy.
   """
 
   def _resolve_struct(t: types_mod.Type) -> types_mod.Type:
@@ -808,50 +836,119 @@ def coerce_struct_value(
       return scope.get_type(t.mnemonic())
     return t
 
+  def _coerce_struct_hierarchy(
+      ssa_inner: types_mod.Type,
+      resolved_target: types_mod.StructType,
+      narrowed_inner: types_mod.Type | None,
+      *,
+      raw_ssa_type: types_mod.Type,
+      wrap_in_value: bool,
+  ) -> ir.Value:
+    def _wrap(t: types_mod.Type) -> types_mod.Type:
+      return types_mod.ValueType(t) if wrap_in_value else t
+
+    if isinstance(ssa_inner, types_mod.StructType):
+      ssa_name = ssa_inner.mnemonic()
+    elif isinstance(ssa_inner, types_mod.TypeRef):
+      ssa_name = ssa_inner.name_val
+    else:
+      ssa_name = None
+    if ssa_name == resolved_target.mnemonic():
+      return val
+
+    can_cast = isinstance(
+        ssa_inner, (types_mod.RuntimeType, types_mod.AnyType)
+    ) or (
+        isinstance(ssa_inner, types_mod.StructType)
+        and (
+            ssa_inner.is_subtype_of(resolved_target)
+            or resolved_target.is_subtype_of(ssa_inner)
+        )
+    )
+    if not can_cast:
+      raise ValueError(
+          f'Cannot coerce SSA value of type {raw_ssa_type} to'
+          f' {_wrap(resolved_target)} @ {loc}'
+      )
+    resolved_narrowed = (
+        _resolve_struct(narrowed_inner) if narrowed_inner is not None else None
+    )
+    current = val
+    if (
+        isinstance(ssa_inner, (types_mod.RuntimeType, types_mod.AnyType))
+        and isinstance(resolved_narrowed, types_mod.StructType)
+        and resolved_narrowed.mnemonic() != resolved_target.mnemonic()
+        and resolved_narrowed.is_subtype_of(resolved_target)
+    ):
+      current = ir_utils.as_value(
+          clover_ops.cast(
+              result=_wrap(resolved_narrowed).to_mlir_type(),
+              input=current,
+              loc=loc,
+          )
+      )
+    return ir_utils.as_value(
+        clover_ops.cast(
+            result=_wrap(resolved_target).to_mlir_type(),
+            input=current,
+            loc=loc,
+        )
+    )
+
+  if isinstance(target_type, types_mod.ValueType):
+    ssa_val_type = types_mod.parse_clover_type(str(val.type))
+    if not isinstance(ssa_val_type, types_mod.ValueType):
+      raise ValueError(
+          f'Cannot coerce non-ValueType {ssa_val_type} to {target_type} @ {loc}'
+      )
+    resolved_target_inner = _resolve_struct(target_type.inner_type)
+    if not isinstance(resolved_target_inner, types_mod.StructType):
+      target_mlir = target_type.to_mlir_type()
+      if str(val.type) == str(target_mlir):
+        return val
+      if not isinstance(resolved_target_inner, types_mod.RuntimeType) and (
+          isinstance(
+              ssa_val_type.inner_type,
+              (types_mod.RuntimeType, types_mod.AnyType),
+          )
+          or target_type.describes(ssa_val_type)
+          or (
+              isinstance(narrowed_type, types_mod.ValueType)
+              and target_type.describes(narrowed_type)
+          )
+      ):
+        return ir_utils.as_value(
+            clover_ops.cast(
+                result=target_mlir,
+                input=val,
+                loc=loc,
+            )
+        )
+      raise ValueError(
+          f'Cannot coerce SSA value of type {ssa_val_type} to {target_type} @'
+          f' {loc}'
+      )
+    return _coerce_struct_hierarchy(
+        _resolve_struct(ssa_val_type.inner_type),
+        resolved_target_inner,
+        narrowed_type.inner_type
+        if isinstance(narrowed_type, types_mod.ValueType)
+        else None,
+        raw_ssa_type=ssa_val_type,
+        wrap_in_value=True,
+    )
+
   resolved_target = _resolve_struct(target_type)
   if not isinstance(resolved_target, types_mod.StructType):
     return val
 
   ssa_type = _resolve_struct(types_mod.parse_clover_type(str(val.type)))
-  if isinstance(ssa_type, types_mod.StructType):
-    ssa_name = ssa_type.mnemonic()
-  elif isinstance(ssa_type, types_mod.TypeRef):
-    ssa_name = ssa_type.name_val
-  else:
-    ssa_name = None
-  if ssa_name == resolved_target.mnemonic():
-    return val
-
-  can_cast = isinstance(
-      ssa_type, (types_mod.RuntimeType, types_mod.AnyType)
-  ) or (
-      isinstance(ssa_type, types_mod.StructType)
-      and (
-          ssa_type.is_subtype_of(resolved_target)
-          or resolved_target.is_subtype_of(ssa_type)
-      )
-  )
-  if not can_cast:
-    raise ValueError(
-        f'Cannot coerce SSA value of type {ssa_type} to {resolved_target} @'
-        f' {loc}'
-    )
-  resolved_narrowed = (
-      _resolve_struct(narrowed_type) if narrowed_type is not None else None
-  )
-  if (
-      isinstance(ssa_type, (types_mod.RuntimeType, types_mod.AnyType))
-      and isinstance(resolved_narrowed, types_mod.StructType)
-      and resolved_narrowed.mnemonic() != resolved_target.mnemonic()
-      and resolved_narrowed.is_subtype_of(resolved_target)
-  ):
-    val = ir_utils.as_value(
-        clover_ops.cast(
-            result=resolved_narrowed.to_mlir_type(), input=val, loc=loc
-        )
-    )
-  return ir_utils.as_value(
-      clover_ops.cast(result=resolved_target.to_mlir_type(), input=val, loc=loc)
+  return _coerce_struct_hierarchy(
+      ssa_type,
+      resolved_target,
+      narrowed_type,
+      raw_ssa_type=ssa_type,
+      wrap_in_value=False,
   )
 
 

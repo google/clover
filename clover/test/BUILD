@@ -159,6 +159,7 @@ clover_verifier_library(
     op_header = "clover/test/e2e_ops_stub.h",
     td_deps = [":e2e_ops_td_files"],
     td_file = "clover/test/e2e_ops.td",
+    wrap_ssa_values = True,
     deps = [
         ":e2e_helpers",
         ":e2e_prefixed_helpers",
@@ -173,6 +174,7 @@ clover_verifier_library(
     json_schema = ":e2e_ops.td.json",
     op_deps = [":e2e_ops_stub"],
     op_header = "clover/test/e2e_ops_stub.h",
+    wrap_ssa_values = True,
     deps = [
         ":e2e_helpers",
         ":e2e_prefixed_helpers",
@@ -231,6 +233,7 @@ clover_verifier_library(
     json_schema = ":e2e_ops.td.json",
     op_deps = [":e2e_mlir_ops"],
     op_header = "clover/test/e2e_mlir_ops.h",
+    wrap_ssa_values = True,
     deps = [
         ":e2e_helpers",
         ":e2e_prefixed_helpers",
@@ -245,6 +248,7 @@ clover_verifier_library(
     json_schema = ":e2e_ops.td.json",
     op_deps = [":e2e_mlir_ops"],
     op_header = "clover/test/e2e_mlir_ops.h",
+    wrap_ssa_values = True,
     deps = [
         ":e2e_helpers",
         ":e2e_prefixed_helpers",
@@ -272,6 +276,7 @@ clover_verifier_library(
     json_schema = ":e2e_ops.td.json",
     op_deps = [":e2e_mlir_ops"],
     op_header = "clover/test/e2e_mlir_ops.h",
+    wrap_ssa_values = True,
     deps = [
         ":e2e_helpers",
         ":e2e_prefixed_helpers",
@@ -341,6 +346,7 @@ clover_verifier_library(
     clover_src = "e2e_ops.clover",
     json_schema = ":e2e_ops.td.json",
     op_header = "clover/test/e2e_ops_stub.h",
+    wrap_ssa_values = True,
     deps = [
         ":e2e_helpers",
         ":e2e_prefixed_helpers",
@@ -385,6 +391,7 @@ clover_verifier_library(
     json_schema = ":e2e_ops.td.json",
     op_deps = [":e2e_mlir_ops"],
     op_header = "clover/test/e2e_mlir_ops.h",
+    wrap_ssa_values = True,
 )
 
 cc_test(
@@ -416,6 +423,7 @@ py_test(
         "//clover/testing:mlir_bridge",
         "//clover/z3_emitter:domain",
         "//clover/z3_emitter:types",
+        "//clover/z3_emitter:utils",
         "//clover/z3_emitter:z3_emitter_lib",
         "//clover/z3_emitter:z3_emitter_test_lib",
         "//deps/mlir:func_dialect",

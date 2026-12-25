@@ -21,6 +21,7 @@ from typing import Any, cast
 from absl import logging
 from clover import clover_ops
 from clover import types as types_mod
+from clover.cloverc import ast_utils
 from clover.cloverc import ir_utils
 from clover.cloverc import scope as scope_mod
 from clover.cloverc import value_resolver
@@ -30,7 +31,9 @@ from mlir import ir
 def _emit_class_constant_attribute(
     converter: Any,
     node: ast.Attribute,
-    value_type: types_mod.StructType | types_mod.AttributeType,
+    value_type: (
+        types_mod.StructType | types_mod.AttributeType | types_mod.ValueType
+    ),
     loc: ir.Location,
 ) -> bool:
   """Resolves a class-level constant attribute access if defined on value_type.
@@ -38,7 +41,7 @@ def _emit_class_constant_attribute(
   Args:
     converter: The CloverConverter instance.
     node: The `ast.Attribute` node being accessed.
-    value_type: The struct or attribute type of the base expression.
+    value_type: The struct, attribute, or value type of the base expression.
     loc: The IR location of the attribute access.
 
   Returns:
@@ -111,7 +114,16 @@ def _emit_import_attribute(
   if import_symbol is None:
     if not is_mod_imported:
       raise ValueError(f'Module "{mod_path}" is not imported @ {loc}')
-    import_symbol = global_ctx.modules[mod_path].get_symbol(node.attr)
+    mod_scope = global_ctx.modules[mod_path]
+    try:
+      import_symbol = mod_scope.get_symbol(node.attr)
+    except ValueError as e:
+      hint = ast_utils.format_close_matches(
+          node.attr, mod_scope.symbol_table.keys()
+      )
+      raise ValueError(
+          f'Module "{mod_path}" has no symbol "{node.attr}"{hint} @ {loc}'
+      ) from e
   sym_val = import_symbol.value
   in_nested_scope = (
       converter.scope.parent is not None
@@ -166,6 +178,12 @@ def _emit_scoped_member_attribute(
   """
   represented_type = value_type.represented_type
   if isinstance(represented_type, types_mod.EnumType):
+    if represented_type.values and node.attr not in represented_type.values:
+      valid = ', '.join(sorted(represented_type.values))
+      raise ValueError(
+          f'Enum {represented_type.mnemonic()} has no member {node.attr!r};'
+          f' valid members: {valid} @ {loc}'
+      )
     converter._resolve_node(
         node,
         clover_ops.get_scoped_member(
@@ -176,24 +194,36 @@ def _emit_scoped_member_attribute(
         ),
         represented_type,
     )
+  elif isinstance(represented_type, types_mod.RuntimeType):
+    raise ValueError(
+        f'Cannot access member {node.attr} on unspecialized runtime type;'
+        ' narrow it first with `isinstance(x.type, tensor)` or'
+        f' `isinstance(x.type, shaped)` @ {loc}'
+    )
   else:
-    raise ValueError(f'Unsupported meta attribute type: {represented_type}')
+    raise ValueError(
+        f'Cannot access member {node.attr} on type {represented_type} @ {loc}'
+    )
 
 
 def _emit_struct_or_attribute_member(
     converter: Any,
     node: ast.Attribute,
     value: ir.Value,
-    value_type: types_mod.StructType | types_mod.AttributeType,
+    value_type: (
+        types_mod.StructType | types_mod.AttributeType | types_mod.ValueType
+    ),
     loc: ir.Location,
 ) -> None:
-  """Emits member access on a struct or attribute value, widening ints if needed.
+  """Emits member access on a struct, attribute, or value type.
+
+  Widens integer members to the default integer type if needed.
 
   Args:
     converter: The CloverConverter instance.
     node: The `ast.Attribute` node being accessed.
-    value: The SSA value of the struct or attribute base.
-    value_type: The struct or attribute type of the base.
+    value: The SSA value of the base expression.
+    value_type: The struct, attribute, or value type of the base.
     loc: The IR location of the attribute access.
 
   Raises:
@@ -249,13 +279,15 @@ def _require_base_ssa_value(
 
 
 def _resolve_instance_member_type(
-    value_type: types_mod.StructType | types_mod.AttributeType,
+    value_type: (
+        types_mod.StructType | types_mod.AttributeType | types_mod.ValueType
+    ),
     attr: str,
 ) -> types_mod.Type:
-  """Returns the member type for an attribute access on a struct or attribute type.
+  """Returns the member type for a struct, attribute, or value type.
 
   Args:
-    value_type: The struct or attribute type of the instance.
+    value_type: The struct, attribute, or value type of the instance.
     attr: The member name being accessed.
 
   Returns:
@@ -264,7 +296,11 @@ def _resolve_instance_member_type(
   if _is_shaped_type_access(value_type, attr):
     # `t.type`: the shaped value's full MLIR type (e.g. `tensor<4x1xf32>`),
     # derived from (not stored alongside) its shape and element type.
-    return types_mod.TypeMetaType()
+    return types_mod.TypeMetaType(
+        value_type.inner_type
+        if isinstance(value_type, types_mod.ValueType)
+        else value_type
+    )
   return value_type.get_member_type(attr)
 
 
@@ -286,16 +322,31 @@ def emit_attribute(converter: Any, node: ast.Attribute) -> None:
 
   if isinstance(value_type, types_mod.TypeMetaType):
     val = _require_base_ssa_value(converter, node.value, value)
-    _emit_scoped_member_attribute(converter, node, val, value_type, loc)
+    if (
+        isinstance(value_type.represented_type, types_mod.StructType)
+        and types_mod.is_shaped_struct(value_type.represented_type)
+        and node.attr in ('element_type', 'shape')
+        and value_type.represented_type.has_member(node.attr)
+        and ir_utils.defining_op_name(val) != 'clover.get_global_symbol'
+    ):
+      _emit_struct_or_attribute_member(
+          converter, node, val, value_type.represented_type, loc
+      )
+    else:
+      _emit_scoped_member_attribute(converter, node, val, value_type, loc)
   elif isinstance(value_type, types_mod.ImportType):
     _emit_import_attribute(converter, node, value_type, loc)
-  elif isinstance(value_type, (types_mod.StructType, types_mod.AttributeType)):
+  elif isinstance(
+      value_type,
+      (types_mod.StructType, types_mod.AttributeType, types_mod.ValueType),
+  ):
     val = _require_base_ssa_value(converter, node.value, value)
     _emit_struct_or_attribute_member(converter, node, val, value_type, loc)
   elif isinstance(value_type, types_mod.RuntimeType):
     raise ValueError(
-        f'Cannot access member {node.attr} on unspecialized runtime type. @'
-        f' {loc}'
+        f'Cannot access member {node.attr} on unspecialized runtime type;'
+        ' narrow it first with isinstance(..., tensor) or isinstance(...,'
+        f' shaped) @ {loc}'
     )
   else:
     raise ValueError(

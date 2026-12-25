@@ -492,6 +492,63 @@ class TypesTest(absltest.TestCase):
         ),
         types.TypeMetaType(None),
     )
+    # Common ancestor StructType with member-wise LUB preserves shared members.
+    opt_shape = types.OptionalType(types.ListType(types.DEFAULT_INT_TYPE))
+    ranked_shape = types.ListType(types.DEFAULT_INT_TYPE)
+    shaped_base = types.StructType('shaped', {'shape': opt_shape})
+    tensor_sub = types.StructType(
+        'tensor', {'shape': ranked_shape}, parent=shaped_base
+    )
+    memref_sub = types.StructType(
+        'memref', {'shape': ranked_shape}, parent=shaped_base
+    )
+    self.assertEqual(
+        types.compute_lub(
+            types.TypeMetaType(tensor_sub), types.TypeMetaType(memref_sub)
+        ),
+        types.TypeMetaType(shaped_base.with_members({'shape': ranked_shape})),
+    )
+    self.assertEqual(
+        types.compute_lub(
+            types.TypeMetaType(tensor_sub), types.TypeMetaType(shaped_base)
+        ),
+        types.TypeMetaType(shaped_base),
+    )
+
+    # Incompatible narrowed members on the same struct widen symmetrically to
+    # `TypeMetaType(None)`.
+    box_int = types.StructType('box', {'val': types.IntegerType(32)})
+    box_float = types.StructType('box', {'val': types.FloatType()})
+    self.assertEqual(
+        types.compute_lub(
+            types.TypeMetaType(box_int), types.TypeMetaType(box_float)
+        ),
+        types.TypeMetaType(None),
+    )
+    self.assertEqual(
+        types.compute_lub(
+            types.TypeMetaType(box_float), types.TypeMetaType(box_int)
+        ),
+        types.TypeMetaType(None),
+    )
+
+    # Narrowed child override vs un-narrowed child drops the redundant override
+    # symmetrically in both argument orders.
+    tensor_un_narrowed = types.StructType('tensor', parent=shaped_base)
+    self.assertEqual(
+        types.compute_lub(
+            types.TypeMetaType(tensor_sub),
+            types.TypeMetaType(tensor_un_narrowed),
+        ),
+        types.TypeMetaType(tensor_un_narrowed),
+    )
+    self.assertEqual(
+        types.compute_lub(
+            types.TypeMetaType(tensor_un_narrowed),
+            types.TypeMetaType(tensor_sub),
+        ),
+        types.TypeMetaType(tensor_un_narrowed),
+    )
 
     # Integer types with different width / signedness
     self.assertEqual(
@@ -944,6 +1001,463 @@ class TypesTest(absltest.TestCase):
     self.assertTrue(
         types.OptionalType(tensor).describes(types.OptionalType(updated_tensor))
     )
+
+  def test_value_type_basics_and_parsing(self):
+    val_i1 = types.parse_clover_type('!clover.value<i1>')
+    self.assertIsInstance(val_i1, types.ValueType)
+    self.assertEqual(val_i1.inner_type, types.BoolType())
+    self.assertEqual(val_i1.name(), 'value<bool>')
+    self.assertEqual(str(val_i1), 'value<bool>')
+    self.assertEqual(val_i1.mnemonic(), 'value<bool>')
+    self.assertEqual(val_i1, types.ValueType(types.BoolType()))
+    self.assertEqual(hash(val_i1), hash(types.ValueType(types.BoolType())))
+    self.assertNotEqual(val_i1, types.BoolType())
+    self.assertNotEqual(val_i1, types.ValueType(types.StringType()))
+    self.assertFalse(val_i1.is_unresolved())
+
+    val_str = types.parse_clover_type('!clover.value<!clover.string>')
+    self.assertIsInstance(val_str, types.ValueType)
+    self.assertEqual(val_str.inner_type, types.StringType())
+    self.assertEqual(val_str.name(), 'value<string>')
+
+    self.assertEqual(
+        types.parse_clover_type('!clover.value<!clover.clover_type<ANY>>'),
+        types.ValueType(types.AnyType()),
+    )
+    self.assertEqual(
+        types.parse_clover_type('!clover.value<!clover.imported_mlir_type>'),
+        types.ValueType(types.QuantizedType()),
+    )
+    self.assertEqual(
+        types.parse_clover_type('!clover.value<complex<f32>>'),
+        types.ValueType(types.ComplexType(types.FloatType(fp.FloatFormat.F32))),
+    )
+    self.assertEqual(
+        types.parse_clover_type('!clover.value<f32>'),
+        types.ValueType(types.FloatType(fp.FloatFormat.F32)),
+    )
+    self.assertEqual(
+        types.parse_clover_type('!clover.value<!clover.typeref<tensor>>'),
+        types.ValueType(types.TypeRef('tensor')),
+    )
+
+    # Composition with optional and list types.
+    opt_val = types.parse_clover_type('!clover.optional<!clover.value<i1>>')
+    self.assertEqual(opt_val, types.OptionalType(val_i1))
+    list_val = types.parse_clover_type(
+        '!clover.list<!clover.value<!clover.runtime_type>>'
+    )
+    self.assertEqual(
+        list_val, types.ListType(types.ValueType(types.RuntimeType()))
+    )
+
+    # Only `.type` is exposed on ValueType; direct comparison is disallowed.
+    self.assertEqual(
+        val_i1.get_member('type'), types.TypeMetaType(types.BoolType())
+    )
+    self.assertEqual(
+        val_i1.get_member_type('type'), types.TypeMetaType(types.BoolType())
+    )
+    with self.assertRaisesRegex(ValueError, 'Member value not found'):
+      val_i1.get_member('value')
+    self.assertFalse(val_i1.can_compare_with(val_i1))
+    self.assertFalse(val_i1.can_compare_with(types.BoolType()))
+    self.assertFalse(opt_val.can_compare_with(opt_val))
+
+  def test_value_type_to_mlir_type(self):
+    val_i1 = types.ValueType(types.BoolType())
+    val_str = types.ValueType(types.StringType())
+    ctx = ir.Context()
+    ctx.allow_unregistered_dialects = True
+    with ctx:
+      self.assertEqual(str(val_i1.to_mlir_type()), '!clover.value<i1>')
+      self.assertEqual(
+          str(val_str.to_mlir_type()), '!clover.value<!clover.string>'
+      )
+      self.assertEqual(
+          str(types.OptionalType(val_i1).to_mlir_type()),
+          '!clover.optional<!clover.value<i1>>',
+      )
+      self.assertEqual(
+          str(
+              types.ValueType(types.IntegerType(64, signed=True)).to_mlir_type()
+          ),
+          '!clover.value<si64>',
+      )
+      self.assertEqual(
+          str(
+              types.ValueType(
+                  types.FloatType(fp.FloatFormat.F32)
+              ).to_mlir_type()
+          ),
+          '!clover.value<f32>',
+      )
+      self.assertEqual(
+          str(
+              types.ValueType(
+                  types.ComplexType(types.FloatType(fp.FloatFormat.F32))
+              ).to_mlir_type()
+          ),
+          '!clover.value<complex<f32>>',
+      )
+      self.assertEqual(
+          str(types.ValueType(types.QuantizedType()).to_mlir_type()),
+          '!clover.value<!clover.imported_mlir_type>',
+      )
+      self.assertEqual(
+          str(types.ValueType(types.AnyType()).to_mlir_type()),
+          '!clover.value<!clover.clover_type<ANY>>',
+      )
+      self.assertEqual(
+          str(types.ValueType(types.RuntimeType()).to_mlir_type()),
+          '!clover.value<!clover.runtime_type>',
+      )
+      self.assertEqual(
+          str(types.ValueType(types.StructType('tensor')).to_mlir_type()),
+          '!clover.value<!clover.typeref<tensor>>',
+      )
+      self.assertEqual(
+          str(types.ValueType(types.TypeRef('tensor')).to_mlir_type()),
+          '!clover.value<!clover.typeref<tensor>>',
+      )
+      for wildcard_inner in (
+          types.IntegerType(),
+          types.IntegerType(None, signed=True),
+          types.IntegerType(None, signed=False),
+          types.FloatType(None),
+          types.ComplexType(),
+          types.ComplexType(types.FloatType(None)),
+          types.ComplexType(types.IntegerType()),
+      ):
+        with self.subTest(wildcard_inner=wildcard_inner):
+          self.assertEqual(
+              str(types.ValueType(wildcard_inner).to_mlir_type()),
+              '!clover.value<!clover.clover_type<ANY>>',
+          )
+
+  def test_value_type_concretize(self):
+    val_i1 = types.ValueType(types.BoolType())
+    self.assertEqual(val_i1.concretize(), val_i1)
+    for wildcard_inner in (
+        types.IntegerType(),
+        types.IntegerType(None, signed=True),
+        types.IntegerType(None, signed=False),
+        types.FloatType(None),
+        types.ComplexType(),
+        types.ComplexType(types.FloatType(None)),
+        types.ComplexType(types.IntegerType()),
+        types.QuantizedType(),
+    ):
+      with self.subTest(wildcard_inner=wildcard_inner):
+        val = types.ValueType(wildcard_inner)
+        self.assertEqual(val.concretize(), val)
+
+    shaped = types.StructType(
+        'shaped',
+        {'shape': types.OptionalType(types.ListType(types.IntegerType()))},
+    )
+    tensor = types.StructType('tensor', parent=shaped)
+    self.assertEqual(
+        types.ValueType(tensor).concretize(),
+        types.ValueType(tensor.concretize()),
+    )
+
+  def test_value_type_describes(self):
+    val_i1 = types.ValueType(types.BoolType())
+    self.assertTrue(val_i1.describes(types.ValueType(types.BoolType())))
+    self.assertFalse(val_i1.describes(types.BoolType()))
+    self.assertTrue(
+        types.ValueType(types.AnyType()).describes(val_i1)
+    )
+
+    shaped = types.StructType('shaped')
+    tensor = types.StructType('tensor', parent=shaped)
+    self.assertTrue(
+        types.ValueType(shaped).describes(types.ValueType(tensor))
+    )
+    self.assertFalse(
+        types.ListType(types.ValueType(shaped)).describes(
+            types.ListType(types.ValueType(tensor))
+        )
+    )
+    self.assertFalse(
+        types.OptionalType(types.ValueType(shaped)).describes(
+            types.OptionalType(types.ValueType(tensor))
+        )
+    )
+    # Containers also stay invariant for `Any` and wildcard `ValueType` inners.
+    val_any = types.ValueType(types.AnyType())
+    val_int = types.ValueType(types.IntegerType())
+    val_si_wild = types.ValueType(types.IntegerType(None, signed=True))
+    val_i32 = types.ValueType(types.IntegerType(32, signed=None))
+    val_i1 = types.ValueType(types.IntegerType(1, signed=None))
+    val_float = types.ValueType(types.FloatType(None))
+    val_f16 = types.ValueType(types.FloatType.parse('f16'))
+    val_cplx = types.ValueType(types.ComplexType())
+    val_cplx_f16 = types.ValueType(
+        types.ComplexType(types.FloatType.parse('f16'))
+    )
+    for container in (types.ListType, types.OptionalType):
+      for outer, inner in (
+          (val_any, types.ValueType(tensor)),
+          (val_any, val_i32),
+          (val_any, val_int),
+          (val_int, val_i32),
+          (val_int, val_i1),
+          (val_float, val_f16),
+          (val_cplx, val_cplx_f16),
+      ):
+        self.assertFalse(
+            container(outer).describes(container(inner)),
+            f'{container(outer)} should not describe {container(inner)}',
+        )
+      self.assertTrue(container(val_any).describes(container(val_any)))
+      self.assertTrue(container(val_int).describes(container(val_si_wild)))
+      self.assertTrue(
+          container(types.ValueType(types.QuantizedType())).describes(
+              container(
+                  types.ValueType(
+                      types.QuantizedType(
+                          types.IntegerType(8, signed=True),
+                          types.FloatType.parse('f32'),
+                      )
+                  )
+              )
+          )
+      )
+    self.assertFalse(
+        types.ListType(types.OptionalType(val_int)).describes(
+            types.ListType(types.OptionalType(val_i32))
+        )
+    )
+    self.assertTrue(
+        types.ValueType(shaped).describes(types.ValueType(shaped))
+    )
+
+    # Concrete signless `iN` must not accept `siN` or `uiN`, while wildcards do.
+    i32 = types.IntegerType(32, signed=None)
+    si32 = types.IntegerType(32, signed=True)
+    ui32 = types.IntegerType(32, signed=False)
+    self.assertTrue(types.ValueType(i32).describes(types.ValueType(i32)))
+    self.assertFalse(types.ValueType(i32).describes(types.ValueType(si32)))
+    self.assertFalse(types.ValueType(i32).describes(types.ValueType(ui32)))
+    self.assertFalse(types.ValueType(si32).describes(types.ValueType(i32)))
+    self.assertFalse(types.ValueType(si32).describes(types.ValueType(ui32)))
+    self.assertFalse(types.ValueType(i32).describes(val_i1))
+    self.assertTrue(
+        types.ValueType(types.IntegerType()).describes(types.ValueType(i32))
+    )
+    self.assertTrue(
+        types.ValueType(types.IntegerType()).describes(types.ValueType(si32))
+    )
+    self.assertTrue(
+        types.ValueType(types.IntegerType()).describes(types.ValueType(ui32))
+    )
+    self.assertTrue(
+        types.ValueType(types.IntegerType(None, signed=True)).describes(
+            types.ValueType(si32)
+        )
+    )
+    self.assertFalse(
+        types.ValueType(types.IntegerType(None, signed=True)).describes(
+            types.ValueType(i32)
+        )
+    )
+
+  def test_contains_value_type(self):
+    val_bool = types.ValueType(types.BoolType())
+    self.assertTrue(types.contains_value_type(val_bool))
+    self.assertTrue(types.contains_value_type(types.OptionalType(val_bool)))
+    self.assertTrue(types.contains_value_type(types.ListType(val_bool)))
+    self.assertTrue(
+        types.contains_value_type(types.ListType(types.OptionalType(val_bool)))
+    )
+    self.assertFalse(types.contains_value_type(types.BoolType()))
+    self.assertFalse(types.contains_value_type(types.AnyType()))
+    self.assertFalse(
+        types.contains_value_type(types.StructType('Op', {'x': val_bool}))
+    )
+
+  def test_value_type_compute_lub(self):
+    val_i1 = types.ValueType(types.BoolType())
+    i32 = types.IntegerType(32, signed=None)
+    i64 = types.IntegerType(64, signed=None)
+    si32 = types.IntegerType(32, signed=True)
+    si64 = types.IntegerType(64, signed=True)
+    ui32 = types.IntegerType(32, signed=False)
+    self.assertEqual(
+        types.compute_lub(types.ValueType(i32), types.ValueType(i64)),
+        types.ValueType(types.IntegerType(None)),
+    )
+    self.assertEqual(
+        types.compute_lub(types.ValueType(si32), types.ValueType(si64)),
+        types.ValueType(types.IntegerType(None, signed=True)),
+    )
+    self.assertEqual(
+        types.compute_lub(types.ValueType(si32), types.ValueType(ui32)),
+        types.ValueType(types.IntegerType(None, None)),
+    )
+    self.assertEqual(
+        types.compute_lub(types.ValueType(i32), types.ValueType(si32)),
+        types.ValueType(types.IntegerType(None, None)),
+    )
+    self.assertEqual(
+        types.compute_lub(
+            types.ValueType(types.IntegerType(1, signed=True)),
+            types.ValueType(types.IntegerType(1, signed=False)),
+        ),
+        types.ValueType(types.IntegerType(None, None)),
+    )
+    self.assertEqual(
+        types.compute_lub(
+            types.ValueType(types.ComplexType(si32)),
+            types.ValueType(types.ComplexType(ui32)),
+        ),
+        types.ValueType(types.ComplexType(types.IntegerType(None, None))),
+    )
+    self.assertEqual(
+        types.compute_lub(val_i1, types.NoneType()),
+        types.OptionalType(val_i1),
+    )
+    self.assertEqual(
+        types.compute_lub(val_i1, types.OptionalType(val_i1)),
+        types.OptionalType(val_i1),
+    )
+    self.assertEqual(
+        types.compute_lub(val_i1, types.AnyType()),
+        types.AnyType(),
+    )
+    self.assertEqual(
+        types.compute_lub(val_i1, types.ValueType(types.AnyType())),
+        types.ValueType(types.AnyType()),
+    )
+    with self.assertRaisesRegex(ValueError, 'No common supertype'):
+      types.compute_lub(val_i1, types.BoolType())
+    with self.assertRaisesRegex(ValueError, 'No common supertype'):
+      types.compute_lub(val_i1, types.ValueType(types.StringType()))
+
+  def test_value_type_rejects_invalid_inputs(self):
+    val_i1 = types.ValueType(types.BoolType())
+    with self.assertRaisesRegex(ValueError, 'Cannot nest ValueType'):
+      types.ValueType(val_i1)
+    for bad_inner in (
+        types.AttributeType('::mlir::Attribute'),
+        types.CloverType('STRUCT'),
+        types.EnumType('Mode', ['A', 'B']),
+        types.FunctionType([types.BoolType()], output=types.BoolType()),
+        types.ImportType(types.ModulePath(['foo'])),
+        types.ListType(types.BoolType()),
+        types.NoneType(),
+        types.OptionalType(types.BoolType()),
+        types.TypeMetaType(),
+        types.UnresolvedListType(),
+    ):
+      with self.subTest(bad_inner=bad_inner):
+        with self.assertRaisesRegex(
+            ValueError, 'Invalid inner type for ValueType'
+        ):
+          types.ValueType(bad_inner)
+    with self.assertRaisesRegex(ValueError, 'Invalid value type string'):
+      types.ValueType.parse('xxxxxxxxxxxxxxi1>')
+    for bad_str in (
+        '!clover.value<>',
+        '!clover.value<!clover.value<i1>>',
+        '!clover.value<!clover.optional<i1>>',
+        '!clover.value<!clover.list<i32>>',
+        '!clover.value<!clover.clover_type<TYPE_META>>',
+        '!clover.value<(i32) -> i32>',
+        '!clover.value<i1>, !clover.value<i1>',
+    ):
+      with self.subTest(bad_str=bad_str):
+        with self.assertRaises(ValueError):
+          types.parse_clover_type(bad_str)
+
+  def test_complex_type_describes_and_lub(self):
+    # Wildcard element types match matching concrete element types.
+    wild_f = types.ComplexType(types.FloatType(None))
+    wild_i = types.ComplexType(types.IntegerType())
+    self.assertTrue(
+        wild_f.describes(types.ComplexType(types.FloatType(fp.FloatFormat.F32)))
+    )
+    self.assertTrue(
+        wild_f.describes(types.ComplexType(types.FloatType(fp.FloatFormat.F64)))
+    )
+    self.assertFalse(
+        wild_f.describes(types.ComplexType(types.IntegerType(32)))
+    )
+    self.assertFalse(wild_f.describes(types.ComplexType()))
+    self.assertTrue(
+        wild_i.describes(types.ComplexType(types.IntegerType(32, signed=True)))
+    )
+    self.assertTrue(
+        wild_i.describes(types.ComplexType(types.IntegerType(32, signed=None)))
+    )
+    self.assertFalse(wild_i.describes(types.ComplexType()))
+
+    # Concrete signless `iN` does not accept `siN` or `uiN`, and LUB widens
+    # mixed signedness to `int<*>` rather than signless `iN`.
+    c_i32 = types.ComplexType(types.IntegerType(32, signed=None))
+    c_si32 = types.ComplexType(types.IntegerType(32, signed=True))
+    c_ui32 = types.ComplexType(types.IntegerType(32, signed=False))
+    self.assertTrue(c_i32.describes(c_i32))
+    self.assertFalse(c_i32.describes(c_si32))
+    self.assertFalse(c_i32.describes(c_ui32))
+    self.assertFalse(c_si32.describes(c_i32))
+    self.assertEqual(
+        types.compute_lub(c_si32, c_ui32),
+        types.ComplexType(types.IntegerType(None, None)),
+    )
+    self.assertEqual(
+        types.compute_lub(c_i32, c_si32),
+        types.ComplexType(types.IntegerType(None, None)),
+    )
+
+  def test_compute_lub_type_meta_preserves_inherited_and_nested_members(self):
+    list_i64 = types.ListType(types.IntegerType(64))
+    shaped_base = types.StructType(
+        'shaped',
+        {
+            'shape': types.OptionalType(list_i64),
+            'element_type': types.TypeMetaType(),
+        },
+    )
+    tensor_base = types.StructType('tensor', {}, parent=shaped_base)
+    tensor_ranked = tensor_base.with_members({'shape': list_i64})
+    tensor_ranked_alt = tensor_base.with_members({'shape': list_i64})
+    lub_same = types.compute_lub(
+        types.TypeMetaType(tensor_ranked),
+        types.TypeMetaType(tensor_ranked_alt),
+    )
+    self.assertIsInstance(lub_same, types.TypeMetaType)
+    assert isinstance(lub_same, types.TypeMetaType)
+    self.assertIsInstance(lub_same.represented_type, types.StructType)
+    assert isinstance(lub_same.represented_type, types.StructType)
+    self.assertEqual(lub_same.represented_type.get_member('shape'), list_i64)
+
+    shaped_ranked = shaped_base.with_members(
+        {**shaped_base.members, 'shape': list_i64}
+    )
+    lub_super = types.compute_lub(
+        types.TypeMetaType(tensor_ranked),
+        types.TypeMetaType(shaped_ranked),
+    )
+    assert isinstance(lub_super, types.TypeMetaType)
+    assert isinstance(lub_super.represented_type, types.StructType)
+    self.assertEqual(lub_super.represented_type.mnemonic(), 'shaped')
+    self.assertEqual(lub_super.represented_type.get_member('shape'), list_i64)
+
+    nested_box = types.StructType('NestedBox', {'inner': shaped_ranked})
+    nested_box2 = types.StructType('NestedBox', {'inner': tensor_ranked})
+    lub_nested = types.compute_lub(
+        types.TypeMetaType(nested_box), types.TypeMetaType(nested_box2)
+    )
+    assert isinstance(lub_nested, types.TypeMetaType)
+    assert isinstance(lub_nested.represented_type, types.StructType)
+    inner_lub = lub_nested.represented_type.get_member('inner')
+    self.assertIsInstance(inner_lub, types.StructType)
+    assert isinstance(inner_lub, types.StructType)
+    self.assertEqual(inner_lub.mnemonic(), 'shaped')
+    self.assertEqual(inner_lub.get_member('shape'), list_i64)
 
 
 if __name__ == '__main__':

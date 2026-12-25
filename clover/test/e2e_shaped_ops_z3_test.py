@@ -23,6 +23,7 @@ from clover.sampler import schema as schema_lib
 from clover.testing import mlir_bridge
 from clover.z3_emitter import domain
 from clover.z3_emitter import types as z3_types
+from clover.z3_emitter import utils as z3_utils
 from clover.z3_emitter import z3_emitter_lib
 from clover.z3_emitter import z3_emitter_test_lib
 from mlir import ir
@@ -56,6 +57,9 @@ class E2eShapedOpsZ3Test(z3_emitter_test_lib.MlirFileZ3TestBase):
     shaped_sort = gen.clover_to_z3_sort[gen.name_to_clover_type['shaped']]
     tensor_sort = gen.clover_to_z3_sort[gen.name_to_clover_type['tensor']]
     members = gen.inputs[0].expr.members
+
+    inp_raw = z3_utils.unwrap_value_expr(members.input)
+    out_raw = z3_utils.unwrap_value_expr(members.output)
     i32_tm = z3_types.TypeMetaSort.Integer(
         32, z3_types.signedness_map['Signless']
     )
@@ -64,25 +68,25 @@ class E2eShapedOpsZ3Test(z3_emitter_test_lib.MlirFileZ3TestBase):
     # Plain `tensor` + `f32` is accepted.
     gen.solver.push()
     gen.solver.add(
-        tensor_sort.is_fn(members.input),
-        tensor_sort.is_fn(members.output),
-        tensor_sort.unwrap_fn(members.input).members.element_type == f32_tm,
+        tensor_sort.is_fn(inp_raw),
+        tensor_sort.is_fn(out_raw),
+        tensor_sort.unwrap_fn(inp_raw).members.element_type == f32_tm,
     )
     self.assertEqual(self._check(gen.solver), z3.sat)
     gen.solver.pop()
 
     # Plain ranked `tensor` + `i32` is rejected by `verify_tensor_only_f32`.
     gen.solver.push()
-    inp_tensor = tensor_sort.unwrap_fn(members.input)
-    out_tensor = tensor_sort.unwrap_fn(members.output)
+    inp_tensor = tensor_sort.unwrap_fn(inp_raw)
+    out_tensor = tensor_sort.unwrap_fn(out_raw)
     tensor_clover_type = gen.name_to_clover_type['tensor']
     assert isinstance(tensor_clover_type, types_mod.StructType)
     shape_type = tensor_clover_type.get_member('shape')
     assert shape_type is not None
     shape_opt_sort = domain.get_or_create_sort_for_type(gen, shape_type)
     gen.solver.add(
-        tensor_sort.is_fn(members.input),
-        tensor_sort.is_fn(members.output),
+        tensor_sort.is_fn(inp_raw),
+        tensor_sort.is_fn(out_raw),
         shape_opt_sort.is_some(inp_tensor.members.shape),
         shape_opt_sort.is_some(out_tensor.members.shape),
         inp_tensor.members.element_type == i32_tm,
@@ -91,13 +95,13 @@ class E2eShapedOpsZ3Test(z3_emitter_test_lib.MlirFileZ3TestBase):
     gen.solver.pop()
 
     # Non-tensor ranked `shaped` + `i32` IS accepted (`verify_tensor_only_f32`
-    # is guarded by `isinstance(inp, tensor)`).
+    # is guarded by `isinstance(inp.type, tensor)`).
     gen.solver.push()
-    inp_shaped = shaped_sort.unwrap_fn(members.input)
-    out_shaped = shaped_sort.unwrap_fn(members.output)
+    inp_shaped = shaped_sort.unwrap_fn(inp_raw)
+    out_shaped = shaped_sort.unwrap_fn(out_raw)
     gen.solver.add(
-        shaped_sort.direct_is_fn(members.input),
-        shaped_sort.direct_is_fn(members.output),
+        shaped_sort.direct_is_fn(inp_raw),
+        shaped_sort.direct_is_fn(out_raw),
         shape_opt_sort.is_some(inp_shaped.members.shape),
         shape_opt_sort.is_some(out_shaped.members.shape),
         inp_shaped.members.element_type == i32_tm,
@@ -108,15 +112,15 @@ class E2eShapedOpsZ3Test(z3_emitter_test_lib.MlirFileZ3TestBase):
     # Mixed plain `tensor` input + non-tensor `shaped` output is rejected.
     gen.solver.push()
     gen.solver.add(
-        tensor_sort.is_fn(members.input),
-        shaped_sort.direct_is_fn(members.output),
+        tensor_sort.is_fn(inp_raw),
+        shaped_sort.direct_is_fn(out_raw),
     )
     self.assertEqual(self._check(gen.solver), z3.unsat)
     gen.solver.pop()
 
     # Non-`shaped` (untagged) input is rejected.
     gen.solver.push()
-    gen.solver.add(z3.Not(shaped_sort.is_fn(members.input)))
+    gen.solver.add(z3.Not(shaped_sort.is_fn(inp_raw)))
     self.assertEqual(self._check(gen.solver), z3.unsat)
     gen.solver.pop()
 

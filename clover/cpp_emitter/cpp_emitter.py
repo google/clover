@@ -17,6 +17,7 @@
 
 from collections.abc import Sequence
 import subprocess
+import sys
 
 from absl import app
 from absl import flags
@@ -101,6 +102,13 @@ _OUTPUT_HEADER_GUARD = flags.DEFINE_string(
     " from --output_header_file.",
 )
 
+_SELF_HEADER = flags.DEFINE_string(
+    "self_header",
+    None,
+    "Optional workspace-relative path of the generated verifier header to"
+    " #include first in the emitted C++ source file.",
+)
+
 _TARGET_NAMESPACE = flags.DEFINE_string(
     "target_namespace",
     None,
@@ -115,7 +123,8 @@ def main(argv: Sequence[str]) -> None:
   if len(argv) > 1:
     raise app.UsageError("Too many command-line arguments.")
 
-  with open(_INPUT_FILE.value, "r", encoding="utf-8") as f:
+  input_path = utils.resolve_cli_path(_INPUT_FILE.value)
+  with open(input_path, "r", encoding="utf-8") as f:
     ir_code = f.read()
 
   ctx = ir.Context()
@@ -137,6 +146,7 @@ def main(argv: Sequence[str]) -> None:
           emit_assert_notes=_EMIT_ASSERT_NOTES.value,
           emit_source_locations=_EMIT_SOURCE_LOCATIONS.value,
           emit_mutation_hooks=_EMIT_MUTATION_HOOKS.value,
+          self_header=_SELF_HEADER.value,
       )
 
     emitc_ir = str(cpp_module.operation.get_asm(enable_debug_info=True))
@@ -154,19 +164,23 @@ def main(argv: Sequence[str]) -> None:
           check=True,
       )
     except subprocess.CalledProcessError as e:
-      print(f"Error running mlir-translate: {e}")
-      print(f"stdout: {e.stdout}")
-      print(f"stderr: {e.stderr}")
-      raise
+      sys.stderr.write(f"error: mlir-translate failed: {e}\n")
+      if e.stdout:
+        sys.stderr.write(f"stdout:\n{e.stdout}\n")
+      if e.stderr:
+        sys.stderr.write(f"stderr:\n{e.stderr}\n")
+      sys.exit(1)
 
     cpp_code = result.stdout
     if _OUTPUT_FILE.value:
-      with open(_OUTPUT_FILE.value, "w", encoding="utf-8") as f:
+      out_path = utils.resolve_cli_output_path(_OUTPUT_FILE.value)
+      with open(out_path, "w", encoding="utf-8") as f:
         f.write(str(cpp_code))
     else:
-      print(f"C++ code:\n{cpp_code}")
+      sys.stdout.write(str(cpp_code))
 
     if _OUTPUT_HEADER_FILE.value:
+      header_path = utils.resolve_cli_output_path(_OUTPUT_HEADER_FILE.value)
       header_guard = (
           _OUTPUT_HEADER_GUARD.value
           or namespaces.derive_header_guard(_OUTPUT_HEADER_FILE.value)
@@ -180,9 +194,13 @@ def main(argv: Sequence[str]) -> None:
           target_namespace=_TARGET_NAMESPACE.value,
           emit_mutation_hooks=_EMIT_MUTATION_HOOKS.value,
       )
-      with open(_OUTPUT_HEADER_FILE.value, "w", encoding="utf-8") as f:
+      with open(header_path, "w", encoding="utf-8") as f:
         f.write(header_code)
 
 
 if __name__ == "__main__":
-  app.run(main)
+  try:
+    app.run(main)
+  except (OSError, ValueError, ir.MLIRError) as e:
+    sys.stderr.write(f"error: {e}\n")
+    sys.exit(1)

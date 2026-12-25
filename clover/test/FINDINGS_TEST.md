@@ -3,7 +3,8 @@
 ### 1. Clover-only domain assertions on synthetic test ops
 
 In `e2e_ops.td`, synthetic test ops (`ArrayAttrsOp`, `BroadcastOp`,
-`ConfinedOp` upper bound `non_neg <= 100`, `ConstantOp`, `ElementsOp`,
+`ConfinedOp` upper bound `non_neg <= 100`, `ConstantOp`, `ConstantIntOp`,
+`ElementsOp`,
 `MessagesOp`, `OptionalOp`, `PadOp`, `SelectOp`, `ShapeOp`, `SliceShapeOp`,
 `StringOp`, `TypedGettersOp`, `VariadicOp`) intentionally omit C++
 `hasVerifier = 1` hooks in TableGen so that `e2e_ops.clover` can test Clover's

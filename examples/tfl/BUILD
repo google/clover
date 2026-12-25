@@ -30,6 +30,7 @@ package(
 
 exports_files(
     [
+        "FINDINGS_TFL.md",
         "tfl_helpers.clover",
         "tfl_ops.clover",
         "tfl_ops_schema.json",
@@ -115,6 +116,7 @@ py_library(
         "@abseil-py//absl:app",
         "@abseil-py//absl/flags",
         "//clover:utils",
+        "//clover/sampler:fuzz_cli",
     ],
 )
 
@@ -374,6 +376,7 @@ clover_verifier_library(
     clover_src = "tfl_ops.clover",
     json_schema = ":tfl_ops_schema.json",
     op_header = "tensorflow/compiler/mlir/lite/ir/tfl_ops.h",
+    wrap_ssa_values = True,
     deps = [
         ":tfl_helpers",
     ],

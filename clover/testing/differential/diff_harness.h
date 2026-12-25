@@ -54,18 +54,17 @@ class OpRunner {
 using OpDispatcherMap =
     std::unordered_map<std::string, std::unique_ptr<OpRunner>>;
 
-namespace internal {
-
-template <typename OpClass, typename = void>
-struct HasVerifyTflRuntimeConstraints : std::false_type {};
-
-template <typename OpClass>
-struct HasVerifyTflRuntimeConstraints<
-    OpClass, std::void_t<decltype(OpClass::VerifyTflRuntimeConstraints(
-                 std::declval<OpClass&>().getOperation(), true))>>
-    : std::true_type {};
-
-}  // namespace internal
+// Customization point for dialects with an optional secondary runtime
+// constraint verifier (checked alongside `mlir::verify` for
+// `runtime-constraint` assertions). Dialects can specialize this template in a
+// header included before the generated dispatch table.
+template <typename OpClass, typename Enable = void>
+struct RuntimeConstraintVerifier {
+  static constexpr bool kSupported = false;
+  static mlir::LogicalResult Verify(mlir::Operation*) {
+    return mlir::success();
+  }
+};
 
 template <typename OpClass, auto VerifyFn, typename DialectClass = void>
 class OpRunnerImpl : public OpRunner {
@@ -113,7 +112,7 @@ class OpRunnerImpl : public OpRunner {
     }
 
     // 3. Run runtime constraints if present (unless upstream-crash)
-    if constexpr (internal::HasVerifyTflRuntimeConstraints<OpClass>::value) {
+    if constexpr (RuntimeConstraintVerifier<OpClass>::kSupported) {
       result.has_runtime_constraints = true;
       if (divergence_kind != "upstream-crash") {
         mlir::ScopedDiagnosticHandler handler(&ctx, [&](mlir::Diagnostic& d) {
@@ -122,7 +121,7 @@ class OpRunnerImpl : public OpRunner {
           return mlir::success();
         });
         mlir::LogicalResult runtime_res =
-            OpClass::VerifyTflRuntimeConstraints(raw_op, true);
+            RuntimeConstraintVerifier<OpClass>::Verify(raw_op);
         result.runtime_ok = mlir::succeeded(runtime_res);
       } else {
         result.runtime_ok = true;

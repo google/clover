@@ -15,8 +15,16 @@
 
 #include "clover/ir/dialect.h"
 
+#include "mlir/IR/Attributes.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/Location.h"
+#include "mlir/IR/Operation.h"
+#include "mlir/IR/Types.h"
+#include "mlir/Support/LLVM.h"
 #include "clover/ir/ops.h"  // IWYU pragma: keep
+#include "clover/ir/types.h"
 
 // Include auto-generated TableGen definitions for dialect.
 #include "clover/ir/clover_dialect_cc.cc.inc"
@@ -29,6 +37,27 @@ void CloverDialect::initialize() {
 #include "clover/ir/clover_ops_cc.cc.inc"
       >();
   registerTypes();
+}
+
+::mlir::Operation* CloverDialect::materializeConstant(
+    ::mlir::OpBuilder& builder, ::mlir::Attribute value, ::mlir::Type type,
+    ::mlir::Location loc) {
+  if (auto int_attr = ::mlir::dyn_cast<::mlir::IntegerAttr>(value)) {
+    if (int_attr.getType() == type) {
+      return LiteralOp::create(builder, loc, type, value);
+    }
+    return nullptr;
+  }
+  if (auto float_attr = ::mlir::dyn_cast<::mlir::FloatAttr>(value)) {
+    if (float_attr.getType() == type) {
+      return LiteralOp::create(builder, loc, type, value);
+    }
+    return nullptr;
+  }
+  if (::mlir::isa<::mlir::StringAttr>(value) && ::mlir::isa<StringType>(type)) {
+    return LiteralOp::create(builder, loc, type, value);
+  }
+  return nullptr;
 }
 
 void RegisterCloverDialect(::mlir::DialectRegistry& registry) {

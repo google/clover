@@ -18,6 +18,7 @@
 from collections.abc import Mapping
 import dataclasses
 import enum
+import functools
 from typing import Any
 
 from clover import types as clover_types
@@ -136,6 +137,30 @@ _type_meta_decl.declare('String')
 TypeMetaSort: Any = _type_meta_decl.create()
 
 
+VALUE_CONSTRUCTOR_NAME = 'mk_value'
+VALUE_SORT_NAME = '__clover_value'
+VALUE_WRAPPER_CTOR_PREFIX = 'mk_value_'
+VALUE_WRAPPER_PREFIX = '__clover_value_'
+
+
+@functools.cache
+def get_value_sort() -> Any:
+  """Returns the lazy `__clover_value` sort for scalar `!clover.value<T>`.
+
+  Shaped and `RuntimeType` values intentionally use separate per-`T` wrapper
+  sorts (`__clover_value_tensor`, `__clover_value_shaped`,
+  `__clover_value_runtime_type`) rather than
+  embedding `Tensor`/`Shaped` with `Optional<Seq<Int>>` inside the recursive
+  `TypeMetaSort`: see `docs/DESIGN.md` ("Why `TypeMetaSort` Stays
+  Sequence-Free"). Created on demand rather than at import time so importing
+  `z3_emitter.types` does not register an extra datatype in `z3.main_ctx()` for
+  modules that do not use scalar `ValueType` sorts.
+  """
+  value_sort_decl = z3.Datatype(VALUE_SORT_NAME)
+  value_sort_decl.declare(VALUE_CONSTRUCTOR_NAME, ('type', TypeMetaSort))
+  return value_sort_decl.create()
+
+
 def _split_top_level_comma(inner: str) -> tuple[str, str]:
   """Splits `inner` on its single top-level comma outside `<...>` brackets."""
   depth = 0
@@ -224,6 +249,8 @@ def type_meta_str_to_z3(
     type_str: str,
     name_to_clover_type: Mapping[str, clover_types.Type] | None = None,
     clover_to_z3_sort: Mapping[clover_types.Type, z3.SortRef] | None = None,
+    *,
+    _in_compound: bool = False,
 ) -> z3.ExprRef:
   """Converts a formatted Clover type-meta string to a `TypeMetaSort` term.
 
@@ -237,10 +264,14 @@ def type_meta_str_to_z3(
       Clover `Type`s.
     clover_to_z3_sort: Optional mapping of Clover `Type`s to registered Z3 sorts
       carrying nominal `type_id`s.
+    _in_compound: Internal flag preserving signless `i1` inside `complex<...>`
+      and `quantized<...>` rather than collapsing it to `Bool`.
 
   Returns:
     The corresponding Z3 `TypeMetaSort` expression.
   """
+  if _in_compound and type_str == 'i1':
+    return type_meta_sort.Integer(1, signedness_map['Signless'])
   match type_str:
     case '*' | 'any':
       return type_meta_sort.Any
@@ -260,6 +291,7 @@ def type_meta_str_to_z3(
         type_str[8:-1].strip(),
         name_to_clover_type,
         clover_to_z3_sort,
+        _in_compound=True,
     )
     return type_meta_sort.Complex(elem)
   if type_str.startswith('list<') and type_str.endswith('>'):
@@ -273,10 +305,18 @@ def type_meta_str_to_z3(
   if type_str.startswith('quantized<') and type_str.endswith('>'):
     s_str, e_str = _split_top_level_comma(type_str[10:-1])
     s_term = type_meta_str_to_z3(
-        type_meta_sort, s_str, name_to_clover_type, clover_to_z3_sort
+        type_meta_sort,
+        s_str,
+        name_to_clover_type,
+        clover_to_z3_sort,
+        _in_compound=True,
     )
     e_term = type_meta_str_to_z3(
-        type_meta_sort, e_str, name_to_clover_type, clover_to_z3_sort
+        type_meta_sort,
+        e_str,
+        name_to_clover_type,
+        clover_to_z3_sort,
+        _in_compound=True,
     )
     return type_meta_sort.Quantized(s_term, e_term)
   types_by_name = name_to_clover_type or {}

@@ -343,9 +343,21 @@ class CppEmitterLibTest(absltest.TestCase):
     self.assertIn("matchPattern", emitc_text)
     self.assertIn("m_Constant(&attr)", emitc_text)
     self.assertIn("attr.isSplat()", emitc_text)
+    self.assertIn("tryGetNumElements()", emitc_text)
+    self.assertIn("*num_elements > 0", emitc_text)
+    self.assertNotIn("llvm::none_of", emitc_text)
     self.assertIn(
-        "attr.getSplatValue<llvm::APInt>().getSExtValue()", emitc_text
+        "const llvm::APInt splat = attr.getSplatValue<llvm::APInt>();",
+        emitc_text,
     )
+    self.assertIn("splat.getBitWidth() > 0", emitc_text)
+    self.assertIn("splat.getActiveBits() <= 63", emitc_text)
+    self.assertIn(
+        "splat.getBitWidth() <= 64 || splat.getSignificantBits() <= 64",
+        emitc_text,
+    )
+    self.assertIn("splat.getZExtValue()", emitc_text)
+    self.assertIn("splat.getSExtValue()", emitc_text)
 
   def test_no_constant_int_omits_matchers_include(self):
     """Verifies Matchers.h is omitted when constant_int is not called."""
@@ -381,12 +393,12 @@ class CppEmitterLibTest(absltest.TestCase):
           "clover.declare_builtin_type"() {sym_name = "quantized"} : () -> ()
           "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
           "clover.declare_fn"() {
-            function_type = (!clover.type_meta, !clover.type_meta) -> i1,
+            function_type = (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1,
             sym_name = "isinstance"
           } : () -> ()
-          func.func @is_quant(%arg0: !clover.type_meta) -> i1 {
-            %q = "clover.get_global_symbol"() {name = @quantized} : () -> !clover.type_meta
-            %res = "clover.call"(%arg0, %q) <{callee = @isinstance}> : (!clover.type_meta, !clover.type_meta) -> i1
+          func.func @is_quant(%arg0: !clover.clover_type<TYPE_META>) -> i1 {
+            %q = "clover.get_global_symbol"() {name = @quantized} : () -> !clover.clover_type<TYPE_META>
+            %res = "clover.call"(%arg0, %q) <{callee = @isinstance}> : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
             return %res : i1
           }
         }
@@ -399,6 +411,486 @@ class CppEmitterLibTest(absltest.TestCase):
     self.assertTrue(cpp_module.operation.verify())
     emitc_text = str(cpp_module)
     self.assertIn("mlir/Dialect/Quant/IR/QuantTypes.h", emitc_text)
+
+  def test_value_type_isinstance_bool_and_str(self):
+    """Lowers `bool` to `isSignlessInteger(1)` and `str` to `StringType`."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+          "clover.declare_builtin_type"() {sym_name = "str"} : () -> ()
+          "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+          "clover.declare_fn"() {
+            function_type = (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1,
+            sym_name = "isinstance"
+          } : () -> ()
+          func.func @check_val_types(%cond: !clover.value<i1>, %msg: !clover.value<!clover.string>) -> i1 {
+            %cond_t = "clover.get_instance_member"(%cond) {member_name = "type"}
+                : (!clover.value<i1>) -> !clover.clover_type<TYPE_META>
+            %msg_t = "clover.get_instance_member"(%msg) {member_name = "type"}
+                : (!clover.value<!clover.string>) -> !clover.clover_type<TYPE_META>
+            %b = "clover.get_global_symbol"() {name = @bool} : () -> !clover.clover_type<TYPE_META>
+            %s = "clover.get_global_symbol"() {name = @str} : () -> !clover.clover_type<TYPE_META>
+            %is_b = "clover.call"(%cond_t, %b) <{callee = @isinstance}> : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
+            %is_s = "clover.call"(%msg_t, %s) <{callee = @isinstance}> : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
+            %both = "clover.binop"(%is_b, %is_s) {kind = 11 : i32} : (i1, i1) -> i1
+            return %both : i1
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_text = str(cpp_module)
+    self.assertIn("isSignlessInteger(1)", emitc_text)
+    self.assertIn("llvm::isa_and_present<clover::StringType>", emitc_text)
+    self.assertIn("getType", emitc_text)
+    self.assertIn("clover/ir/types.h", emitc_text)
+    self.assertNotIn("parseType", emitc_text)
+
+  def test_value_type_members_emit_required_includes(self):
+    """Scans `clover.declare_struct` member types for ValueType headers."""
+    str_mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [
+              {name = "msg", ods_operand_index = 0 : i64, type = !clover.value<!clover.string>}
+            ],
+            sym_name = "test.StrOp"
+          } : () -> ()
+          func.func @verify_test_StrOp(%arg0: !clover.typeref<test.StrOp>) attributes {clover_base_op = "test.StrOp"} {
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    str_cpp = ir.Module.create()
+    with ir.InsertionPoint(str_cpp.body):
+      cpp_emitter_lib.emit_cpp(str_mod, headers=_HEADERS)
+    self.assertTrue(str_cpp.operation.verify())
+    str_text = str(str_cpp)
+    self.assertIn("clover/ir/types.h", str_text)
+    self.assertNotIn("mlir/Dialect/Quant/IR/QuantTypes.h", str_text)
+
+    quant_mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [
+              {name = "q_in", ods_operand_index = 0 : i64, type = !clover.value<!clover.imported_mlir_type>}
+            ],
+            sym_name = "test.QuantOp"
+          } : () -> ()
+          func.func @verify_test_QuantOp(%arg0: !clover.typeref<test.QuantOp>) attributes {clover_base_op = "test.QuantOp"} {
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    quant_cpp = ir.Module.create()
+    with ir.InsertionPoint(quant_cpp.body):
+      cpp_emitter_lib.emit_cpp(quant_mod, headers=_HEADERS)
+    self.assertTrue(quant_cpp.operation.verify())
+    quant_text = str(quant_cpp)
+    self.assertIn("mlir/Dialect/Quant/IR/QuantTypes.h", quant_text)
+    self.assertNotIn("clover/ir/types.h", quant_text)
+
+    # Optional/variadic `ValueType` members of string and quantized also emit
+    # their required headers.
+    wrapped_mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [
+              {name = "opt_msg", ods_operand_index = 0 : i64, is_optional = true, type = !clover.optional<!clover.value<!clover.string>>},
+              {name = "var_q", ods_operand_index = 1 : i64, is_variadic = true, type = !clover.list<!clover.value<!clover.imported_mlir_type>>}
+            ],
+            sym_name = "test.WrappedOp"
+          } : () -> ()
+          func.func @verify_test_WrappedOp(%arg0: !clover.typeref<test.WrappedOp>) attributes {clover_base_op = "test.WrappedOp"} {
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    wrapped_cpp = ir.Module.create()
+    with ir.InsertionPoint(wrapped_cpp.body):
+      cpp_emitter_lib.emit_cpp(wrapped_mod, headers=_HEADERS)
+    self.assertTrue(wrapped_cpp.operation.verify())
+    wrapped_text = str(wrapped_cpp)
+    self.assertIn("clover/ir/types.h", wrapped_text)
+    self.assertIn("mlir/Dialect/Quant/IR/QuantTypes.h", wrapped_text)
+
+    # An attribute named `quantized_*` alongside an unrelated `!clover.value`
+    # operand must not spuriously pull in QuantTypes.h or clover/ir/types.h.
+    unrelated_mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [
+              {name = "cond", ods_operand_index = 0 : i64, type = !clover.value<i1>},
+              {attr_summary = "quantized scale", is_attr = true, name = "quantized_scale", type = f32}
+            ],
+            sym_name = "test.UnrelatedOp"
+          } : () -> ()
+          func.func @verify_test_UnrelatedOp(%arg0: !clover.typeref<test.UnrelatedOp>) attributes {clover_base_op = "test.UnrelatedOp"} {
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    unrelated_cpp = ir.Module.create()
+    with ir.InsertionPoint(unrelated_cpp.body):
+      cpp_emitter_lib.emit_cpp(unrelated_mod, headers=_HEADERS)
+    self.assertTrue(unrelated_cpp.operation.verify())
+    unrelated_text = str(unrelated_cpp)
+    self.assertNotIn("mlir/Dialect/Quant/IR/QuantTypes.h", unrelated_text)
+    self.assertNotIn("clover/ir/types.h", unrelated_text)
+
+    # An unverified `clover.declare_struct` (e.g. another op in the same
+    # dialect) must NOT emit `types.h` or `QuantTypes.h` for an unrelated op.
+    unverified_struct_mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [
+              {name = "msg", ods_operand_index = 0 : i64, type = !clover.value<!clover.string>},
+              {name = "q_in", ods_operand_index = 1 : i64, type = !clover.value<!clover.imported_mlir_type>}
+            ],
+            sym_name = "test.UnusedOtherOp"
+          } : () -> ()
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            members = [
+              {name = "cond", ods_operand_index = 0 : i64, type = !clover.value<i1>}
+            ],
+            sym_name = "test.VerifiedBoolOp"
+          } : () -> ()
+          func.func @verify_test_VerifiedBoolOp(%arg0: !clover.typeref<test.VerifiedBoolOp>) attributes {clover_base_op = "test.VerifiedBoolOp"} {
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    unverified_cpp = ir.Module.create()
+    with ir.InsertionPoint(unverified_cpp.body):
+      cpp_emitter_lib.emit_cpp(unverified_struct_mod, headers=_HEADERS)
+    self.assertTrue(unverified_cpp.operation.verify())
+    unverified_text = str(unverified_cpp)
+    self.assertNotIn("mlir/Dialect/Quant/IR/QuantTypes.h", unverified_text)
+    self.assertNotIn("clover/ir/types.h", unverified_text)
+
+  def test_fallible_helper_with_op_receiver_compares_str_and_bool_types(self):
+    """Fallible helpers with implicit CloverOpT resolve `v.type == bool/str`."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+          "clover.declare_builtin_type"() {sym_name = "str"} : () -> ()
+          "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            sym_name = "test.HelperStrOp",
+            members = [
+              {name = "vals", ods_operand_index = 0 : i64, is_variadic = true, cpp_type = "::mlir::Operation::operand_range", type = !clover.list<!clover.value<!clover.runtime_type>>},
+              {name = "cplx", ods_operand_index = 1 : i64, type = !clover.value<complex<f32>>}
+            ]
+          } : () -> ()
+          func.func private @check_list(%xs: !clover.list<!clover.value<!clover.runtime_type>>) {
+            %zero = "clover.literal"() {value = 0 : i64} : () -> si64
+            %v = "clover.get_element"(%xs, %zero) : (!clover.list<!clover.value<!clover.runtime_type>>, si64) -> !clover.value<!clover.runtime_type>
+            %vt = "clover.get_instance_member"(%v) {member_name = "type"} : (!clover.value<!clover.runtime_type>) -> !clover.clover_type<TYPE_META>
+            %b = "clover.get_global_symbol"() {name = @bool} : () -> !clover.clover_type<TYPE_META>
+            %s = "clover.get_global_symbol"() {name = @str} : () -> !clover.clover_type<TYPE_META>
+            %is_b = "clover.compare"(%vt, %b) {pred = 0 : i32} : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
+            %is_s = "clover.compare"(%vt, %s) {pred = 1 : i32} : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
+            %ok = "clover.binop"(%is_b, %is_s) {kind = 11 : i32} : (i1, i1) -> i1
+            %msg = "clover.literal"() {value = "bad"} : () -> !clover.string
+            "clover.assert_"(%ok, %msg) : (i1, !clover.string) -> ()
+            return
+          }
+          func.func @verify_test_HelperStrOp(%arg0: !clover.typeref<test.HelperStrOp>) attributes {clover_base_op = "test.HelperStrOp"} {
+            %xs = "clover.get_instance_member"(%arg0) {member_name = "vals"} : (!clover.typeref<test.HelperStrOp>) -> !clover.list<!clover.value<!clover.runtime_type>>
+            %u = "clover.call"(%xs) {callee = @check_list} : (!clover.list<!clover.value<!clover.runtime_type>>) -> !clover.none
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_text = str(cpp_module)
+    self.assertIn("parseType", emitc_text)
+    self.assertIn("llvm::isa_and_present<clover::StringType>", emitc_text)
+    self.assertNotIn("getLoadedDialect", emitc_text)
+    self.assertIn("llvm::dyn_cast<ComplexType>", emitc_text)
+
+  def test_fallible_helpers_with_value_type_first_arg_get_implicit_op_arg(self):
+    """Fallible helpers taking `ValueType` or containers get `CloverOpT`."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_struct"() {
+            sym_name = "shaped",
+            members = [{name = "shape", type = !clover.optional<!clover.list<si64>>}]
+          } : () -> ()
+          "clover.declare_struct"() {
+            sym_name = "tensor",
+            parent = "shaped",
+            members = [{name = "shape", type = !clover.optional<!clover.list<si64>>}]
+          } : () -> ()
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            sym_name = "test.RealOp",
+            members = [
+              {name = "s", ods_operand_index = 0 : i64, type = !clover.value<!clover.typeref<shaped>>},
+              {name = "opt_t", ods_operand_index = 1 : i64, is_optional = true, type = !clover.optional<!clover.value<!clover.typeref<tensor>>>},
+              {name = "list_t", ods_operand_index = 2 : i64, is_variadic = true, cpp_type = "::mlir::Operation::operand_range", type = !clover.list<!clover.value<!clover.typeref<tensor>>>}
+            ]
+          } : () -> ()
+          func.func private @val_fn(%a: !clover.value<!clover.typeref<shaped>>) {
+            %c = "clover.literal"() {value = true} : () -> i1
+            %msg = "clover.literal"() {value = "bad val"} : () -> !clover.string
+            "clover.assert_"(%c, %msg) : (i1, !clover.string) -> ()
+            return
+          }
+          func.func private @opt_val_fn(%a: !clover.optional<!clover.value<!clover.typeref<tensor>>>) {
+            %c = "clover.literal"() {value = true} : () -> i1
+            %msg = "clover.literal"() {value = "bad opt"} : () -> !clover.string
+            "clover.assert_"(%c, %msg) : (i1, !clover.string) -> ()
+            return
+          }
+          func.func private @list_val_fn(%a: !clover.list<!clover.value<!clover.typeref<tensor>>>) {
+            %c = "clover.literal"() {value = true} : () -> i1
+            %msg = "clover.literal"() {value = "bad list"} : () -> !clover.string
+            "clover.assert_"(%c, %msg) : (i1, !clover.string) -> ()
+            return
+          }
+          func.func private @op_fn(%a: !clover.typeref<test.RealOp>) {
+            %c = "clover.literal"() {value = true} : () -> i1
+            %msg = "clover.literal"() {value = "bad op"} : () -> !clover.string
+            "clover.assert_"(%c, %msg) : (i1, !clover.string) -> ()
+            return
+          }
+          func.func @verify_test_RealOp(%arg0: !clover.typeref<test.RealOp>) attributes {clover_base_op = "test.RealOp"} {
+            %s = "clover.get_instance_member"(%arg0) {member_name = "s"} : (!clover.typeref<test.RealOp>) -> !clover.value<!clover.typeref<shaped>>
+            %opt_t = "clover.get_instance_member"(%arg0) {member_name = "opt_t"} : (!clover.typeref<test.RealOp>) -> !clover.optional<!clover.value<!clover.typeref<tensor>>>
+            %list_t = "clover.get_instance_member"(%arg0) {member_name = "list_t"} : (!clover.typeref<test.RealOp>) -> !clover.list<!clover.value<!clover.typeref<tensor>>>
+            %u1 = "clover.call"(%s) {callee = @val_fn} : (!clover.value<!clover.typeref<shaped>>) -> !clover.none
+            %u2 = "clover.call"(%opt_t) {callee = @opt_val_fn} : (!clover.optional<!clover.value<!clover.typeref<tensor>>>) -> !clover.none
+            %u3 = "clover.call"(%list_t) {callee = @list_val_fn} : (!clover.list<!clover.value<!clover.typeref<tensor>>>) -> !clover.none
+            %u4 = "clover.call"(%arg0) {callee = @op_fn} : (!clover.typeref<test.RealOp>) -> !clover.none
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_text = str(cpp_module)
+    self.assertIn(
+        'func.func @val_fn(%arg0: !emitc.opaque<"CloverOpT">,'
+        ' %arg1: !emitc.opaque<"Value">) -> !emitc.opaque<"LogicalResult">',
+        emitc_text,
+    )
+    self.assertIn(
+        'func.func @opt_val_fn(%arg0: !emitc.opaque<"CloverOpT">,'
+        ' %arg1: !emitc.opaque<"std::optional<Value>">) ->'
+        ' !emitc.opaque<"LogicalResult">',
+        emitc_text,
+    )
+    self.assertIn(
+        'func.func @list_val_fn(%arg0: !emitc.opaque<"CloverOpT">,'
+        ' %arg1: !emitc.opaque<"std::vector<Value>">) ->'
+        ' !emitc.opaque<"LogicalResult">',
+        emitc_text,
+    )
+    self.assertIn(
+        'func.func @op_fn(%arg0: !emitc.opaque<"RealOp">) ->'
+        ' !emitc.opaque<"LogicalResult">',
+        emitc_text,
+    )
+
+  def test_non_mlir_isinstance_bool_and_str_use_fallback(self):
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+          "clover.declare_builtin_type"() {sym_name = "str"} : () -> ()
+          "clover.declare_builtin_type"() {sym_name = "type_meta"} : () -> ()
+          "clover.declare_fn"() {
+            function_type = (!clover.clover_type<ANY>, !clover.clover_type<TYPE_META>) -> i1,
+            sym_name = "isinstance"
+          } : () -> ()
+          func.func @check_non_mlir(%flag: i1, %text: !clover.string) -> i1 {
+            %b = "clover.get_global_symbol"() {name = @bool} : () -> !clover.clover_type<TYPE_META>
+            %s = "clover.get_global_symbol"() {name = @str} : () -> !clover.clover_type<TYPE_META>
+            %is_b = "clover.call"(%flag, %b) <{callee = @isinstance}> : (i1, !clover.clover_type<TYPE_META>) -> i1
+            %is_s = "clover.call"(%text, %s) <{callee = @isinstance}> : (!clover.string, !clover.clover_type<TYPE_META>) -> i1
+            %both = "clover.binop"(%is_b, %is_s) {kind = 11 : i32} : (i1, i1) -> i1
+            return %both : i1
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_text = str(cpp_module)
+    self.assertNotIn("isSignlessInteger(1)", emitc_text)
+    self.assertNotIn("llvm::isa<clover::StringType>", emitc_text)
+    self.assertNotIn("isa_and_present", emitc_text)
+    self.assertNotIn("clover/ir/types.h", emitc_text)
+    self.assertNotIn("emitc.cmp", emitc_text)
+    self.assertIn("isinstance", emitc_text)
+
+  def test_isinstance_str_includes_types_h_for_all_mlir_subject_types(self):
+    """Emits `types.h` for `isinstance(x, str)` on any MLIR-lowered subject."""
+    for label, subject_type in (
+        ("runtime", "!clover.runtime_type"),
+        ("any", "!clover.clover_type<ANY>"),
+        ("type_meta", "!clover.clover_type<TYPE_META>"),
+        ("tensor", "!clover.typeref<tensor>"),
+        ("custom_shaped", "!clover.typeref<custom_shaped>"),
+        ("opaque_val", '!emitc.opaque<"mlir::Value">'),
+        ("opaque_type", '!emitc.opaque<"Type">'),
+    ):
+      with self.subTest(subject=label):
+        mod = ir.Module.parse(
+            f"""
+            module attributes {{clover.cpp_namespace = "mlir::test"}} {{
+              "clover.declare_builtin_type"() {{sym_name = "str"}} : () -> ()
+              "clover.declare_struct"() {{
+                sym_name = "shaped",
+                members = []
+              }} : () -> ()
+              "clover.declare_struct"() {{
+                sym_name = "custom_shaped",
+                parent = "shaped",
+                members = []
+              }} : () -> ()
+              func.func @check(%x: {subject_type}) -> i1 {{
+                %s = "clover.get_global_symbol"() {{name = @str}}
+                    : () -> !clover.clover_type<TYPE_META>
+                %r = "clover.call"(%x, %s) <{{callee = @isinstance}}>
+                    : ({subject_type}, !clover.clover_type<TYPE_META>) -> i1
+                return %r : i1
+              }}
+            }}
+            """,
+            self.ctx,
+        )
+        cpp_module = ir.Module.create()
+        with ir.InsertionPoint(cpp_module.body):
+          cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+        self.assertTrue(cpp_module.operation.verify())
+        emitc_text = str(cpp_module)
+        self.assertIn("clover/ir/types.h", emitc_text)
+        self.assertIn("clover::StringType>", emitc_text)
+
+  def test_isinstance_bool_on_direct_value_type(self):
+    """Lowers `isinstance(v, bool)` on `mlir::Value` without null ternary."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_builtin_type"() {sym_name = "bool"} : () -> ()
+          func.func @check(%v: !clover.value<i1>) -> i1 {
+            %b = "clover.get_global_symbol"() {name = @bool}
+                : () -> !clover.clover_type<TYPE_META>
+            %r = "clover.call"(%v, %b) <{callee = @isinstance}>
+                : (!clover.value<i1>, !clover.clover_type<TYPE_META>) -> i1
+            return %r : i1
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_text = str(cpp_module)
+    self.assertIn("getType", emitc_text)
+    self.assertIn("isSignlessInteger(1)", emitc_text)
+    self.assertNotIn("clover/ir/types.h", emitc_text)
+
+  def test_compare_str_symbol_with_str_folds_to_constant(self):
+    """Folds `str == str` to `true` and `str != str` to `false`."""
+    for pred, expected_literal in ((0, "true"), (1, "false")):
+      with self.subTest(pred=pred):
+        mod = ir.Module.parse(
+            f"""
+            module attributes {{clover.cpp_namespace = "mlir::test"}} {{
+              func.func @check() -> i1 {{
+                %s1 = "clover.get_global_symbol"() {{name = @str}}
+                    : () -> !clover.clover_type<TYPE_META>
+                %s2 = "clover.get_global_symbol"() {{name = @str}}
+                    : () -> !clover.clover_type<TYPE_META>
+                %r = "clover.compare"(%s1, %s2) {{pred = {pred} : i32}}
+                    : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
+                return %r : i1
+              }}
+            }}
+            """,
+            self.ctx,
+        )
+        cpp_module = ir.Module.create()
+        with ir.InsertionPoint(cpp_module.body):
+          cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+        self.assertTrue(cpp_module.operation.verify())
+        emitc_text = str(cpp_module)
+        self.assertIn(
+            f'"emitc.constant"() <{{value = {expected_literal}}}> : () -> i1',
+            emitc_text,
+        )
+        self.assertNotIn("isa_and_present", emitc_text)
+        self.assertNotIn("clover/ir/types.h", emitc_text)
+
+  def test_compare_str_symbol_on_lhs_uses_isa_and_present(self):
+    """Lowers `str == v.type` (with `@str` as LHS) to `isa_and_present`."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          func.func @check(%t: !clover.clover_type<TYPE_META>) -> i1 {
+            %s = "clover.get_global_symbol"() {name = @str}
+                : () -> !clover.clover_type<TYPE_META>
+            %r = "clover.compare"(%s, %t) {pred = 0 : i32}
+                : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
+            return %r : i1
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_text = str(cpp_module)
+    self.assertIn("llvm::isa_and_present<clover::StringType>", emitc_text)
+    self.assertIn("clover/ir/types.h", emitc_text)
 
   def test_verifier_prologue_fixed_arity_guards(self):
     """Verifies fixed-arity count checks emitted in verifier prologue."""
@@ -521,7 +1013,11 @@ class CppEmitterLibTest(absltest.TestCase):
     self.assertTrue(cpp_module.operation.verify())
     emitc_text = str(cpp_module)
     self.assertIn(
-        'func.func @assert_shaped(%arg0: !emitc.opaque<"auto">,'
+        'emitc.verbatim "template <typename CloverOpT>"',
+        emitc_text,
+    )
+    self.assertIn(
+        'func.func @assert_shaped(%arg0: !emitc.opaque<"CloverOpT">,'
         ' %arg1: !emitc.opaque<"Value">) -> !emitc.opaque<"LogicalResult">',
         emitc_text,
     )
@@ -531,6 +1027,117 @@ class CppEmitterLibTest(absltest.TestCase):
         ' !emitc.opaque<"LogicalResult">',
         emitc_text,
     )
+
+  def test_emit_cpp_self_header_included_first(self):
+    """`self_header` is emitted as the first `#include` before STL headers."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          func.func @verify_test_FooOp(%arg0: i32) {
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(
+          mod,
+          headers=_HEADERS,
+          self_header="clover/test/foo_verifiers.h",
+      )
+    emitc_text = str(cpp_module)
+    self_inc = 'emitc.include "clover/test/foo_verifiers.h"'
+    algo_inc = 'emitc.include <"algorithm">'
+    self.assertIn(self_inc, emitc_text)
+    self.assertLess(emitc_text.index(self_inc), emitc_text.index(algo_inc))
+
+  def test_emit_cpp_rejects_invalid_headers(self):
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          func.func @verify_test_FooOp(%arg0: i32) {
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    bad = 'foo.h"\n#include "evil.h'
+    cpp_module = ir.Module.create()
+    with self.assertRaisesRegex(ValueError, "--self_header"):
+      with ir.InsertionPoint(cpp_module.body):
+        cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS, self_header=bad)
+    cpp_module = ir.Module.create()
+    with self.assertRaisesRegex(ValueError, "header"):
+      with ir.InsertionPoint(cpp_module.body):
+        cpp_emitter_lib.emit_cpp(mod, headers=[bad])
+
+  def test_dispatch_wraps_value_error_with_source_location(self):
+    prev = self.ctx.allow_unregistered_dialects
+    self.ctx.allow_unregistered_dialects = True
+    try:
+      mod = ir.Module.parse(
+          """
+          module attributes {clover.cpp_namespace = "mlir::test"} {
+            func.func @verify_test_FooOp(%arg0: i32) {
+              "test.nonexistent_op"() : () -> () loc("path/to/spec.clover":7:2)
+              return
+            }
+          }
+          """,
+          self.ctx,
+      )
+    finally:
+      self.ctx.allow_unregistered_dialects = prev
+    cpp_module = ir.Module.create()
+    with self.assertRaisesRegex(
+        RuntimeError,
+        r"ValueError: Unhandled op: test\.nonexistent_op"
+        r" \(at spec\.clover:7\)",
+    ):
+      with ir.InsertionPoint(cpp_module.body):
+        cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+
+  def test_fallible_helper_with_enum_first_arg_receives_op(self):
+    """Enum-typed first args on fallible helpers get an explicit op arg."""
+    mod = ir.Module.parse(
+        """
+        module attributes {clover.cpp_namespace = "mlir::test"} {
+          "clover.declare_enum"() {
+            cpp_namespace = "mlir::test",
+            sym_name = "test.Mode",
+            values = ["A", "B"]
+          } : () -> ()
+          "clover.declare_struct"() {
+            cpp_namespace = "mlir::test",
+            sym_name = "test.EnumHelperOp",
+            mlir_op_name = "test.enum_helper",
+            members = []
+          } : () -> ()
+          func.func private @check_mode(%m: !clover.typeref<test.Mode>, %x: si64) -> i1 {
+            %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+            %ok = "clover.compare"(%x, %c0) {pred = 4 : i32} : (si64, si64) -> i1
+            %msg = "clover.literal"() {value = "x must be positive"} : () -> !clover.string
+            "clover.assert_"(%ok, %msg) : (i1, !clover.string) -> ()
+            return %ok : i1
+          }
+          func.func @verify_test_EnumHelperOp(%op: !clover.typeref<test.EnumHelperOp>, %m: !clover.typeref<test.Mode>, %x: si64) attributes {clover_base_op = "test.EnumHelperOp"} {
+            %res = "clover.call"(%m, %x) {callee = @check_mode} : (!clover.typeref<test.Mode>, si64) -> i1
+            return
+          }
+        }
+        """,
+        self.ctx,
+    )
+    cpp_module = ir.Module.create()
+    with ir.InsertionPoint(cpp_module.body):
+      cpp_emitter_lib.emit_cpp(mod, headers=_HEADERS)
+    self.assertTrue(cpp_module.operation.verify())
+    emitc_str = str(cpp_module)
+    self.assertIn("CloverOpT", emitc_str)
+    self.assertNotIn("v1.emitOpError", emitc_str)
 
 
 class CppEmitterSnippetsTest(absltest.TestCase):
@@ -570,7 +1177,19 @@ class CppEmitterSnippetsTest(absltest.TestCase):
           ap_int_type="llvm::APInt",
       )
     self._verify_module()
-    self.assertIn("attr.isSplat()", str(self.module))
+    emitted = str(self.module)
+    self.assertIn("attr.isSplat()", emitted)
+    self.assertIn("tryGetNumElements()", emitted)
+    self.assertIn("*num_elements > 0", emitted)
+    self.assertNotIn("llvm::none_of", emitted)
+    self.assertIn("splat.getBitWidth() > 0", emitted)
+    self.assertIn("splat.getActiveBits() <= 63", emitted)
+    self.assertIn(
+        "splat.getBitWidth() <= 64 || splat.getSignificantBits() <= 64",
+        emitted,
+    )
+    self.assertIn("splat.getZExtValue()", emitted)
+    self.assertIn("splat.getSExtValue()", emitted)
 
   def test_emit_constant_ints_match(self):
     dst = self._make_val()
@@ -585,8 +1204,18 @@ class CppEmitterSnippetsTest(absltest.TestCase):
           ap_int_type="llvm::APInt",
       )
     self._verify_module()
-    self.assertNotIn("getRank()", str(self.module))
-    self.assertIn("isUnsignedInteger()", str(self.module))
+    emitted = str(self.module)
+    self.assertNotIn("getRank()", emitted)
+    self.assertNotIn("attr.getNumElements()", emitted)
+    self.assertIn("isUnsignedInteger()", emitted)
+    self.assertIn("tryGetNumElements()", emitted)
+    self.assertIn("value.getBitWidth() == 0", emitted)
+    self.assertIn("value.getActiveBits() > 63", emitted)
+    self.assertIn(
+        "value.getBitWidth() > 64 && value.getSignificantBits() > 64",
+        emitted,
+    )
+    self.assertIn("value.getZExtValue()", emitted)
 
 
 if __name__ == "__main__":

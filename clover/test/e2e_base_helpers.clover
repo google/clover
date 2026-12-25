@@ -18,6 +18,6 @@
 import clover
 
 
-def is_ranked(t: tensor) -> bool:
+def is_ranked(t: value[tensor]) -> bool:
   """Returns True if `t` has a known rank."""
-  return t.shape is not None
+  return t.type.shape is not None

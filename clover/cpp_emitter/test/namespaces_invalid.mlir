@@ -15,7 +15,7 @@
 
 // RUN: not cpp_emitter --headers=clover/test/test_ops.h --input_file=%s 2>&1 | FileCheck %s --check-prefix=CONFLICT
 // RUN: not %cpp_emitter_test --input_file=%s 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PREFIX
-// RUN: sed 's/!clover.bogus.MyEnum/!clover.bad_format/g' %s > %t.bad_format.mlir
+// RUN: sed 's/!clover.typeref<bogus.MyEnum>/!clover.string/g' %s > %t.bad_format.mlir
 // RUN: not %cpp_emitter_test --input_file=%t.bad_format.mlir 2>&1 | FileCheck %s --check-prefix=BAD_FORMAT
 // RUN: sed 's/!clover.typeref<test.KnownOp>/!clover.typeref<bogus.UnknownOp>/' %s > %t.bad_typeref.mlir
 // RUN: not %cpp_emitter_test --input_file=%t.bad_typeref.mlir 2>&1 | FileCheck %s --check-prefix=UNKNOWN_PREFIX
@@ -28,7 +28,7 @@
 
 // CONFLICT: Multiple C++ namespaces detected in module (mlir::TFL, mlir::test); pass --default_namespace explicitly.
 // UNKNOWN_PREFIX: Unknown dialect prefix 'bogus'; known prefixes: test, tfl.
-// BAD_FORMAT: Unexpected type format for get_scoped_member: !clover.bad_format
+// BAD_FORMAT: Unexpected type format for get_scoped_member: !clover.string
 
 module {
   "clover.declare_struct"() {
@@ -42,8 +42,8 @@ module {
     members = []
   } : () -> ()
   func.func @verify_bad(%arg0: !clover.typeref<test.KnownOp>) attributes {clover_base_op = "test.KnownOp"} {
-    %0 = "clover.cast"(%arg0) : (!clover.typeref<test.KnownOp>) -> !clover.bogus.MyEnum
-    %1 = "clover.get_scoped_member"(%0) {member_name = "A"} : (!clover.bogus.MyEnum) -> !clover.typeref<test.KnownOp>
+    %0 = "clover.cast"(%arg0) : (!clover.typeref<test.KnownOp>) -> !clover.typeref<bogus.MyEnum>
+    %1 = "clover.get_scoped_member"(%0) {member_name = "A"} : (!clover.typeref<bogus.MyEnum>) -> !clover.typeref<test.KnownOp>
     func.return
   }
 }

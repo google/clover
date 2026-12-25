@@ -10,15 +10,17 @@ From the single specification in `tfl_ops.clover` (encoding both ODS and LiteRT
 kernel/runtime constraints, with helpers in `tfl_helpers.clover`) and the
 checked-in TableGen schema snapshot `tfl_ops_schema.json`, you can:
 
-1.  **Synthesize valid and constraint-labeled invalid `tfl.*` MLIR fuzz**
-    **samples** via Clover's Z3 backend and coverage-guided positive/negative
+1.  **Synthesize valid and constraint-labeled invalid `tfl.*` MLIR fuzz
+    samples** via Clover's Z3 backend and coverage-guided positive/negative
     samplers.
 2.  **Generate production C++ `mlir::LogicalResult` op verifiers** via Clover's
     EmitC/C++ backend.
 
 Compiling those generated C++ verifiers requires TensorFlow's MLIR C++ dialect
 headers and libraries, so C++ verifier compilation and differential execution
-stay internal (`build_cc = False` here).
+stay internal (`build_cc = False` here). See
+[`FINDINGS_TFL.md`](FINDINGS_TFL.md) for the catalog of upstream LiteRT verifier
+gaps, crashes, and diagnostic differences discovered by these specs.
 
 ## Schema Provenance
 
@@ -117,7 +119,7 @@ LogicalResult verify_tfl_ReshapeOp(ReshapeOp v1) {
     return v1.emitOpError()
            << "expected 2 operands, but found " << v1->getNumOperands();
   // ...
-  // assert self.shape.element_type == i32, ('operand #1 must be tensor of 32...
+  // assert self.shape.type.element_type == i32, ('operand #1 must be tensor...
   Value v7 = *(v1.getODSOperands(1).begin());
   Type v8 = v7.getType();
   ShapedType v9 = llvm::cast<ShapedType>(v8);

@@ -16,8 +16,9 @@
 """Causal decision-variable schema extraction for Clover Z3 input generators.
 
 In Clover's `Z3InputGenerator`, an operation's operands, results, and attributes
-are represented as nested Clover types (`StructType`, `OptionalType`,
-`ListType`, `RuntimeType`, etc.) backed by symbolic Z3 expressions.
+are represented as nested Clover types (`ValueType`, `StructType`,
+`OptionalType`, `ListType`, `RuntimeType`, etc.) backed by symbolic Z3
+expressions.
 
 This module flattens that nested hierarchy into an `OpSchema`: an immutable,
 causally ordered collection of atomic decision variables (`Variable`s). In an
@@ -28,7 +29,8 @@ whose active status depends on that gate (such as `bias.is_ranked` or
 `lhs.shape[0]`).
 
 Example:
-  For an operation with an optional tensor `bias: !clover.optional<tensor>`
+  For an operation with an optional tensor
+  `bias: !clover.optional<!clover.value<!clover.typeref<tensor>>>`
   (with `max_rank=2`) and an enum attribute `pad: Padding` (`SAME` or `VALID`),
   `build_schema` produces the following `Variable`s in topological order:
 
@@ -71,11 +73,92 @@ DEFAULT_MAX_RANK = 6
 # Default evaluation-time length bound for sequence attributes.
 DEFAULT_MAX_SEQ_LEN = 8
 _ALGEBRAIC_REAL_PRECISION = 20
+# LINT.IfChange(complex_float_formats)
 # Float formats `mlir_bridge` renders faithfully inside `complex<...>`.
-_COMPLEX_RENDERABLE_FLOAT_FORMATS = ('BF16', 'F16', 'F32', 'F64')
+_COMPLEX_RENDERABLE_FLOAT_FORMATS = ('BF16', 'F16', 'F32', 'F4_E2M1FN', 'F64')
+# LINT.ThenChange(../testing/mlir_bridge.py:complex_float_formats)
 # Signless integer bit widths `mlir_bridge` and C++ `APInt::getSExtValue()`
 # materialize faithfully on `arith.constant` operands.
 _CONSTANT_OPERAND_INT_WIDTHS = (2, 4, 8, 16, 32, 64)
+# Expressed float formats accepted by MLIR QuantOps at `_DEFAULT_QUANT_SCALE`
+# (0.1). Excludes `F4_E2M1FN`, whose smallest positive value is 0.5.
+_QUANT_EXPRESSED_FLOAT_FORMATS = ('BF16', 'F16', 'F32', 'F64')
+# Maximum quantized storage integer bit width in MLIR QuantOps
+# (`MaxStorageBits = 32`).
+_QUANT_MAX_STORAGE_BITS = 32
+# Quantized storage integer bit widths supported by MLIR QuantOps.
+_QUANT_STORAGE_INT_WIDTHS = (2, 4, 8, 16, 32)
+
+
+def _concretize_value_inner(inner: types_mod.Type) -> types_mod.Type:
+  """Concretizes wildcard value inner types within MLIR-valid bit widths.
+
+  `QuantizedType.concretize()` delegates wildcard-width `storage_type` to
+  `IntegerType.concretize()`, which defaults to 64 bits and exceeds MLIR
+  QuantOps' `MaxStorageBits = 32`. Clamp wildcard storage width to 8 bits
+  while preserving signedness.
+
+  Args:
+    inner: The unwrapped inner Clover type of a `ValueType`.
+
+  Returns:
+    The concretized inner type within MLIR QuantOps storage-width limits.
+  """
+  if (
+      isinstance(inner, types_mod.QuantizedType)
+      and inner.storage_type is not None
+      and inner.storage_type.width is None
+  ):
+    return types_mod.QuantizedType(
+        storage_type=types_mod.IntegerType(8, signed=inner.storage_type.signed),
+        expressed_type=(
+            types_mod.FloatType(types_mod.fp.FloatFormat.F32)
+            if inner.expressed_type is None
+            else inner.expressed_type.concretize()
+        ),
+    )
+  return inner.concretize()
+
+
+def _matches_value_domain(
+    pattern: types_mod.Type, candidate: types_mod.Type
+) -> bool:
+  """Matches `candidate` against `pattern` with exact integer signedness."""
+  if isinstance(pattern, types_mod.QuantizedType):
+    wildcard_storage = pattern.storage_type is None or (
+        isinstance(pattern.storage_type, types_mod.IntegerType)
+        and pattern.storage_type.width is None
+    )
+    return (
+        isinstance(candidate, types_mod.QuantizedType)
+        and (
+            not wildcard_storage
+            or (
+                isinstance(candidate.storage_type, types_mod.IntegerType)
+                and candidate.storage_type.width is not None
+                and candidate.storage_type.width <= _QUANT_MAX_STORAGE_BITS
+            )
+        )
+        and (
+            pattern.storage_type is None
+            or (
+                candidate.storage_type is not None
+                and _matches_value_domain(
+                    pattern.storage_type, candidate.storage_type
+                )
+            )
+        )
+        and (
+            pattern.expressed_type is None
+            or (
+                candidate.expressed_type is not None
+                and _matches_value_domain(
+                    pattern.expressed_type, candidate.expressed_type
+                )
+            )
+        )
+    )
+  return types_mod.ValueType(pattern).describes(types_mod.ValueType(candidate))
 
 # Concrete Clover element-type AST classes accepted by `allowed_elem_types`.
 ElementType = (
@@ -111,32 +194,43 @@ def is_concrete_element_type(c_type: types_mod.Type) -> bool:
       return False
 
 
-def _canonical_element_type_mnemonic(c_type: types_mod.Type) -> str:
+def _canonical_element_type_mnemonic(
+    c_type: types_mod.Type, *, _in_compound: bool = False
+) -> str:
   """Returns the canonical `TypeMeta` deconstruction name for `c_type`."""
   match c_type:
-    case types_mod.IntegerType() if c_type.width == 1 and c_type.is_signless:
+    case types_mod.IntegerType() if (
+        not _in_compound and c_type.width == 1 and c_type.is_signless
+    ):
       return types_mod.BoolType().mnemonic()
     case types_mod.ComplexType() if c_type.element_type is not None:
-      inner = _canonical_element_type_mnemonic(c_type.element_type)
+      inner = _canonical_element_type_mnemonic(
+          c_type.element_type, _in_compound=True
+      )
       return f'complex<{inner}>'
     case types_mod.QuantizedType() if (
         c_type.storage_type is not None and c_type.expressed_type is not None
     ):
-      s = _canonical_element_type_mnemonic(c_type.storage_type)
-      e = _canonical_element_type_mnemonic(c_type.expressed_type)
+      s = _canonical_element_type_mnemonic(
+          c_type.storage_type, _in_compound=True
+      )
+      e = _canonical_element_type_mnemonic(
+          c_type.expressed_type, _in_compound=True
+      )
       return f'quantized<{s}, {e}>'
     case _:
       return c_type.mnemonic()
 
 
-def canonicalize_element_type_str(type_str: str) -> str:
+def canonicalize_element_type_str(
+    type_str: str, *, _in_compound: bool = False
+) -> str:
   """Canonicalizes an element-type mnemonic string to its `TypeMeta` form.
 
   Maps aliases accepted by `type_meta_str_to_z3` (such as `'i1'` -> `'bool'`,
-  `'float'` -> `'f32'`, `'int'` -> `'i64'`, including inside `complex<...>` and
-  `quantized<..., ...>`) to the canonical string produced by
+  `'float'` -> `'f32'`, `'int'` -> `'i64'`) to the canonical string produced by
   `extract_flat_assignment`, keeping bucket lookup and coverage tracking
-  aligned.
+  aligned while preserving `'i1'` inside `complex<...>` and `quantized<...>`.
   """
   stripped = type_str.strip()
   if stripped == 'quantized':
@@ -154,12 +248,14 @@ def canonicalize_element_type_str(type_str: str) -> str:
         raw_storage = f'ui{raw_storage[1:]}'
       elif raw_storage.startswith('i') and raw_storage[1:].isdigit():
         raw_storage = f'si{raw_storage[1:]}'
-      storage = canonicalize_element_type_str(raw_storage)
-      expressed = canonicalize_element_type_str(raw_expressed)
+      storage = canonicalize_element_type_str(raw_storage, _in_compound=True)
+      expressed = canonicalize_element_type_str(
+          raw_expressed, _in_compound=True
+      )
       return f'quantized<{storage}, {expressed}>'
     return 'quantized'
   if stripped.startswith('complex<') and stripped.endswith('>'):
-    inner = canonicalize_element_type_str(stripped[8:-1])
+    inner = canonicalize_element_type_str(stripped[8:-1], _in_compound=True)
     return f'complex<{inner}>'
   if stripped.startswith('quantized<') and stripped.endswith('>'):
     inner = stripped[10:-1]
@@ -170,15 +266,17 @@ def canonicalize_element_type_str(type_str: str) -> str:
       elif ch == '>':
         depth -= 1
       elif ch == ',' and depth == 0:
-        s = canonicalize_element_type_str(inner[:idx])
-        e = canonicalize_element_type_str(inner[idx + 1 :])
+        s = canonicalize_element_type_str(inner[:idx], _in_compound=True)
+        e = canonicalize_element_type_str(inner[idx + 1 :], _in_compound=True)
         return f'quantized<{s}, {e}>'
     return stripped
+  if _in_compound and stripped == 'i1':
+    return 'i1'
   try:
     parsed = types_mod.parse_clover_type(stripped)
   except ValueError:
     return stripped
-  return _canonical_element_type_mnemonic(parsed)
+  return _canonical_element_type_mnemonic(parsed, _in_compound=_in_compound)
 
 
 def resolve_element_type_str(
@@ -248,6 +346,13 @@ class Variable:
       variable is active only when `prefix[gate_path]` equals `required_state`;
       when `required_state` is an `int` index `i`, the variable is active only
       when `prefix[gate_path] > i`.
+    allow_parameterized_quantized: Whether concrete parameterized
+      `TypeMetaSort.Quantized(Integer, Float)` terms are permitted for a
+      `TENSOR_ELEM_TYPE` variable when `restrict_elem_types_to_declared` is
+      `False` (used for both parameterized `!clover.value<quantized<s, e>>`
+      and unparameterized `QuantizedType()` to match `domain.py`).
+    allow_string: Whether `TypeMetaSort.String` is permitted for a
+      `TENSOR_ELEM_TYPE` variable (used by `!clover.value<!clover.string>`).
   """
 
   path: str
@@ -257,6 +362,8 @@ class Variable:
   enum_values: tuple[str, ...] | None = None
   int_bounds: tuple[int, int] | None = None
   gate_conditions: tuple[tuple[str, bool | int], ...] = ()
+  allow_parameterized_quantized: bool = False
+  allow_string: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -343,11 +450,13 @@ class _SchemaBuilder:
       max_seq_len: int,
       *,
       allowed_elem_types: Sequence[ElementType] | None = None,
+      allow_runtime_scalars: bool = False,
   ) -> None:
     """Initializes the schema builder for `gen`."""
     self.gen = gen
     self.max_rank = max_rank
     self.max_seq_len = max_seq_len
+    self._allow_runtime_scalars = allow_runtime_scalars
     self.by_path: dict[str, Variable] = {}
     self._runtime_tag_axioms: list[z3.BoolRef] = []
     self._shaped_axioms: list[z3.BoolRef] = []
@@ -391,6 +500,9 @@ class _SchemaBuilder:
       enum_values: tuple[str, ...] | None = None,
       int_bounds: tuple[int, int] | None = None,
       gate_conditions: tuple[tuple[str, bool | int], ...] = (),
+      *,
+      allow_parameterized_quantized: bool = False,
+      allow_string: bool = False,
   ) -> None:
     """Registers a unique `Variable` in `self.by_path`."""
     if path in self.by_path:
@@ -403,6 +515,8 @@ class _SchemaBuilder:
         enum_values=enum_values,
         int_bounds=int_bounds,
         gate_conditions=gate_conditions,
+        allow_parameterized_quantized=allow_parameterized_quantized,
+        allow_string=allow_string,
     )
 
   def _int_bounds(
@@ -430,6 +544,13 @@ class _SchemaBuilder:
         else type_low
     )
     return (low, high)
+
+  def _runtime_scalar_dtypes(self) -> tuple[tuple[str, ...], bool]:
+    """Returns `(allowed_types, allow_string)` for open runtime scalars."""
+    if 'str' in self.gen.name_to_clover_type:
+      dtypes = self._dtypes if 'str' in self._dtypes else (*self._dtypes, 'str')
+      return dtypes, True
+    return self._dtypes, False
 
   def _visit(
       self,
@@ -522,6 +643,72 @@ class _SchemaBuilder:
             self._dtypes,
             gate_conditions=gate_conditions,
         )
+      case types_mod.ValueType():
+        wrapped_inner = domain.resolve_wrapped_value_inner(
+            self.gen, resolved.inner_type
+        )
+        if wrapped_inner is not None:
+          val_sort = domain.get_or_create_sort_for_type(self.gen, resolved)
+          if isinstance(wrapped_inner, types_mod.RuntimeType):
+            self._visit_runtime_type(
+                name,
+                val_sort.inner(expr),
+                guards,
+                gate_conditions,
+                enclosing_structs,
+                allow_scalar=self._allow_runtime_scalars,
+            )
+          else:
+            self._visit(
+                name,
+                val_sort.inner(expr),
+                wrapped_inner,
+                guards,
+                gate_conditions,
+                enclosing_structs,
+            )
+          return
+        inner = _resolve_type(self.gen, resolved.inner_type)
+        allow_parameterized_quantized = isinstance(
+            inner, types_mod.QuantizedType
+        )
+        allow_string = False
+        if is_concrete_element_type(inner):
+          allowed_types = (_canonical_element_type_mnemonic(inner),)
+        elif isinstance(inner, types_mod.StringType):
+          allowed_types = ('str',)
+          allow_string = True
+        elif isinstance(
+            inner,
+            (
+                types_mod.IntegerType,
+                types_mod.FloatType,
+                types_mod.ComplexType,
+                types_mod.QuantizedType,
+            ),
+        ):
+          filtered = tuple(
+              d
+              for d in self._dtypes
+              if _matches_value_domain(inner, types_mod.parse_clover_type(d))
+          )
+          allowed_types = filtered or (
+              _canonical_element_type_mnemonic(_concretize_value_inner(inner)),
+          )
+        elif isinstance(inner, (types_mod.EnumType, types_mod.StructType)):
+          return
+        else:
+          allowed_types, allow_string = self._runtime_scalar_dtypes()
+        self._emit(
+            f'{name}.type',
+            VariableKind.TENSOR_ELEM_TYPE,
+            z3_types.get_value_sort().type(expr),
+            guards,
+            allowed_types,
+            gate_conditions=gate_conditions,
+            allow_parameterized_quantized=allow_parameterized_quantized,
+            allow_string=allow_string,
+        )
       case types_mod.BoolType():
         emit_leaf(VariableKind.BOOL)
       case types_mod.IntegerType():
@@ -588,6 +775,8 @@ class _SchemaBuilder:
       guards: tuple[z3.BoolRef, ...],
       gate_conditions: tuple[tuple[str, bool | int], ...],
       enclosing_structs: frozenset[str],
+      *,
+      allow_scalar: bool = False,
   ) -> None:
     """Emits tag axioms/gates and visits unwrapped `RuntimeType` candidates."""
     variants = domain.runtime_value_variants(self.gen)
@@ -596,9 +785,12 @@ class _SchemaBuilder:
           f'Cannot build schema for RuntimeType {name!r}: no runtime value'
           ' structs are registered in generator.'
       )
-    tag_disjunction = z3.Or(*(variant.is_fn(expr) for variant in variants))
-    self._runtime_tag_axioms.append(_guard_and(guards, tag_disjunction))
-    has_multiple = len(variants) > 1
+    is_scalar = self.gen.sort_tag_fn(expr) == 0 if allow_scalar else None
+    tag_atoms = [variant.is_fn(expr) for variant in variants]
+    if is_scalar is not None:
+      tag_atoms.append(is_scalar)
+    self._runtime_tag_axioms.append(_guard_and(guards, z3.Or(*tag_atoms)))
+    has_multiple = len(variants) > 1 or allow_scalar
     for variant in variants:
       is_tag = variant.is_fn(expr)
       child_name = name
@@ -623,6 +815,26 @@ class _SchemaBuilder:
           child_gates,
           enclosing_structs,
           from_runtime_variant=True,
+      )
+    if is_scalar is not None:
+      scalar_path = f'{name}.is_scalar'
+      self._emit(
+          scalar_path,
+          VariableKind.OPTIONAL_IS_SOME,
+          is_scalar,
+          guards,
+          gate_conditions=gate_conditions,
+      )
+      allowed_types, allow_string = self._runtime_scalar_dtypes()
+      tm_expr = self.gen.wrapped_runtime_type_meta(expr)
+      self._emit(
+          f'{name}.type',
+          VariableKind.TENSOR_ELEM_TYPE,
+          tm_expr,
+          (*guards, is_scalar),
+          allowed_types,
+          gate_conditions=(*gate_conditions, (scalar_path, True)),
+          allow_string=allow_string,
       )
 
   def _visit_tensor(
@@ -998,8 +1210,9 @@ def add_domain_axioms(
     restrict_elem_types_to_declared: Whether TypeMeta variables with
       `enum_values` are restricted to those declared dtypes. Negative
       (assertion-violating) sampling sets this to `False` so that element-type
-      constraints can be violated with dtypes outside the declared set; Any,
-      NoneType, and String are still excluded.
+      constraints can be violated with dtypes outside the declared set; Any and
+      NoneType remain excluded, and String is excluded unless `allow_string` is
+      `True`.
   """
   if schema.runtime_tag_axioms:
     gen.solver.add(*schema.runtime_tag_axioms)
@@ -1020,58 +1233,126 @@ def add_domain_axioms(
     gen.solver.add(_guard_and(v.guards, in_bounds))
 
   def _add_type_meta_axiom(v: Variable) -> None:
-    """Restricts TypeMeta variables to concrete non-String declared dtypes."""
+    """Restricts TypeMeta variables to concrete declared dtypes."""
     tm = z3_types.TypeMetaSort
     if not restrict_elem_types_to_declared:
       any_sign = z3_types.signedness_map['AnySign']
       inner = tm.complex_element_type(v.z3_expr)
 
-      def _concrete_int(e: Any) -> z3.BoolRef:
+      def _concrete_int(
+          e: Any, widths: tuple[int, ...] = _CONSTANT_OPERAND_INT_WIDTHS
+      ) -> z3.BoolRef:
         return z3.And(
             tm.signed(e) != any_sign,
-            z3.Or(*(tm.width(e) == w for w in _CONSTANT_OPERAND_INT_WIDTHS)),
+            z3.Or(*(tm.width(e) == w for w in widths)),
         )
 
-      gen.solver.add(
-          _guard_and(
-              v.guards,
-              z3.And(
-                  v.z3_expr != tm.Any,
-                  v.z3_expr != tm.Float(z3_types.float_format_map['ANY']),
-                  v.z3_expr != tm.NoneType,
-                  v.z3_expr != tm.String,
-                  z3.Not(tm.is_List(v.z3_expr)),
-                  z3.Not(tm.is_Nominal(v.z3_expr)),
-                  z3.Implies(
-                      tm.is_Integer(v.z3_expr), _concrete_int(v.z3_expr)
+      def _concrete_compound_int(
+          e: Any, widths: tuple[int, ...] = _CONSTANT_OPERAND_INT_WIDTHS
+      ) -> z3.BoolRef:
+        return z3.Or(
+            _concrete_int(e, widths),
+            z3.And(
+                tm.width(e) == 1,
+                tm.signed(e) == z3_types.signedness_map['Signless'],
+            ),
+        )
+
+      disallowed = [
+          v.z3_expr != tm.Any,
+          v.z3_expr != tm.Float(z3_types.float_format_map['ANY']),
+          v.z3_expr != tm.NoneType,
+          z3.Not(tm.is_List(v.z3_expr)),
+          z3.Not(tm.is_Nominal(v.z3_expr)),
+      ]
+      if not v.allow_string:
+        disallowed.append(v.z3_expr != tm.String)
+
+      if v.allow_parameterized_quantized:
+        q_storage = tm.storage_type(v.z3_expr)
+        q_expr = tm.expressed_type(v.z3_expr)
+        # Allow both signless (`iN`) and signed (`siN`) storage so negative
+        # sampling can satisfy `Quantized(i8, None)` specs; MLIR's quant
+        # parser interprets `iN` as signed. For 1-bit storage,
+        # `_concrete_compound_int` admits only signless `i1` (not `si1`/`ui1`).
+        quant_axiom = z3.Implies(
+            tm.is_Quantized(v.z3_expr),
+            z3.Or(
+                v.z3_expr == tm.Quantized(tm.Any, tm.Any),
+                z3.And(
+                    tm.is_Integer(q_storage),
+                    _concrete_compound_int(
+                        q_storage, _QUANT_STORAGE_INT_WIDTHS
+                    ),
+                    z3.Or(*(
+                        q_expr == tm.Float(z3_types.float_format_map[f])
+                        for f in _QUANT_EXPRESSED_FLOAT_FORMATS
+                    )),
+                ),
+            ),
+        )
+      else:
+        quant_axiom = z3.Implies(
+            tm.is_Quantized(v.z3_expr),
+            v.z3_expr == tm.Quantized(tm.Any, tm.Any),
+        )
+      general_clause = z3.And(
+          *disallowed,
+          z3.Implies(tm.is_Integer(v.z3_expr), _concrete_int(v.z3_expr)),
+          quant_axiom,
+          # MLIR `complex<T>` needs an integer or float `T`, and
+          # `mlir_bridge` only renders these float formats; any other
+          # inner type (nested complex, `any`, f8, ...) would print as
+          # a different type than the one sampled.
+          z3.Implies(
+              tm.is_Complex(v.z3_expr),
+              z3.Or(
+                  z3.And(
+                      tm.is_Integer(inner),
+                      _concrete_compound_int(inner),
                   ),
-                  # `mlir_bridge` renders every `Quantized(...)` without an
-                  # explicit override as `!quant.uniform<i8:f32, 0.1>`, so
-                  # collapse `Quantized` to `Quantized(Any, Any)` to preserve
-                  # injective dtype rendering.
-                  z3.Implies(
-                      tm.is_Quantized(v.z3_expr),
-                      v.z3_expr == tm.Quantized(tm.Any, tm.Any),
-                  ),
-                  # MLIR `complex<T>` needs an integer or float `T`, and
-                  # `mlir_bridge` only renders these float formats; any other
-                  # inner type (nested complex, `any`, f8, ...) would print as
-                  # a different type than the one sampled.
-                  z3.Implies(
-                      tm.is_Complex(v.z3_expr),
-                      z3.Or(
-                          z3.And(tm.is_Integer(inner), _concrete_int(inner)),
-                          *(
-                              inner == tm.Float(z3_types.float_format_map[f])
-                              for f in _COMPLEX_RENDERABLE_FLOAT_FORMATS
-                          ),
-                      ),
+                  *(
+                      inner == tm.Float(z3_types.float_format_map[f])
+                      for f in _COMPLEX_RENDERABLE_FLOAT_FORMATS
                   ),
               ),
+          ),
+      )
+      excluded = (
+          (tm.Any, tm.Float(z3_types.float_format_map['ANY']), tm.NoneType)
+          if v.allow_string
+          else (
+              tm.Any,
+              tm.Float(z3_types.float_format_map['ANY']),
+              tm.NoneType,
+              tm.String,
           )
       )
+      # Relies on `v.enum_values` already being valid and renderable; this
+      # keeps concrete types outside `general_clause` (e.g. `i128`, `si1`/`ui1`)
+      # satisfiable during negative sampling.
+      explicit_enum_eqs = [
+          v.z3_expr == tm_expr
+          for val in v.enum_values or ()
+          if not any(
+              (tm_expr := _type_str_to_z3(gen, str(val))).eq(ex)
+              for ex in excluded
+          )
+          and not z3.is_true(z3.simplify(tm.is_List(tm_expr)))
+          and not z3.is_true(z3.simplify(tm.is_Nominal(tm_expr)))
+      ]
+      axiom = (
+          z3.Or(general_clause, *explicit_enum_eqs)
+          if explicit_enum_eqs
+          else general_clause
+      )
+      gen.solver.add(_guard_and(v.guards, axiom))
       return
-    excluded = (tm.Any, tm.NoneType, tm.String)
+    excluded = (
+        (tm.Any, tm.NoneType)
+        if v.allow_string
+        else (tm.Any, tm.NoneType, tm.String)
+    )
     allowed = [
         v.z3_expr == tm_expr
         for val in v.enum_values or ()
@@ -1415,9 +1696,10 @@ def _add_constant_operand_axioms(
   # (dim != dyn_val) and integer element types. In real MLIR / TFL IR, constant
   # operations can produce tensors with dynamic or unranked result types (e.g.
   # tensor<?x2xi32>). Verifiers guarding against such dynamic constant shapes
-  # (such as tfl.PadOp asserting len(pad_vals) == 2 * len(self.input.shape))
-  # are structurally unviolable under this static-constant schema and must be
-  # annotated `# clover: sampler-unviolable(...)`.
+  # (such as tfl.PadOp asserting
+  # `len(pad_vals) == 2 * len(self.input.type.shape)`) are structurally
+  # unviolable under this static-constant schema and must be annotated
+  # `# clover: sampler-unviolable(...)`.
   for const_var_name, source in getattr(
       gen, 'constant_operand_sources', {}
   ).items():
@@ -1491,6 +1773,7 @@ def build_schema(
     gen: z3_emitter_lib.Z3InputGenerator,
     *,
     allowed_elem_types: Sequence[ElementType] | None = None,
+    allow_runtime_scalars: bool = False,
     max_rank: int = DEFAULT_MAX_RANK,
     max_seq_len: int = DEFAULT_MAX_SEQ_LEN,
 ) -> OpSchema:
@@ -1502,6 +1785,11 @@ def build_schema(
       (`BoolType`, `FloatType`, `IntegerType`, `ComplexType`, `QuantizedType`)
       overriding the default element-type domain discovered from `gen`. When
       `None`, uses the concrete element types registered on `gen`.
+    allow_runtime_scalars: Whether `!clover.value<!clover.runtime_type>` inputs
+      may also sample untagged scalar types (via `<name>.is_scalar` /
+      `<name>.type`) in addition to registered runtime structs. Defaults to
+      `False` so tensor/shaped op samplers and optional `none` operands (where
+      `none` is not modeled as a scalar tag) do not emit bare scalar types.
     max_rank: Upper bound on tensor ranks represented in the schema.
     max_seq_len: Upper bound on sequence lengths represented in the schema.
 
@@ -1513,6 +1801,7 @@ def build_schema(
       max_rank=max_rank,
       max_seq_len=max_seq_len,
       allowed_elem_types=allowed_elem_types,
+      allow_runtime_scalars=allow_runtime_scalars,
   ).build()
 
 
@@ -1549,6 +1838,12 @@ def sample_to_dict(
   if not gen.inputs:
     return {}
   sorts = list(gen.clover_to_z3_sort.values())
+
+  def _lookup_runtime_type(expr: Any) -> Any:
+    return gen.wrapped_runtime_type_meta(
+        expr, create_if_missing=False, emit_axiom=False
+    )
+
   sample: dict[str, Any] = {}
   for idx, arg in enumerate(gen.inputs):
     resolved = _resolve_type(gen, arg.clover_type)
@@ -1562,7 +1857,11 @@ def sample_to_dict(
       for m_name, m_type in resolved.transitive_members().items():
         m_expr = getattr(arg.expr.members, m_name)
         sample[m_name] = z3_utils.deconstruct_val(
-            m_expr, model, gen.opaque_runtime_sort, sorts
+            m_expr,
+            model,
+            gen.opaque_runtime_sort,
+            sorts,
+            runtime_value_type_fn=_lookup_runtime_type,
         )
         _collect_attr_type_metadata(
             gen, model, sorts, m_name, m_expr, m_type, sample, enclosing
@@ -1571,7 +1870,11 @@ def sample_to_dict(
       sample.setdefault(
           arg_name,
           z3_utils.deconstruct_val(
-              arg.expr, model, gen.opaque_runtime_sort, sorts
+              arg.expr,
+              model,
+              gen.opaque_runtime_sort,
+              sorts,
+              runtime_value_type_fn=_lookup_runtime_type,
           ),
       )
       _collect_attr_type_metadata(

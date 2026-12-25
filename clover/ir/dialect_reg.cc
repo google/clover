@@ -15,12 +15,30 @@
 
 #include "clover/ir/dialect_reg.h"
 
+#include "llvm/ADT/StringRef.h"
+#include "mlir-c/IR.h"
+#include "mlir/CAPI/IR.h"
 #include "mlir/CAPI/Registration.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/IR/MLIRContext.h"
 #include "clover/ir/dialect.h"
+#include "clover/ir/upstream_dialects.h"
 
 extern "C" {
 
 MLIR_DEFINE_CAPI_DIALECT_REGISTRATION(Clover, clover,
                                       ::mlir::clover::CloverDialect);
+
+void mlirCloverRegisterUpstreamDialects(MlirContext context) {
+  ::mlir::DialectRegistry registry;
+  ::mlir::clover::RegisterUpstreamDialects(registry);
+  ::mlir::MLIRContext* ctx = unwrap(context);
+  ctx->appendDialectRegistry(registry);
+  // Load only the dialects registered here, leaving any other lazily
+  // registered dialects in `context` unloaded.
+  for (::llvm::StringRef name : registry.getRegisteredDialectNames()) {
+    ctx->getOrLoadDialect(name);
+  }
+}
 
 }  // extern "C"

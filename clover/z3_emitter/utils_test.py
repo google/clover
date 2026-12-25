@@ -250,5 +250,62 @@ class SubtagHelpersTest(absltest.TestCase):
     )
 
 
+class ValueSortUtilsTest(absltest.TestCase):
+  """Tests `utils.deconstruct_val` and `utils.unwrap_value_expr`."""
+
+  def test_deconstruct_val_on_value_sort(self):
+    val_expr = z3_types.get_value_sort().mk_value(z3_types.TypeMetaSort.Bool)
+    solver = z3.Solver()
+    self.assertEqual(solver.check(), z3.sat)
+    self.assertEqual(
+        utils.deconstruct_val(val_expr, solver.model(), None, []),
+        {'type': 'bool'},
+    )
+
+  def test_unwrap_value_expr_beta_reduces_and_passes_through(self):
+    wrapper_dt = z3.Datatype(f'{z3_types.VALUE_WRAPPER_PREFIX}test_inner')
+    wrapper_dt.declare(
+        f'{z3_types.VALUE_WRAPPER_CTOR_PREFIX}test_inner',
+        ('inner', z3.IntSort()),
+    )
+    wrapper_sort = wrapper_dt.create()
+
+    inner_const = z3.Int('x_inner')
+    ctor_expr = wrapper_sort.constructor(0)(inner_const)
+    # Constructor application beta-reduces to the exact inner AST node.
+    self.assertTrue(utils.is_wrapped_value_sort(wrapper_sort))
+    self.assertTrue(z3.eq(utils.unwrap_value_expr(ctor_expr), inner_const))
+
+    # Symbolic `__clover_value_*` applies the single-field accessor.
+    sym_wrapped = z3.Const('sym_wrapped', wrapper_sort)
+    self.assertTrue(
+        z3.eq(
+            utils.unwrap_value_expr(sym_wrapped),
+            wrapper_sort.accessor(0, 0)(sym_wrapped),
+        )
+    )
+
+    # Scalar `__clover_value`, user `Value_*` datatypes, and non-ExprRefs stay
+    # untouched.
+    scalar_val = z3_types.get_value_sort().mk_value(z3_types.TypeMetaSort.Bool)
+    self.assertFalse(utils.is_wrapped_value_sort(z3_types.get_value_sort()))
+    self.assertTrue(z3.eq(utils.unwrap_value_expr(scalar_val), scalar_val))
+    user_dt = z3.Datatype('Value_user_collision')
+    user_dt.declare('mk_value_user_collision', ('v', z3.IntSort()))
+    user_sort = user_dt.create()
+    self.assertFalse(utils.is_wrapped_value_sort(user_sort))
+    user_val = user_sort.constructor(0)(z3.IntVal(5))
+    self.assertTrue(z3.eq(utils.unwrap_value_expr(user_val), user_val))
+    self.assertEqual(utils.unwrap_value_expr('not_an_expr'), 'not_an_expr')
+
+    # `deconstruct_val` unwraps `__clover_value_*` datatypes.
+    solver = z3.Solver()
+    solver.add(sym_wrapped == wrapper_sort.constructor(0)(z3.IntVal(42)))
+    self.assertEqual(solver.check(), z3.sat)
+    self.assertEqual(
+        utils.deconstruct_val(sym_wrapped, solver.model(), None, []), 42
+    )
+
+
 if __name__ == '__main__':
   absltest.main()

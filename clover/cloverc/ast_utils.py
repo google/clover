@@ -16,9 +16,11 @@
 """Pure AST inspection and location helpers for CloverC."""
 
 import ast
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
+import difflib
 import io
+import os
 import re
 import tokenize
 
@@ -368,10 +370,19 @@ def _format_source_line_and_caret(
   return clean_line, f'{caret_prefix}^'
 
 
+def format_close_matches(name: str, candidates: Iterable[str]) -> str:
+  """Returns a `(did you mean ...?)` suffix for close matches, or `''`."""
+  matches = difflib.get_close_matches(name, sorted(candidates), n=3, cutoff=0.6)
+  if matches:
+    return f' (did you mean {", ".join(repr(m) for m in matches)}?)'
+  return ''
+
+
 def format_compile_error(
     err: BaseException,
     source_text: str | None = None,
     default_filename: str = '<unknown>',
+    source_files: Mapping[str, str] | None = None,
 ) -> str:
   """Formats a compilation exception into a standard compiler diagnostic.
 
@@ -385,12 +396,19 @@ def format_compile_error(
       `CloverCompileError`).
     source_text: Optional full source text to extract source line snippets.
     default_filename: Fallback filename if none can be parsed from `err`.
+    source_files: Optional mapping of already-loaded source file paths to their
+      contents, used to display snippets for imported files without opening
+      arbitrary paths parsed from exception messages.
 
   Returns:
     The formatted multiline error string.
   """
   if isinstance(err, SyntaxError):
-    filename = err.filename or default_filename
+    filename = (
+        err.filename
+        if err.filename and err.filename != '<unknown>'
+        else default_filename
+    )
     lineno = err.lineno if err.lineno is not None else 1
     col = err.offset if err.offset is not None else 1
     raw_msg = err.msg or 'syntax error'
@@ -448,8 +466,17 @@ def format_compile_error(
 
   header = f'{filename}:{lineno}:{display_col}: error: {raw_msg}'
 
-  if source_text is not None:
-    lines = source_text.splitlines()
+  snippet_source: str | None = None
+  if source_files is not None and filename in source_files:
+    snippet_source = source_files[filename]
+  elif (
+      os.path.normpath(filename) == os.path.normpath(default_filename)
+      or default_filename == '<unknown>'
+  ):
+    snippet_source = source_text
+
+  if snippet_source is not None:
+    lines = snippet_source.splitlines()
     if 1 <= lineno <= len(lines):
       clean_line, caret = _format_source_line_and_caret(
           lines[lineno - 1], caret_col, is_one_based=False

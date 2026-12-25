@@ -1006,8 +1006,9 @@ def apply_input_bounds(
     all_targets: `BoundTarget` descriptors for all verifier inputs and members.
     bounds: Canonical bound key to non-negative integer limit mapping.
     get_or_create_sort_for_type: Optional callback returning the Z3 sort for a
-      Clover `Type`, used when bounding element ranks of `list<tensor>` and
-      `list<runtime_type>` inputs.
+      Clover `Type`, used when bounding element ranks of `list<tensor>`,
+      `list<shaped>`, `list<runtime_type>`, and
+      `!clover.list<!clover.value<...>>` inputs.
     get_seq_bound: Optional callback returning the recorded sequence length
       bound for a Z3 sequence expression.
     parsed_bounds: Canonical bound key to `ParsedBoundKey` mapping.
@@ -1190,6 +1191,11 @@ def extract_bound_target(
     inner_type = clover_type.inner_type
 
   resolved_inner = resolve_clover_type(inner_type)
+  if isinstance(resolved_inner, types_mod.ValueType):
+    val_sort = get_or_create_sort_for_type(resolved_inner)
+    if utils.is_wrapped_value_sort(val_sort):
+      inner_expr = utils.unwrap_value_expr(inner_expr)
+      resolved_inner = resolve_clover_type(resolved_inner.inner_type)
   shaped_struct = _resolve_shaped_struct(
       resolved_inner, name_to_clover_type, runtime_supertype_targets
   )
@@ -1283,6 +1289,11 @@ def extract_tensor_list_rank_target(
   if not isinstance(resolved_inner, types_mod.ListType):
     return None
   elem_type = resolve_clover_type(resolved_inner.element_type)
+  if isinstance(elem_type, types_mod.ValueType):
+    val_sort = get_or_create_sort_for_type(elem_type)
+    if not utils.is_wrapped_value_sort(val_sort):
+      return None
+    elem_type = resolve_clover_type(elem_type.inner_type)
   shaped_struct = _resolve_shaped_struct(
       elem_type, name_to_clover_type, runtime_supertype_targets
   )
@@ -1480,7 +1491,7 @@ def record_tensor_list_rank_bounds(
     get_seq_bound: Callable[[Any], int | None],
     record_seq_bound: Callable[[Any, int], None],
 ) -> None:
-  """Records shape bounds for `list<tensor>` and `list<runtime_type>` inputs."""
+  """Records shape bounds for shaped/runtime list and `list<value<...>>`."""
   for target in all_targets:
     if target.kind == 'tensor_list_rank' and target.key in bounds:
       assert isinstance(target.clover_type, types_mod.StructType)
@@ -1505,6 +1516,7 @@ def struct_element_member(
 ) -> tuple[tuple[z3.BoolRef, ...], Any]:
   """Returns `(guards, member_val)` for `member_name` on a struct or runtime elem."""
   guards: list[z3.BoolRef] = []
+  elem = utils.unwrap_value_expr(elem)
   struct_sort = get_or_create_sort_for_type(struct_type)
   if elem.sort() != struct_sort and hasattr(struct_sort, 'unwrap_fn'):
     guards.append(struct_sort.is_fn(elem))

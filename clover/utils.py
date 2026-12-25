@@ -15,10 +15,13 @@
 
 """Generally-useful functions, etc."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
+import os
 import re
+import sys
 import types
+from typing import Any
 
 from clover import _runfiles
 
@@ -139,9 +142,16 @@ def get_dense_array_attr_spec(cpp_type: str) -> DenseArrayAttrSpec | None:
   return DENSE_ARRAY_ATTR_BY_CPP_TYPE.get(cpp_type.removeprefix('::'))
 
 
-def get_resource_filename(path: str) -> str:
-  """Returns the filesystem path for a workspace-relative runfile or resource."""
-  return _runfiles.get_resource_filename(path)
+def get_resource_filename(path: str, *, include_main_repo: bool = False) -> str:
+  """Returns the filesystem path for a workspace-relative runfile or resource.
+
+  Args:
+    path: Workspace-relative resource path.
+    include_main_repo: When True, open-source runfiles lookup may also check the
+      consumer's `_main` repository after Clover's own repository. Keep False
+      for Clover-internal resources so consumer files cannot shadow them.
+  """
+  return _runfiles.get_resource_filename(path, include_main_repo=include_main_repo)
 
 
 def is_apfloat_cpp_type(cpp_type: str) -> bool:
@@ -178,6 +188,98 @@ def normalize_cpp_namespace(cpp_namespace: str | None) -> str:
   return normalized
 
 
+def register_main_key_flags(
+    flag_names: Sequence[str], flag_values: Any
+) -> None:
+  """Registers `flag_names` as key flags for `__main__` (`sys.argv[0]`).
+
+  `absl.app --help` only prints flags registered under `sys.argv[0]`. Thin CLI
+  entrypoints that delegate flag definitions to a shared library module call
+  this helper so `--help` shows the tool's flags instead of an empty list.
+
+  Args:
+    flag_names: Names of flags already defined on `flag_values`.
+    flag_values: `absl.flags.FlagValues` registry owning the flags.
+  """
+  if not sys.argv or not sys.argv[0]:
+    return
+  main_module = sys.argv[0]
+  for name in flag_names:
+    if name in flag_values:
+      flag_values.register_key_flag_for_module(main_module, flag_values[name])
+
+
+def resolve_cli_output_path(path: str) -> str:
+  """Resolves a CLI output path, honoring `bazel run`'s working directory.
+
+  When invoked via `bazel run`, Bazel sets `BUILD_WORKING_DIRECTORY` to the
+  caller's shell directory while running the binary inside its runfiles tree.
+  Relative output paths are joined with `BUILD_WORKING_DIRECTORY` so outputs
+  land where the user expects instead of inside runfiles.
+
+  Args:
+    path: Output path passed on the command line.
+
+  Returns:
+    The resolved output path (or `path` unchanged if empty, absolute, or
+    `BUILD_WORKING_DIRECTORY` is unset).
+  """
+  if not path or os.path.isabs(path):
+    return path
+  working_dir = os.environ.get('BUILD_WORKING_DIRECTORY')
+  if working_dir:
+    return os.path.join(working_dir, path)
+  return path
+
+
+def resolve_cli_path(path: str) -> str:
+  """Resolves a CLI input path, honoring `bazel run`'s working directory.
+
+  When `BUILD_WORKING_DIRECTORY` is set (as under `bazel run`), checks there
+  first for relative paths so bundled runfiles in the process cwd do not shadow
+  the caller's input file; falls back to `path` directly.
+
+  Args:
+    path: Input filesystem path passed on the command line.
+
+  Returns:
+    The resolved existing file path, or `path` unchanged if not found.
+  """
+  if not path or os.path.isabs(path):
+    return path
+  working_dir = os.environ.get('BUILD_WORKING_DIRECTORY')
+  if working_dir:
+    candidate = os.path.join(working_dir, path)
+    if os.path.isfile(candidate):
+      return candidate
+  if os.path.isfile(path):
+    return path
+  return path
+
+
 def snake_to_camel(name: str) -> str:
   """Converts a snake_case name to CamelCase, preserving existing capitals."""
   return ''.join(x[0].upper() + x[1:] for x in name.split('_') if x)
+
+
+def validate_include_header(header: str, label: str = 'header path') -> None:
+  """Validates a C++ `#include "..."` header path against injection/traversal.
+
+  Args:
+    header: Header path to interpolate into `#include "..."` or
+      `emitc.IncludeOp`.
+    label: Human-readable argument or flag name for error messages.
+
+  Raises:
+    ValueError: If `header` is empty, contains quotes/backslashes/angle
+      brackets/control characters, is absolute, or contains `..` segments.
+  """
+  if not header:
+    raise ValueError(f'Empty {label}')
+  if (
+      any(ch in header for ch in ('"', '\\', '<', '>'))
+      or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in header)
+      or header.startswith('/')
+      or '..' in header.split('/')
+  ):
+    raise ValueError(f'Invalid {label}: {header!r}')

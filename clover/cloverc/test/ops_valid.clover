@@ -13,7 +13,7 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-# RUN: cloverc --input=%s --split_input_file --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
+# RUN: cloverc --input=%s --split_input_file --wrap_ssa_values --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
 
 class AssertTrue(clover.Verifier, clover.AssertOp):
   def verify(self):
@@ -132,17 +132,19 @@ class ChainedComparisons(clover.Verifier, clover.CompareOp):
 
 class TypePropagation(clover.Verifier, clover.CompareOp):
   def verify(self):
-    assert isinstance(self.lhs, tensor), "lhs must be a tensor"
-    assert isinstance(self.lhs.element_type, float), "lhs element type must be float"
+    assert isinstance(self.lhs.type, tensor), "lhs must be a tensor"
+    assert isinstance(self.lhs.type.element_type, float), "lhs element type must be float"
 
 # CHECK:      "func.func"()
 # CHECK:      ^bb0(%[[ARG:[a-zA-Z0-9_]+]]: !clover.typeref<clover.CompareOp>{{.*}}):
-# CHECK:        %[[#LHS1:]] = "clover.get_instance_member"(%[[ARG]]) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.runtime_type
+# CHECK:        %[[#LHS1:]] = "clover.get_instance_member"(%[[ARG]]) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.value<!clover.runtime_type>
+# CHECK:        %[[#LHS1_TYPE:]] = "clover.get_instance_member"(%[[#LHS1]]) {member_name = "type"} : (!clover.value<!clover.runtime_type>) -> !clover.clover_type<TYPE_META>
 # CHECK:        %[[#TENSOR:]] = "clover.get_global_symbol"() {name = @tensor} : () -> !clover.clover_type<TYPE_META>
-# CHECK:        %[[#IS_TENSOR:]] = "clover.call"(%[[#LHS1]], %[[#TENSOR]]) {callee = @isinstance} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+# CHECK:        %[[#IS_TENSOR:]] = "clover.call"(%[[#LHS1_TYPE]], %[[#TENSOR]]) {callee = @isinstance} : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
 # CHECK:        "clover.assert_"(%[[#IS_TENSOR]], %{{.*}})
-# CHECK:        %[[#LHS2:]] = "clover.get_instance_member"(%[[ARG]]) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.typeref<tensor>
-# CHECK:        %[[#ELEM:]] = "clover.get_instance_member"(%[[#LHS2]]) {member_name = "element_type"} : (!clover.typeref<tensor>) -> !clover.clover_type<TYPE_META>
+# CHECK:        %[[#LHS2:]] = "clover.get_instance_member"(%[[ARG]]) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.value<!clover.typeref<tensor>>
+# CHECK:        %[[#LHS2_TYPE:]] = "clover.get_instance_member"(%[[#LHS2]]) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+# CHECK:        %[[#ELEM:]] = "clover.get_instance_member"(%[[#LHS2_TYPE]]) {member_name = "element_type"} : (!clover.clover_type<TYPE_META>) -> !clover.clover_type<TYPE_META>
 # CHECK:        %[[#FLOAT:]] = "clover.get_global_symbol"() {name = @float} : () -> !clover.clover_type<TYPE_META>
 # CHECK:        %[[#IS_FLOAT:]] = "clover.call"(%[[#ELEM]], %[[#FLOAT]]) {callee = @isinstance} : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
 # CHECK:        "clover.assert_"(%[[#IS_FLOAT]], %{{.*}})
@@ -455,12 +457,14 @@ class ListSubscripts(clover.Verifier, clover.AssertOp):
 
 # A tensor's rank is not known until runtime, so a negative index into its
 # shape becomes `len(shape) + index` instead.
-def last_dim(t: tensor) -> int:
-  assert t.shape is not None, "ranked"
-  return t.shape[-1]
+def last_dim(t: value[tensor]) -> int:
+  assert t.type.shape is not None, "ranked"
+  return t.type.shape[-1]
 
 # CHECK:      "func.func"() ({
-# CHECK:        %[[#SHAPE:]] = "clover.get_instance_member"(%{{.*}}) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+# CHECK:        "clover.assert_"
+# CHECK:        %[[#T_TYPE:]] = "clover.get_instance_member"(%{{.*}}) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+# CHECK-NEXT:   %[[#SHAPE:]] = "clover.get_instance_member"(%[[#T_TYPE]]) {member_name = "shape"} : (!clover.clover_type<TYPE_META>) -> !clover.list<si64>
 # CHECK:        %[[#RANK:]] = "clover.call"(%[[#SHAPE]]) {callee = @len} : (!clover.list<si64>) -> si64
 # CHECK:        %[[#NEG:]] = "clover.literal"() {value = -1 : si64} : () -> si64
 # CHECK:        %[[#IDX:]] = "clover.binop"(%[[#RANK]], %[[#NEG]]) {kind = 0 : i32} : (si64, si64) -> si64
@@ -470,30 +474,35 @@ def last_dim(t: tensor) -> int:
 
 # -----
 
-def dim_at(t: tensor, i: int) -> int:
-  assert t.shape is not None, "ranked"
-  return t.shape[i]
+def dim_at(t: value[tensor], i: int) -> int:
+  assert t.type.shape is not None, "ranked"
+  return t.type.shape[i]
 
 # CHECK:      "func.func"() ({
-# CHECK-NEXT: ^bb0(%[[T:[a-zA-Z0-9_]+]]: !clover.typeref<tensor>{{.*}}, %[[I:[a-zA-Z0-9_]+]]: si64{{.*}}):
-# CHECK:        %[[#SHAPE2:]] = "clover.get_instance_member"(%[[T]]) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+# CHECK-NEXT: ^bb0(%[[T:[a-zA-Z0-9_]+]]: !clover.value<!clover.typeref<tensor>>{{.*}}, %[[I:[a-zA-Z0-9_]+]]: si64{{.*}}):
+# CHECK:        "clover.assert_"
+# CHECK-NEXT:   %[[#T2_TYPE:]] = "clover.get_instance_member"(%[[T]]) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+# CHECK-NEXT:   %[[#SHAPE2:]] = "clover.get_instance_member"(%[[#T2_TYPE]]) {member_name = "shape"} : (!clover.clover_type<TYPE_META>) -> !clover.list<si64>
 # CHECK:        %[[#DIM:]] = "clover.get_element"(%[[#SHAPE2]], %[[I]]) : (!clover.list<si64>, si64) -> si64
 # CHECK:        "func.return"(%[[#DIM]]) : (si64) -> ()
 # CHECK:      }) {{.*}}sym_name = "dim_at"
 
 # -----
 
-def leading_dims_match(a: tensor, b: tensor) -> bool:
-  assert a.shape is not None and b.shape is not None, "ranked"
-  return a.shape[:-3] == b.shape[:-3]
+def leading_dims_match(a: value[tensor], b: value[tensor]) -> bool:
+  assert a.type.shape is not None and b.type.shape is not None, "ranked"
+  return a.type.shape[:-3] == b.type.shape[:-3]
 
 # CHECK:      "func.func"() ({
-# CHECK-NEXT: ^bb0(%[[A:[a-zA-Z0-9_]+]]: !clover.typeref<tensor>{{.*}}, %[[B:[a-zA-Z0-9_]+]]: !clover.typeref<tensor>{{.*}}):
-# CHECK:        %[[#ASHAPE:]] = "clover.get_instance_member"(%[[A]]) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+# CHECK-NEXT: ^bb0(%[[A:[a-zA-Z0-9_]+]]: !clover.value<!clover.typeref<tensor>>{{.*}}, %[[B:[a-zA-Z0-9_]+]]: !clover.value<!clover.typeref<tensor>>{{.*}}):
+# CHECK:        "clover.assert_"
+# CHECK-NEXT:   %[[#A_TYPE:]] = "clover.get_instance_member"(%[[A]]) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+# CHECK-NEXT:   %[[#ASHAPE:]] = "clover.get_instance_member"(%[[#A_TYPE]]) {member_name = "shape"} : (!clover.clover_type<TYPE_META>) -> !clover.list<si64>
 # CHECK:        %[[#A0:]] = "clover.literal"() {value = 0 : si64} : () -> si64
 # CHECK:        %[[#AN3:]] = "clover.literal"() {value = -3 : si64} : () -> si64
 # CHECK:        %[[#ASLICE:]] = "clover.slice"(%[[#ASHAPE]], %[[#A0]], %[[#AN3]]) : (!clover.list<si64>, si64, si64) -> !clover.list<si64>
-# CHECK:        %[[#BSHAPE:]] = "clover.get_instance_member"(%[[B]]) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+# CHECK:        %[[#B_TYPE:]] = "clover.get_instance_member"(%[[B]]) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+# CHECK-NEXT:   %[[#BSHAPE:]] = "clover.get_instance_member"(%[[#B_TYPE]]) {member_name = "shape"} : (!clover.clover_type<TYPE_META>) -> !clover.list<si64>
 # CHECK:        %[[#B0:]] = "clover.literal"() {value = 0 : si64} : () -> si64
 # CHECK:        %[[#BN3:]] = "clover.literal"() {value = -3 : si64} : () -> si64
 # CHECK:        %[[#BSLICE:]] = "clover.slice"(%[[#BSHAPE]], %[[#B0]], %[[#BN3]]) : (!clover.list<si64>, si64, si64) -> !clover.list<si64>
@@ -503,13 +512,15 @@ def leading_dims_match(a: tensor, b: tensor) -> bool:
 
 # -----
 
-def tail_from(t: tensor, i: int) -> list[int]:
-  assert t.shape is not None, "ranked"
-  return t.shape[i:]
+def tail_from(t: value[tensor], i: int) -> list[int]:
+  assert t.type.shape is not None, "ranked"
+  return t.type.shape[i:]
 
 # CHECK:      "func.func"() ({
-# CHECK-NEXT: ^bb0(%[[T3:[a-zA-Z0-9_]+]]: !clover.typeref<tensor>{{.*}}, %[[I3:[a-zA-Z0-9_]+]]: si64{{.*}}):
-# CHECK:        %[[#TSHAPE:]] = "clover.get_instance_member"(%[[T3]]) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+# CHECK-NEXT: ^bb0(%[[T3:[a-zA-Z0-9_]+]]: !clover.value<!clover.typeref<tensor>>{{.*}}, %[[I3:[a-zA-Z0-9_]+]]: si64{{.*}}):
+# CHECK:        "clover.assert_"
+# CHECK-NEXT:   %[[#T3_TYPE:]] = "clover.get_instance_member"(%[[T3]]) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+# CHECK-NEXT:   %[[#TSHAPE:]] = "clover.get_instance_member"(%[[#T3_TYPE]]) {member_name = "shape"} : (!clover.clover_type<TYPE_META>) -> !clover.list<si64>
 # CHECK:        %[[#TLEN:]] = "clover.call"(%[[#TSHAPE]]) {callee = @len} : (!clover.list<si64>) -> si64
 # CHECK:        %[[#TSLICE:]] = "clover.slice"(%[[#TSHAPE]], %[[I3]], %[[#TLEN]]) : (!clover.list<si64>, si64, si64) -> !clover.list<si64>
 # CHECK:        "func.return"(%[[#TSLICE]]) : (!clover.list<si64>) -> ()

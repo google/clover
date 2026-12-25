@@ -13,7 +13,7 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-# RUN: cloverc --input=%s --split_input_file --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
+# RUN: cloverc --input=%s --split_input_file --wrap_ssa_values --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
 # Validates handling of expected failures.
 
 class AssertStringFails(clover.Verifier, clover.AssertOp):
@@ -68,6 +68,78 @@ class RShiftFails(clover.Verifier, clover.BinOp):
 
 # -----
 
+class BoolArithmeticFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = True
+    assert a + a, "bools are not numbers"
+
+# CHECK: Binary operator ADD is not supported on bool operands; only `&`, `|`, and `^` are
+
+# -----
+
+class StringSubtractionFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = "sandwich"
+    a - a
+
+# CHECK: Binary operator SUB is not supported on strings; only `+` (concatenation) is
+
+# -----
+
+class FloatBitwiseFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = 1.5
+    a & a
+
+# CHECK: Bitwise operator BITAND is not supported on float operands
+
+# -----
+
+class NoneBinOpFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = None
+    a + a
+
+# CHECK: Binary operator ADD is not supported on none operands
+
+# -----
+
+class PowOnBoolFails(clover.Verifier, clover.BinOp):
+  def verify(self):
+    a = True
+    assert a ** 2, "bools are not numbers"
+
+# CHECK: Exponentiation requires an integer or float base, but got bool
+
+# -----
+
+class ListOfIntAndNoneFails(clover.Verifier, clover.AssertOp):
+  def verify(self):
+    xs = [1, None]
+    assert None in xs, "no value-to-optional widening"
+
+# CHECK: List element of type si64 cannot be implicitly widened to the list element type optional
+
+# -----
+
+class NotOnIntFails(clover.Verifier, clover.UnaryOp):
+  def verify(self):
+    a = 1
+    assert not a, "no implicit truthiness"
+
+# CHECK: Operator `not` requires a bool operand, but got si64
+
+# -----
+
+class NegOnBoolFails(clover.Verifier, clover.UnaryOp):
+  def verify(self):
+    a = True
+    assert -a == 1, "bools are not numbers"
+
+# CHECK: Unary operator `-` requires an integer or float operand, but got bool
+
+# -----
+
 class PowNegativeExponentFails(clover.Verifier, clover.BinOp):
   def verify(self):
     a = 2
@@ -80,7 +152,7 @@ class PowNegativeExponentFails(clover.Verifier, clover.BinOp):
 class PowRuntimeExponentFails(clover.Verifier, clover.BinOp):
   def verify(self):
     a = 2
-    a ** len(self.lhs.shape)
+    a ** len(self.lhs.type.shape)
 
 # CHECK: Exponentiation requires a compile-time constant exponent
 
@@ -90,8 +162,8 @@ class PowRuntimeExponentFails(clover.Verifier, clover.BinOp):
 # `all()`, even though the underlying resolver is shared with `in`.
 class AllOverRuntimeSequenceFails(clover.Verifier, clover.CompareOp):
   def verify(self):
-    assert isinstance(self.lhs, tensor), "lhs is tensor"
-    all(self.lhs.shape)
+    assert isinstance(self.lhs.type, tensor), "lhs is tensor"
+    all(self.lhs.type.shape)
 
 # CHECK: Unsupported operand for all()
 
@@ -179,7 +251,7 @@ class InvalidArgsFails(clover.Verifier, clover.AssertOp):
 
 class UnspecializedMemberAccess(clover.Verifier, clover.CompareOp):
   def verify(self):
-    a = self.lhs.element_type
+    a = self.lhs.type.element_type
 
 # CHECK: Cannot access member element_type on unspecialized runtime type
 
@@ -187,10 +259,10 @@ class UnspecializedMemberAccess(clover.Verifier, clover.CompareOp):
 
 class MismatchedStructYield(clover.Verifier, clover.CompareOp):
   def verify(self):
-    assert isinstance(self.lhs, tensor), "lhs is tensor"
+    assert isinstance(self.lhs.type, tensor), "lhs is tensor"
     x = self if True else self.lhs
 
-# CHECK: Type mismatch: struct<clover.CompareOp{{.*}}> vs struct<tensor{{.*}}>
+# CHECK: Type mismatch: struct<clover.CompareOp{{.*}}> vs value<struct<tensor{{.*}}>>
 
 # -----
 
@@ -283,110 +355,110 @@ class SubscriptNegativeOutOfRangeFails(clover.Verifier, clover.AssertOp):
 
 # -----
 
-def non_integer_index(t: tensor) -> int:
-  assert t.shape is not None, "ranked"
-  return t.shape[True]
+def non_integer_index(t: value[tensor]) -> int:
+  assert t.type.shape is not None, "ranked"
+  return t.type.shape[True]
 
 # CHECK: List index must be an integer, got bool
 
 # -----
 
-def sliced_shape_step(t: tensor) -> list[int]:
-  assert t.shape is not None, "ranked"
-  return t.shape[::2]
+def sliced_shape_step(t: value[tensor]) -> list[int]:
+  assert t.type.shape is not None, "ranked"
+  return t.type.shape[::2]
 
 # CHECK: Slice step must be omitted or the compile-time constant 1
 
 # -----
 
-def list_ordering_comparison(a: tensor, b: tensor) -> bool:
-  assert a.shape is not None and b.shape is not None, "ranked"
-  return a.shape < b.shape
+def list_ordering_comparison(a: value[tensor], b: value[tensor]) -> bool:
+  assert a.type.shape is not None and b.type.shape is not None, "ranked"
+  return a.type.shape < b.type.shape
 
 # CHECK: Ordering comparisons (<, <=, >, >=) are not supported on lists
 
 # -----
 
-def mixed_width_list_equality(t: tensor, xs: list[i32]) -> bool:
-  assert t.shape is not None, "ranked"
-  return t.shape[:2] == xs
+def mixed_width_list_equality(t: value[tensor], xs: list[i32]) -> bool:
+  assert t.type.shape is not None, "ranked"
+  return t.type.shape[:2] == xs
 
 # CHECK: Comparison operator eq requires matching operand types, but got list<si64> and list<i32>
 
 # -----
 
-def unnarrowed_shape_index(t: tensor) -> int:
-  return t.shape[0]
+def unnarrowed_shape_index(t: value[tensor]) -> int:
+  return t.type.shape[0]
 
 # CHECK: Cannot index a value of type optional<list<int<64>>>: only lists support indexing
 
 # -----
 
-def unnarrowed_shape_len(t: tensor) -> int:
-  return len(t.shape)
+def unnarrowed_shape_len(t: value[tensor]) -> int:
+  return len(t.type.shape)
 
 # CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
 
 # -----
 
-def unnarrowed_shape_in(t: tensor) -> bool:
-  return -1 in t.shape
+def unnarrowed_shape_in(t: value[tensor]) -> bool:
+  return -1 in t.type.shape
 
 # CHECK: Unsupported RHS for In operator: expected list, got optional<list<int<64>>>
 
 # -----
 
-def optional_dot_value_rejected(t: tensor) -> list[int]:
-  return t.shape.value
+def optional_dot_value_rejected(t: value[tensor]) -> list[int]:
+  return t.type.shape.value
 
 # CHECK: Cannot access member value on non-struct type optional<list<int<64>>>
 
 # -----
 
-def if_narrowing_does_not_leak(t: tensor) -> int:
-  if t.shape is not None:
-    x = len(t.shape)
-  return len(t.shape)
+def if_narrowing_does_not_leak(t: value[tensor]) -> int:
+  if t.type.shape is not None:
+    x = len(t.type.shape)
+  return len(t.type.shape)
 
 # CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
 
 # -----
 
-def or_does_not_narrow_then(t: tensor, cond: bool) -> int:
-  if t.shape is not None or cond:
-    x = len(t.shape)
+def or_does_not_narrow_then(t: value[tensor], cond: bool) -> int:
+  if t.type.shape is not None or cond:
+    x = len(t.type.shape)
   return 0
 
 # CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
 
 # -----
 
-def and_does_not_narrow_else(t: tensor, cond: bool) -> int:
-  if t.shape is None and cond:
+def and_does_not_narrow_else(t: value[tensor], cond: bool) -> int:
+  if t.type.shape is None and cond:
     x = 0
   else:
-    x = len(t.shape)
+    x = len(t.type.shape)
   return x
 
 # CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
 
 # -----
 
-def maybe_unranked(t: tensor) -> bool:
-  return t.shape is None or len(t.shape) == 3
+def maybe_unranked(t: value[tensor]) -> bool:
+  return t.type.shape is None or len(t.type.shape) == 3
 
-def non_narrowing_helper_caller(t: tensor) -> int:
+def non_narrowing_helper_caller(t: value[tensor]) -> int:
   assert maybe_unranked(t), "ok"
-  return len(t.shape)
+  return len(t.type.shape)
 
 # CHECK: Function len requires matching operand types, but got optional<list<int<64>>> instead of list<Any> for arg #0
 
 # -----
 
-def local_bool_does_not_narrow(t: tensor) -> int:
-  ok = t.shape is not None
+def local_bool_does_not_narrow(t: value[tensor]) -> int:
+  ok = t.type.shape is not None
   assert ok, "ranked"
-  return t.shape[0]
+  return t.type.shape[0]
 
 # CHECK: Cannot index a value of type optional<list<int<64>>>: only lists support indexing
 

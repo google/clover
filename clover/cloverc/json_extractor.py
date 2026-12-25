@@ -56,6 +56,44 @@ RESULT_RANGE_CPP_TYPE = '::mlir::Operation::result_range'
 OPTIONAL_VALUE_CPP_TYPE = '::mlir::Value'
 
 
+def _wrap_ssa_value_type(
+    clover_type: types_mod.Type | None,
+    *,
+    is_variadic: bool = False,
+    wrap_all: bool = False,
+) -> types_mod.Type | None:
+  """Wraps SSA operand/result types in `ValueType`.
+
+  Args:
+    clover_type: Resolved Clover type, or None if unresolved.
+    is_variadic: Whether to wrap elements inside an outer `ListType`.
+    wrap_all: Temporary migration flag. When False, leaves `tensor`/`shaped`
+      structs and `RuntimeType` unwrapped for callers not yet migrated to
+      `.type` member access. When True, wraps every SSA operand/result type.
+
+  Returns:
+    The `ValueType`-wrapped Clover type, or None if `clover_type` is None.
+  """
+  if clover_type is None:
+    return None
+  if isinstance(clover_type, types_mod.OptionalType):
+    wrapped = _wrap_ssa_value_type(
+        clover_type.inner_type, is_variadic=is_variadic, wrap_all=wrap_all
+    )
+    return types_mod.OptionalType(wrapped) if wrapped is not None else None
+  if is_variadic and isinstance(clover_type, types_mod.ListType):
+    wrapped = _wrap_ssa_value_type(clover_type.element_type, wrap_all=wrap_all)
+    return types_mod.ListType(wrapped) if wrapped is not None else None
+  if isinstance(clover_type, types_mod.ValueType):
+    return clover_type
+  if not wrap_all and (
+      isinstance(clover_type, types_mod.RuntimeType)
+      or types_mod.is_shaped_struct(clover_type)
+  ):
+    return clover_type
+  return types_mod.ValueType(clover_type)
+
+
 class Record(abc.ABC):
   """Base class for records extracted from the JSON schema."""
 
@@ -196,6 +234,9 @@ class JsonExtractor:
       detected from `schema`.
     cpp_namespace: The normalized `cppNamespace` of the `Dialect` record named
       `dialect_prefix` (e.g., `'mlir::TFL'`), or `None` if there isn't one.
+    wrap_ssa_values: Temporary migration flag controlling whether
+      `tensor`/`shaped` and `RuntimeType` SSA operands/results are wrapped in
+      `ValueType`.
   """
 
   def __init__(
@@ -203,12 +244,14 @@ class JsonExtractor:
       schema: dict[str, Any],
       scope: scope_mod.Scope,
       dialect_prefix: str | None = None,
+      wrap_ssa_values: bool = False,
   ):
     self.schema = schema
     self.scope = scope
     self.json_to_better_name: dict[str, str] = {}
     self.dialect_prefix = dialect_prefix or self._detect_dialect_prefix()
     self.cpp_namespace = self._detect_cpp_namespace()
+    self.wrap_ssa_values = wrap_ssa_values
 
   def _detect_dialect_prefix(self) -> str:
     """Returns the primary MLIR dialect prefix detected from `self.schema`.
@@ -1108,16 +1151,21 @@ class JsonExtractor:
         if not is_opt and not is_var:
           min_operands += 1
         operand_idx += 1
-      elif arg.type in self.schema:
+      else:
         is_attr = True
-        is_opt = self._is_non_required_attr(arg.type)
-        if summary := self._get_attr_summary(arg.type):
-          attr_summary = summary
+        if arg.type in self.schema:
+          is_opt = self._is_non_required_attr(arg.type)
+          if summary := self._get_attr_summary(arg.type):
+            attr_summary = summary
 
       arg_type = self.resolve_type(
           arg.type, referrer=f'{record.json_name} (arg: {arg.name})'
       )
       inner_type, _ = types_mod.unwrap_optional(arg_type)
+      if ods_operand_idx is not None:
+        arg_type = _wrap_ssa_value_type(
+            arg_type, is_variadic=is_var, wrap_all=self.wrap_ssa_values
+        )
       constraint_expr = ''
       constraint_summary = ''
       if isinstance(inner_type, types_mod.IntegerType) and (
@@ -1163,6 +1211,7 @@ class JsonExtractor:
       ods_result_idx = None
       is_opt = False
       is_var = False
+      is_attr = False
       if not self._is_attr_record(result.type):
         ods_result_idx = result_idx
         is_opt = self._is_optional_value(result.type)
@@ -1170,10 +1219,18 @@ class JsonExtractor:
         if not is_opt and not is_var:
           min_results += 1
         result_idx += 1
+      else:
+        # Match `args` handling when a synthetic or alias record resolves as
+        # an attribute instead of an SSA result.
+        is_attr = True
 
       result_type = self.resolve_type(
           result.type, referrer=f'{record.json_name} (result: {result.name})'
       )
+      if ods_result_idx is not None:
+        result_type = _wrap_ssa_value_type(
+            result_type, is_variadic=is_var, wrap_all=self.wrap_ssa_values
+        )
       cpp_type = ''
       if self._is_optional_value(result.type):
         cpp_type = OPTIONAL_VALUE_CPP_TYPE
@@ -1183,6 +1240,7 @@ class JsonExtractor:
       members[result.name] = OdsMemberSpec(
           clover_type=result_type,
           cpp_type=cpp_type,
+          is_attr=is_attr,
           is_optional=is_opt,
           is_variadic=is_var,
           name=result.name,
@@ -1321,6 +1379,7 @@ def load_types_from_json(
     schema: dict[str, Any],
     scope: scope_mod.Scope,
     dialect_prefix: str | None = None,
+    wrap_ssa_values: bool = False,
 ) -> JsonExtractor:
   """Loads/registers all necessary types for the given op (from JSON schema).
 
@@ -1332,10 +1391,14 @@ def load_types_from_json(
     scope: The scope to which to add the types.
     dialect_prefix: Optional MLIR dialect name override (e.g., `'tfl'`); see
       `JsonExtractor`. Detected from `schema` if omitted.
+    wrap_ssa_values: If True, wrap all SSA operands/results (including
+      `tensor`/`shaped` and `RuntimeType`) in `ValueType`.
 
   Returns:
     The `JsonExtractor` instance used to extract the schema.
   """
-  json_extractor = JsonExtractor(schema, scope, dialect_prefix)
+  json_extractor = JsonExtractor(
+      schema, scope, dialect_prefix, wrap_ssa_values=wrap_ssa_values
+  )
   json_extractor.extract()
   return json_extractor

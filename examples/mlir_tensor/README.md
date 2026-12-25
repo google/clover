@@ -15,6 +15,11 @@ This directory showcases the complete Clover loop end-to-end on upstream MLIR's
     positive, single-fault, and dual-fault corpora (`tensor_ops_z3_test` and
     `tensor_ops_diff_test`), catching an upstream negative-`dim` crash in
     `tensor.ConcatOp::verify()`.
+6.  **Fuzz multi-op MLIR DAGs through pass pipelines** (`:graph_fuzz` and
+    `:tensor-clover-opt`) using Clover's generic
+    `//clover/testing/graph_fuzzer/` infrastructure, wiring
+    Z3-synthesized ops together via `tensor` / `arith` adaptation chains and
+    emitting JSONL mismatch reports and `.mlir` reproducers.
 
 ## 1. Clover Verifier Specification (`tensor_ops.clover`)
 
@@ -28,7 +33,7 @@ class CastOp(clover.Verifier, tensor.CastOp):
 
   def verify(self):
     assert (
-        self.source.element_type == self.dest.element_type
+        self.source.type.element_type == self.dest.type.element_type
         and tensors_shapes_compatible(self.source, self.dest)
     ), 'are cast incompatible'
 ```
@@ -80,7 +85,7 @@ LogicalResult verify_tensor_CastOp(CastOp v1) {
     return v1.emitOpError("source must be a tensor");
   if (!llvm::isa<TensorType>((*v1.getODSResults(0).begin()).getType()))
     return v1.emitOpError("dest must be a tensor");
-  // assert (self.source.element_type == self.dest.element_type and tensors_s...
+  // assert (self.source.type.element_type == self.dest.type.element_type and...
   Value v2 = *(v1.getODSOperands(0).begin());
   Type v3 = v2.getType();
   ShapedType v4 = llvm::cast<ShapedType>(v3);
@@ -191,6 +196,76 @@ bazel test \
 
 Clover agrees with `mlir::verify` on **113 / 114** generated cases (**100%** of
 non-crashing cases).
+
+## 5. Multi-Op Graph Fuzzing (`:graph_fuzz` and `:tensor-clover-opt`)
+
+Single-op sampling checks ops in isolation. To exercise multi-op pass pipelines
+(such as `--canonicalize --cse`) as well, `:graph_fuzz` connects
+`TensorAdapter` (`tensor_adapter.py`) to Clover's dialect-agnostic graph fuzzer
+(`//clover/testing/graph_fuzzer/`). It chains Z3-synthesized
+`tensor` ops into multi-op `func.func @main` DAGs—bridging shape/dtype
+mismatches with `tensor.bitcast`, `tensor.reshape`, `tensor.extract_slice`,
+`tensor.empty` + `tensor.concat`, and `arith.*` casts—and executes them through
+`:tensor-clover-opt` in `report` mode:
+
+```bash
+bazel run //examples/mlir_tensor:graph_fuzz -- \
+  --num_graphs=20 \
+  --ops_per_graph_min=5 \
+  --ops_per_graph_max=10 \
+  --negative_leaf_prob=0.1 \
+  --report_dir=/tmp/tensor_graph_fuzz/reports \
+  --save_interesting_mlir_dir=/tmp/tensor_graph_fuzz/repros \
+  --alsologtostderr
+```
+
+Two runner presets are configured in `tensor_adapter.py`:
+
+*   `tensor-clover-opt` (default): runs `--clover-verify-tensor --canonicalize --cse --clover-verify-tensor`.
+*   `tensor-clover-verify`: runs `--clover-verify-tensor` only (no optimization passes).
+
+Both presets set `TENSOR_CLOVER_VERIFIER_MODE=report`. The
+`--clover-verify-tensor` pass in `:tensor-clover-opt` chooses its verifier mode
+from the `--clover-verifier-mode` flag, then `TENSOR_CLOVER_VERIFIER_MODE`, and
+falls back to `existing` if neither is set:
+
+| Mode       | Behavior on `bitcast`, `cast`, `concat`, `reshape` |
+| :--------- | :------------------------------------------------- |
+| `existing` | **Default.** Runs only upstream `mlir::verify`; no Clover verification. |
+| `clover`   | Runs only the Clover-generated verifiers (other ops still use `mlir::verify`). |
+| `compare`  | Runs both and fails the pass on the first disagreement. |
+| `report`   | Runs both, keeps upstream's result, and logs each unique disagreement as JSON Lines. |
+
+So running `:tensor-clover-opt` by hand without setting a mode does **no**
+Clover verification.
+
+In `report` mode, `:tensor-clover-opt` writes deduplicated verifier
+disagreements as JSON Lines (`clover_verifier_report.<pid>.jsonl`) to
+`CLOVER_VERIFIER_REPORT_DIR`, or to `TEST_UNDECLARED_OUTPUTS_DIR` when that is
+unset. Diagnostics are normalized (whitespace collapsed, digit runs masked as
+`#`), so disagreements that differ only in shapes or bitwidths are reported
+once.
+`:graph_fuzz` saves annotated `.mlir`
+reproducers under `{mismatches,crashes,positive_rejections}/`. Replay any saved
+`.mlir` reproducer directly in fail-fast `compare` mode:
+
+```bash
+TENSOR_CLOVER_VERIFIER_MODE=compare \
+  bazel run //examples/mlir_tensor:tensor-clover-opt -- \
+  --mlir-disable-threading \
+  --mlir-very-unsafe-disable-verifier-on-parsing \
+  --clover-verify-tensor \
+  --canonicalize \
+  --cse \
+  --clover-verify-tensor \
+  /tmp/tensor_graph_fuzz/repros/crashes/graph_seed_42_neg.mlir
+```
+
+When `--negative_leaf_prob > 0`, negative leaves targeting `tensor.concat` with
+`dim < 0` can trigger the upstream out-of-bounds crash documented in
+[FINDINGS_TENSOR.md](FINDINGS_TENSOR.md) #1 (`compiler_crashes` with a saved
+reproducer under `crashes/`). Pass `--ops=tensor.bitcast,tensor.cast,tensor.reshape`
+if you want negative-leaf fuzzing without hitting that known upstream crash.
 
 ## Findings
 

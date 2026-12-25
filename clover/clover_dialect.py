@@ -42,3 +42,17 @@ def register_dialect(
   if context is None:
     context = ir.Context.current
   _clover_ext.register_dialect(context, load)
+
+
+def register_upstream_dialects(context: ir.Context | None = None) -> None:
+  """Registers and loads the upstream dialects used in Clover IR.
+
+  Registers `arith`, `func`, and `scf` (the same set `clover-opt` registers) so
+  their ops are verified rather than treated as unregistered.
+
+  Args:
+    context: The MLIR context to register into; defaults to the current one.
+  """
+  if context is None:
+    context = ir.Context.current
+  _clover_ext.register_upstream_dialects(context)

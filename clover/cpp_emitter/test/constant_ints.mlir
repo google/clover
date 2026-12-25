@@ -27,13 +27,25 @@
 // CHECK:   std::optional<std::vector<int64_t>> [[OPT:v[0-9]+]] = {};
 // CHECK:   {
 // CHECK:     DenseIntElementsAttr attr;
+// CHECK:     constexpr int64_t kMaxConstantIntsElements = 4096;
 // CHECK:     if (matchPattern([[VAL]], m_Constant(&attr))) {
-// CHECK:       std::vector<int64_t> values;
-// CHECK:       const bool is_unsigned = attr.getElementType().isUnsignedInteger();
-// CHECK:       for (const llvm::APInt& value : attr.getValues<llvm::APInt>()) {
-// CHECK:         values.push_back(is_unsigned ? static_cast<int64_t>(value.getZExtValue()) : value.getSExtValue());
+// CHECK:       const std::optional<int64_t> num_elements = attr.getType().tryGetNumElements();
+// CHECK:       if (num_elements.has_value() && *num_elements >= 0 && *num_elements <= kMaxConstantIntsElements) {
+// CHECK:         std::vector<int64_t> values;
+// CHECK:         values.reserve(static_cast<size_t>(*num_elements));
+// CHECK:         const bool is_unsigned = attr.getElementType().isUnsignedInteger();
+// CHECK:         bool fits_int64 = true;
+// CHECK:         for (const llvm::APInt& value : attr.getValues<llvm::APInt>()) {
+// CHECK:           if (value.getBitWidth() == 0 || (is_unsigned ? value.getActiveBits() > 63 : (value.getBitWidth() > 64 && value.getSignificantBits() > 64))) {
+// CHECK:             fits_int64 = false;
+// CHECK:             break;
+// CHECK:           }
+// CHECK:           values.push_back(is_unsigned ? static_cast<int64_t>(value.getZExtValue()) : value.getSExtValue());
+// CHECK:         }
+// CHECK:         if (fits_int64) {
+// CHECK:           [[OPT]] = std::move(values);
+// CHECK:         }
 // CHECK:       }
-// CHECK:       [[OPT]] = std::move(values);
 // CHECK:     }
 // CHECK:   }
 // CHECK:   bool [[HAS:v[0-9]+]] = {{v[0-9]+}} != std::nullopt;

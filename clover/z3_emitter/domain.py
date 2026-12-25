@@ -72,6 +72,8 @@ def _mentioned_typeref_names(clover_type: types_mod.Type) -> set[str]:
       return _mentioned_typeref_names(clover_type.inner_type)
     case types_mod.ListType():
       return _mentioned_typeref_names(clover_type.element_type)
+    case types_mod.ValueType():
+      return _mentioned_typeref_names(clover_type.inner_type)
     case _:
       return set()
 
@@ -99,6 +101,8 @@ def _op_mentions_supertype_target(
         found.add(sym)
   elif op_name == 'clover.cast' and op.operands:
     src_type = types_mod.parse_clover_type(str(op.operands[0].type))
+    if isinstance(src_type, types_mod.ValueType):
+      src_type = src_type.inner_type
     if isinstance(src_type, (types_mod.RuntimeType, types_mod.AnyType)):
       dst_type = types_mod.parse_clover_type(str(op.result.type))
       found.update(_mentioned_typeref_names(dst_type) & supertypes)
@@ -575,35 +579,35 @@ def declare_struct_type(generator: Any, op: ir.Operation) -> None:
       parent_candidate = generator.name_to_clover_type.get(parent_name)
       if isinstance(parent_candidate, types_mod.StructType):
         parent_struct = parent_candidate
+
+    struct_members: dict[str, types_mod.Type] = {}
+    for member_attr in ir.ArrayAttr(op.attributes['members']):
+      member_dict = ir.DictAttr(member_attr)
+      m_name = ir.StringAttr(member_dict['name']).value
+      type_attr = ir.TypeAttr(member_dict['type'])
+      m_type = types_mod.parse_clover_type(str(type_attr.value))
+      if 'allowed_values' in member_dict:
+        allowed = tuple(
+            ir.StringAttr(v).value
+            for v in ir.ArrayAttr(member_dict['allowed_values'])
+        )
+        m_type = types_mod.with_string_values(m_type, allowed)
+      struct_members[m_name] = m_type
+
+    clover_type = types_mod.StructType(
+        struct_name, struct_members, parent=parent_struct
+    )
+    generator.name_to_clover_type[struct_name] = clover_type
+
+    all_members = clover_type.transitive_members()
+    z3_members = []
+    for m_name, m_type in all_members.items():
+      z3_sort = get_or_create_sort_for_type(generator, m_type)
+      # Prepend member_ prefix to the members declared inside z3.Datatype to
+      # avoid name collisions.
+      z3_members.append((utils.clover_to_z3_member_name(m_name), z3_sort))
   finally:
     declaring.discard(struct_name)
-
-  struct_members: dict[str, types_mod.Type] = {}
-  for member_attr in ir.ArrayAttr(op.attributes['members']):
-    member_dict = ir.DictAttr(member_attr)
-    m_name = ir.StringAttr(member_dict['name']).value
-    type_attr = ir.TypeAttr(member_dict['type'])
-    m_type = types_mod.parse_clover_type(str(type_attr.value))
-    if 'allowed_values' in member_dict:
-      allowed = tuple(
-          ir.StringAttr(v).value
-          for v in ir.ArrayAttr(member_dict['allowed_values'])
-      )
-      m_type = types_mod.with_string_values(m_type, allowed)
-    struct_members[m_name] = m_type
-
-  clover_type = types_mod.StructType(
-      struct_name, struct_members, parent=parent_struct
-  )
-  generator.name_to_clover_type[struct_name] = clover_type
-
-  all_members = clover_type.transitive_members()
-  z3_members = []
-  for m_name, m_type in all_members.items():
-    z3_sort = get_or_create_sort_for_type(generator, m_type)
-    # Prepend member_ prefix to the members declared inside z3.Datatype to
-    # avoid name collisions.
-    z3_members.append((utils.clover_to_z3_member_name(m_name), z3_sort))
 
   children_by_parent = getattr(generator, 'struct_children_by_parent', {})
   is_supertype = bool(children_by_parent.get(struct_name))
@@ -639,6 +643,288 @@ def declare_struct_type(generator: Any, op: ir.Operation) -> None:
           member_names,
           is_supertype,
       )
+
+
+def _value_type_domain_constraints(
+    generator: Any,
+    expr: Any,
+    inner_type: types_mod.Type,
+    *,
+    _in_compound: bool = False,
+) -> list[z3.BoolRef]:
+  """Returns Z3 `TypeMetaSort` constraints for a `!clover.value<T>` operand."""
+  while isinstance(inner_type, types_mod.TypeRef):
+    target = generator.name_to_clover_type.get(inner_type.name_val)
+    if target is None:
+      break
+    inner_type = target
+  tm = z3_types.TypeMetaSort
+  match inner_type:
+    case types_mod.BoolType():
+      return [expr == tm.Bool]
+    case types_mod.StringType():
+      return [expr == tm.String]
+    case types_mod.IntegerType(width=width, signed=signed):
+      if width is not None:
+        if not _in_compound and width == 1 and inner_type.is_signless:
+          return [expr == tm.Bool]
+        term = z3_types.clover_metatype_to_z3(
+            inner_type,
+            generator.name_to_clover_type,
+            generator.clover_to_z3_sort,
+        )
+        return [expr == term]
+      constraints: list[z3.BoolRef] = [
+          tm.is_Integer(expr),
+          tm.width(expr) > 0,
+      ]
+      if signed is None:
+        constraints.append(
+            tm.signed(expr) != z3_types.signedness_map['AnySign']
+        )
+        if not _in_compound:
+          constraints.append(
+              z3.Not(
+                  z3.And(
+                      tm.width(expr) == 1,
+                      tm.signed(expr) == z3_types.signedness_map['Signless'],
+                  )
+              )
+          )
+      elif signed:
+        constraints.append(tm.signed(expr) == z3_types.signedness_map['Signed'])
+      else:
+        constraints.append(
+            tm.signed(expr) == z3_types.signedness_map['Unsigned']
+        )
+      return constraints
+    case types_mod.FloatType(fmt=fmt):
+      if fmt is not None:
+        term = z3_types.clover_metatype_to_z3(
+            inner_type,
+            generator.name_to_clover_type,
+            generator.clover_to_z3_sort,
+        )
+        return [expr == term]
+      return [
+          tm.is_Float(expr),
+          expr != tm.Float(z3_types.float_format_map['ANY']),
+      ]
+    case types_mod.ComplexType():
+      if inner_type.element_type is not None:
+        elem_cs = _value_type_domain_constraints(
+            generator,
+            tm.complex_element_type(expr),
+            inner_type.element_type,
+            _in_compound=True,
+        )
+      else:
+        elem = tm.complex_element_type(expr)
+        elem_cs = [
+            z3.Or(
+                z3.And(
+                    tm.is_Integer(elem),
+                    tm.width(elem) > 0,
+                    tm.signed(elem) != z3_types.signedness_map['AnySign'],
+                ),
+                z3.And(
+                    tm.is_Float(elem),
+                    elem != tm.Float(z3_types.float_format_map['ANY']),
+                ),
+            )
+        ]
+      return [tm.is_Complex(expr), *elem_cs]
+    case types_mod.QuantizedType():
+      cs: list[z3.BoolRef] = [tm.is_Quantized(expr)]
+      if inner_type.storage_type is not None:
+        cs.extend(
+            _value_type_domain_constraints(
+                generator,
+                tm.storage_type(expr),
+                inner_type.storage_type,
+                _in_compound=True,
+            )
+        )
+        if (
+            isinstance(inner_type.storage_type, types_mod.IntegerType)
+            and inner_type.storage_type.width is None
+        ):
+          cs.append(tm.width(tm.storage_type(expr)) <= 32)
+      elif inner_type.expressed_type is not None:
+        q_st = tm.storage_type(expr)
+        cs.extend([
+            tm.is_Integer(q_st),
+            tm.width(q_st) > 0,
+            tm.width(q_st) <= 32,
+            tm.signed(q_st) != z3_types.signedness_map['AnySign'],
+        ])
+      if inner_type.expressed_type is not None:
+        cs.extend(
+            _value_type_domain_constraints(
+                generator,
+                tm.expressed_type(expr),
+                inner_type.expressed_type,
+                _in_compound=True,
+            )
+        )
+      elif inner_type.storage_type is not None:
+        q_ex = tm.expressed_type(expr)
+        cs.extend([
+            tm.is_Float(q_ex),
+            q_ex != tm.Float(z3_types.float_format_map['ANY']),
+        ])
+      return cs
+    case types_mod.RuntimeType() | types_mod.AnyType():
+      return []
+    case _:
+      term = z3_types.clover_metatype_to_z3(
+          inner_type,
+          generator.name_to_clover_type,
+          generator.clover_to_z3_sort,
+      )
+      return [expr == term]
+
+
+def _is_opaque_member_type(member_type: types_mod.Type) -> bool:
+  """Returns True if `member_type` contains an opaque or SSA value type."""
+  match member_type:
+    case (
+        types_mod.AttributeType()
+        | types_mod.RuntimeType()
+        | types_mod.ValueType()
+    ):
+      return True
+    case types_mod.ListType():
+      return _is_opaque_member_type(member_type.element_type)
+    case types_mod.OptionalType():
+      return _is_opaque_member_type(member_type.inner_type)
+    case _:
+      return False
+
+
+def _struct_op_reaches_shaped(
+    struct_ops: dict[str, ir.Operation], name: str
+) -> bool:
+  """Returns whether `name`'s parent chain reaches `shaped` or `tensor`."""
+  curr: str | None = name
+  seen: set[str] = set()
+  while curr is not None and curr not in seen:
+    if curr in ('shaped', 'tensor'):
+      return True
+    seen.add(curr)
+    op = struct_ops.get(curr)
+    if op is None or 'parent' not in op.attributes:
+      return False
+    curr = utils.string_from_attr(op, 'parent')
+  return False
+
+
+def _struct_op_is_value_struct(
+    struct_ops: dict[str, ir.Operation], name: str
+) -> bool:
+  """Matches `is_value_struct` directly on raw `clover.declare_struct` ops."""
+  if '.' in name:
+    return False
+  curr: str | None = name
+  seen: set[str] = set()
+  seen_members: set[str] = set()
+  while curr is not None and curr not in seen:
+    seen.add(curr)
+    op = struct_ops.get(curr)
+    if op is None:
+      break
+    if 'members' in op.attributes:
+      for member_attr in ir.ArrayAttr(op.attributes['members']):
+        member_dict = ir.DictAttr(member_attr)
+        if 'name' in member_dict:
+          m_name = ir.StringAttr(member_dict['name']).value
+          if m_name in seen_members:
+            continue
+          seen_members.add(m_name)
+        if 'type' not in member_dict:
+          continue
+        m_type = types_mod.parse_clover_type(
+            str(ir.TypeAttr(member_dict['type']).value)
+        )
+        if _is_opaque_member_type(m_type):
+          return False
+    curr = (
+        utils.string_from_attr(op, 'parent')
+        if 'parent' in op.attributes
+        else None
+    )
+  return True
+
+
+def _has_declared_value_struct(generator: Any) -> bool:
+  """Returns whether `generator` declares any active runtime value struct."""
+  if runtime_value_variants(generator):
+    return True
+  struct_ops = getattr(generator, 'struct_ops', None)
+  if not struct_ops:
+    return False
+  children_by_parent = getattr(generator, 'struct_children_by_parent', {})
+  active_supertypes = getattr(
+      generator, 'runtime_supertype_targets', frozenset()
+  )
+  for name in struct_ops:
+    if not _struct_op_is_value_struct(struct_ops, name):
+      continue
+    if children_by_parent.get(name) and name not in active_supertypes:
+      continue
+    return True
+  return False
+
+
+def resolve_wrapped_value_inner(
+    generator: Any, inner_type: types_mod.Type
+) -> types_mod.StructType | types_mod.RuntimeType | None:
+  """Returns the shaped `StructType` or `RuntimeType` wrapped by `ValueType`.
+
+  Returns `None` for scalar/non-shaped types that use the shared
+  `z3_types.get_value_sort()` (`__clover_value`). Shaped structs and
+  `RuntimeType` wrap their existing Z3 sorts inside a 1-field
+  `__clover_value_<name>` datatype so `TypeMetaSort` stays sequence-free (see
+  `docs/DESIGN.md`).
+
+  Args:
+    generator: Active `Z3Generator` providing declared struct metadata.
+    inner_type: Inner Clover type wrapped by `ValueType`.
+
+  Returns:
+    The resolved shaped `StructType` or `RuntimeType`, or `None` for scalar
+    `ValueType`s that use `__clover_value`.
+  """
+  resolved: types_mod.Type = inner_type
+  declaring = getattr(generator, '_declaring_structs', set())
+  while isinstance(resolved, types_mod.TypeRef):
+    if resolved.name_val in declaring:
+      return None
+    target = generator.name_to_clover_type.get(resolved.name_val)
+    if target is None:
+      struct_ops = getattr(generator, 'struct_ops', None)
+      if (
+          struct_ops
+          and resolved.name_val in struct_ops
+          and _struct_op_reaches_shaped(struct_ops, resolved.name_val)
+      ):
+        declare_struct_type(generator, struct_ops[resolved.name_val])
+        predeclared: set[str] | None = getattr(
+            generator, '_predeclared_structs', None
+        )
+        if predeclared is not None:
+          predeclared.add(resolved.name_val)
+        target = generator.name_to_clover_type.get(resolved.name_val)
+    if target is None:
+      return None
+    resolved = target
+  if isinstance(resolved, types_mod.RuntimeType):
+    return resolved if _has_declared_value_struct(generator) else None
+  if isinstance(resolved, types_mod.StructType) and types_mod.is_shaped_struct(
+      resolved
+  ):
+    return resolved
+  return None
 
 
 def domain_constraints(
@@ -682,6 +968,25 @@ def domain_constraints(
     The (possibly empty) list of constraints.
   """
   match clover_type:
+    case types_mod.ValueType():
+      wrapped_inner = resolve_wrapped_value_inner(
+          generator, clover_type.inner_type
+      )
+      if wrapped_inner is not None:
+        val_sort = get_or_create_sort_for_type(generator, clover_type)
+        return domain_constraints(
+            generator,
+            val_sort.inner(expr),
+            wrapped_inner,
+            enclosing_structs,
+            enclosing_guards=enclosing_guards,
+            constrain_subtag=constrain_subtag,
+        )
+      return _value_type_domain_constraints(
+          generator,
+          z3_types.get_value_sort().type(expr),
+          clover_type.inner_type,
+      )
     case types_mod.AttributeType():
       # An opaque MLIR attribute (`!clover.attribute`) is inspected via
       # `attr_type_fn`, never unwrapped via `sort_tag` into a struct, enum, or
@@ -914,11 +1219,39 @@ def get_or_create_sort_for_type(generator: Any, p_type: types_mod.Type) -> Any:
     sort = generator.opaque_runtime_sort
   elif isinstance(p_type, types_mod.TypeMetaType):
     sort = z3_types.TypeMetaSort
+  elif isinstance(p_type, types_mod.ValueType):
+    wrapped_inner = resolve_wrapped_value_inner(generator, p_type.inner_type)
+    if wrapped_inner is not None:
+      canonical_key = types_mod.ValueType(wrapped_inner)
+      if canonical_key in generator.clover_to_z3_sort:
+        sort = generator.clover_to_z3_sort[canonical_key]
+        generator.clover_to_z3_sort[p_type] = sort
+        return sort
+      inner_sort = get_or_create_sort_for_type(generator, wrapped_inner)
+      suffix = wrapped_inner.mnemonic().replace('.', '$')
+      sort_name = f'{z3_types.VALUE_WRAPPER_PREFIX}{suffix}'
+      ctor_name = f'{z3_types.VALUE_WRAPPER_CTOR_PREFIX}{suffix}'
+      wrapper_decl = z3.Datatype(sort_name)
+      wrapper_decl.declare(ctor_name, ('inner', inner_sort))
+      sort = wrapper_decl.create()
+      generator.clover_to_z3_sort[canonical_key] = sort
+      generator.clover_to_z3_sort[p_type] = sort
+      return sort
+    sort = z3_types.get_value_sort()
   elif isinstance(p_type, types_mod.OptionalType):
     sub_sort = get_or_create_sort_for_type(generator, p_type.inner_type)
     # Z3 registers datatypes by name: reusing a name for a differently-typed
-    # optional silently redefines every earlier sort of that name.
-    new_type = z3.Datatype(str(p_type))
+    # optional silently redefines every earlier sort of that name. Include
+    # `sub_sort` when `ValueType` appears anywhere inside `p_type.inner_type`
+    # because `value<runtime_type>` maps to either
+    # `__clover_value_runtime_type` or `__clover_value` depending on declared
+    # value structs.
+    opt_name = (
+        f'optional<{sub_sort}>'
+        if types_mod.contains_value_type(p_type.inner_type)
+        else str(p_type)
+    )
+    new_type = z3.Datatype(opt_name)
     new_type.declare('none')
     new_type.declare('some', ('val', sub_sort))
     sort = new_type.create()
@@ -971,19 +1304,9 @@ def is_value_struct(struct_type: types_mod.StructType) -> bool:
   if '.' in struct_type.mnemonic():
     return False
 
-  def is_opaque(member_type: types_mod.Type) -> bool:
-    match member_type:
-      case types_mod.AttributeType() | types_mod.RuntimeType():
-        return True
-      case types_mod.ListType():
-        return is_opaque(member_type.element_type)
-      case types_mod.OptionalType():
-        return is_opaque(member_type.inner_type)
-      case _:
-        return False
-
   return not any(
-      is_opaque(t) for t in struct_type.transitive_members().values()
+      _is_opaque_member_type(t)
+      for t in struct_type.transitive_members().values()
   )
 
 
@@ -1107,6 +1430,35 @@ def value_differs_from_model(
       break
     resolved = target
 
+  if isinstance(resolved, types_mod.ValueType):
+    wrapped_inner = resolve_wrapped_value_inner(generator, resolved.inner_type)
+    if wrapped_inner is not None:
+      val_sort = get_or_create_sort_for_type(generator, resolved)
+      inner_expr = val_sort.inner(expr)
+      clauses = value_differs_from_model(
+          generator,
+          inner_expr,
+          wrapped_inner,
+          model,
+          enclosing_structs,
+          include_subtag=include_subtag,
+      )
+      if isinstance(wrapped_inner, types_mod.RuntimeType) and z3.is_true(
+          model.eval(
+              generator.sort_tag_fn(inner_expr) == 0, model_completion=True
+          )
+      ):
+        lookup = getattr(generator, 'wrapped_runtime_type_meta', None)
+        if lookup is not None:
+          tm_expr = lookup(
+              inner_expr, create_if_missing=False, emit_axiom=False
+          )
+          if tm_expr is not None:
+            clauses.append(
+                tm_expr != model.eval(tm_expr, model_completion=True)
+            )
+      return clauses
+    return [expr != model.eval(expr, model_completion=True)]
   if isinstance(resolved, types_mod.AttributeType):
     return []
   if expr.sort() == generator.opaque_runtime_sort or isinstance(

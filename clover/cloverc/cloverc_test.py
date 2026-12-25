@@ -29,6 +29,7 @@ from absl import logging
 from absl.testing import absltest
 from absl.testing import flagsaver
 from clover import clover_attrs
+from clover import clover_ops
 from clover import types as types_mod
 from clover import utils
 from clover.cloverc import ast_utils
@@ -79,7 +80,7 @@ class ClovercTest(absltest.TestCase):
     self.enter_context(ir.InsertionPoint(self.mlir_module.body))
 
     self.root_scope = scope_mod.Scope(parent=None)
-    builtins.init_builtins(self.root_scope)
+    builtins.init_builtins(self.root_scope, wrap_ssa_values=True)
     self.module_scope = self.root_scope.push_scope()
 
     global_ctx = scope_mod.get_global_context()
@@ -93,6 +94,7 @@ class ClovercTest(absltest.TestCase):
         mlir_context=self.mlir_ctx,
         root_scope=self.root_scope,
         module=self.mlir_module,
+        wrap_ssa_values=True,
     )
     self.converter = cloverc_lib.CloverConverter(ctx=self.ctx)
 
@@ -2052,16 +2054,16 @@ import clover
 def is_f32_dtype(dt: type_meta) -> bool:
   return isinstance(dt, f32)
 
-def check_static_f32(t: tensor, u: tensor) -> int:
+def check_static_f32(t: value[tensor], u: value[tensor]) -> int:
   assert clover.has_static_shape(t), 'static'
-  assert is_f32_dtype(t.element_type) and isinstance(u.element_type, f32), 'f32'
-  assert t.element_type == u.element_type, 'same dtype'
-  return t.shape[-1]
+  assert is_f32_dtype(t.type.element_type) and isinstance(u.type.element_type, f32), 'f32'
+  assert t.type.element_type == u.type.element_type, 'same dtype'
+  return t.type.shape[-1]
 """)
     self.assertTrue(self.mlir_module.operation.verify())
     module_ir = str(self.mlir_module)
     self.assertIn(
-        '{member_name = "shape"} : (!clover.typeref<tensor>) ->'
+        '{member_name = "shape"} : (!clover.clover_type<TYPE_META>) ->'
         ' !clover.list<si64>',
         module_ir,
     )
@@ -2269,6 +2271,117 @@ class DummyOp(clover.Verifier, tfl.DummyOp):
     self.assertIn('members = []', module_ir)
     self.assertIn('sym_name = "verify_tfl.DummyOp"', module_ir)
 
+  def test_translate_verifier_module_rejects_unregistered_dialect_ops(self):
+    """Ops from dialects outside Clover IR's dialect set fail verification."""
+    schema_file = self.create_tempfile(content="""{
+      "TFL_Dialect": {
+        "!superclasses": ["Dialect"],
+        "cppNamespace": "::mlir::TFL",
+        "name": "tfl"
+      },
+      "TFL_DummyOp": {
+        "!superclasses": ["Op"],
+        "opDialect": {"def": "TFL_Dialect"},
+        "arguments": {"args": []},
+        "results": {"args": []}
+      }
+    }""")
+    source = """
+import clover
+
+class DummyOp(clover.Verifier, tfl.DummyOp):
+  def verify(self):
+    assert True, 'ok'
+"""
+
+    def inject_unregistered_op(mlir_module: ir.Module, *unused_args) -> None:
+      loc = ir.Location.unknown(context=mlir_module.context)
+      with ir.InsertionPoint(mlir_module.body):
+        ir.Operation.create('bogus.op', loc=loc)
+
+    with mock.patch.object(
+        cloverc_lib, 'attach_source_snippets', side_effect=inject_unregistered_op
+    ):
+      with self.assertRaisesRegex(
+          ValueError,
+          r'(?s)Generated MLIR failed verification.*unregistered dialect',
+      ):
+        cloverc_lib.translate_verifier_module(
+            ast.parse(source, filename='dummy.clover'),
+            'dummy.clover',
+            schema_file.full_path,
+            dialect_prefix='tfl',
+            source_text=source,
+        )
+
+  def test_translate_verifier_module_raises_on_verification_failure(self):
+    """IR that fails op verification raises instead of being emitted."""
+    schema_text = """{
+      "TFL_Dialect": {
+        "!superclasses": ["Dialect"],
+        "cppNamespace": "::mlir::TFL",
+        "name": "tfl"
+      },
+      "TFL_DummyOp": {
+        "!superclasses": ["Op"],
+        "opDialect": {"def": "TFL_Dialect"},
+        "arguments": {"args": []},
+        "results": {"args": []}
+      }
+    }"""
+    schema_file = self.create_tempfile(content=schema_text)
+    source = """
+import clover
+
+class DummyOp(clover.Verifier, tfl.DummyOp):
+  def verify(self):
+    assert True, 'ok'
+"""
+
+    real_attach_source_snippets = cloverc_lib.attach_source_snippets
+
+    def inject_ill_typed_op(mlir_module: ir.Module, *args) -> None:
+      # The frontend rejects `not` on integers, so build the op directly.
+      loc = ir.Location.file('dummy.clover', 6, 4, context=mlir_module.context)
+      si64 = ir.IntegerType.get_signed(64, context=mlir_module.context)
+      with ir.InsertionPoint(mlir_module.body):
+        lit = clover_ops.literal(
+            value=ir.IntegerAttr.get(si64, 1), result=si64, loc=loc
+        )
+        bad_val = clover_ops.unaryop(
+            result=si64,
+            kind=clover_attrs.UnaryOpKind.NOT,
+            operand=lit,
+            loc=loc,
+        )
+      # Run the real hook so the op's location takes the snippet-wrapped
+      # `loc("<snippet>"("dummy.clover":6:4))` form that real output uses.
+      real_attach_source_snippets(mlir_module, *args)
+      self.assertIsInstance(bad_val.owner.location, ir.NameLoc)
+
+    with mock.patch.object(
+        cloverc_lib, 'attach_source_snippets', side_effect=inject_ill_typed_op
+    ):
+      with self.assertRaisesRegex(
+          ValueError,
+          r"(?s)Generated MLIR failed verification.*'not' requires an i1"
+          r' operand.* @ dummy\.clover:6:4$',
+      ) as raised:
+        cloverc_lib.translate_verifier_module(
+            ast.parse(source, filename='dummy.clover'),
+            'dummy.clover',
+            schema_file.full_path,
+            dialect_prefix='tfl',
+            source_text=source,
+        )
+
+    # The trailing location lets the CLI point at the offending source line.
+    formatted = ast_utils.format_compile_error(
+        raised.exception, source_text=source
+    )
+    self.assertStartsWith(formatted, 'dummy.clover:6:5: error:')
+    self.assertIn("    assert True, 'ok'\n    ^", formatted)
+
   def test_translate_verifier_module_attaches_source_snippets(self):
     """Op locations carry statement snippets; builtin module ops do not."""
     schema_text = """{
@@ -2402,11 +2515,118 @@ class DummyOp(clover.Verifier, tfl.DummyOp):
         schema_file.full_path,
         dialect_prefix='tfl',
         source_text=source,
+        wrap_ssa_values=True,
     )
     self.assertNotIn('/build/', module_ir)
     self.assertNotIn('.runfiles/', module_ir)
     self.assertIn('clover/lib/stdlib.clover', module_ir)
     self.assertIn('clover/test/dummy.clover', module_ir)
+
+  def test_translate_verifier_module_wrap_ssa_values_modes(self):
+    """Verifies legacy default (`False`) and opt-in (`True`) SSA wrapping."""
+    schema_text = """{
+      "T_Dialect": {
+        "!superclasses": ["Dialect"],
+        "cppNamespace": "::mlir::t",
+        "name": "t"
+      },
+      "AnyTensor": {
+        "!superclasses": ["TypeConstraint", "Type", "ShapedContainerType"],
+        "cppType": "::mlir::Type",
+        "cppClassName": "::mlir::TensorType"
+      },
+      "AnyType": {"!superclasses": ["TypeConstraint", "Type"]},
+      "T_AddOp": {
+        "!superclasses": ["Op"],
+        "opDialect": {"def": "T_Dialect"},
+        "arguments": {
+          "args": [
+            [{"def": "AnyTensor"}, "lhs"],
+            [{"def": "AnyTensor"}, "rhs"],
+            [{"def": "AnyType"}, "extra"]
+          ]
+        },
+        "results": {"args": [[{"def": "AnyTensor"}, "out"]]}
+      }
+    }"""
+    schema_file = self.create_tempfile(content=schema_text)
+    legacy_source = """
+import broadcast
+import clover
+
+class AddOp(clover.Verifier, t.AddOp):
+  def verify(self):
+    assert clover.is_ranked(self.lhs), 'ranked'
+    assert broadcast.tensors_broadcastable(self.lhs, self.rhs, self.out), 'bc'
+    assert len(self.lhs.shape) >= 0, 'shape'
+    c = clover.constant_int(self.lhs)
+    cs = clover.constant_ints(self.lhs)
+    assert c is None or c >= 0, 'c'
+    assert cs is None or len(cs) >= 0, 'cs'
+    if isinstance(self.extra, tensor):
+      assert self.extra.shape is None or len(self.extra.shape) >= 0, 'extra'
+"""
+    migrated_source = """
+import broadcast
+import clover
+
+class AddOp(clover.Verifier, t.AddOp):
+  def verify(self):
+    assert clover.is_ranked(self.lhs), 'ranked'
+    assert broadcast.tensors_broadcastable(self.lhs, self.rhs, self.out), 'bc'
+    assert len(self.lhs.type.shape) >= 0, 'shape'
+    c = clover.constant_int(self.lhs)
+    cs = clover.constant_ints(self.lhs)
+    assert c is None or c >= 0, 'c'
+    assert cs is None or len(cs) >= 0, 'cs'
+    if isinstance(self.extra.type, tensor):
+      assert (
+          self.extra.type.shape is None or len(self.extra.type.shape) >= 0
+      ), 'extra'
+"""
+    legacy_ir = cloverc_lib.translate_verifier_module(
+        ast.parse(legacy_source, filename='legacy.clover'),
+        'legacy.clover',
+        schema_file.full_path,
+        dialect_prefix='t',
+    )
+    self.assertIn('clover/lib/legacy/stdlib.clover', legacy_ir)
+    self.assertIn(
+        'clover/lib/legacy/broadcast.clover', legacy_ir
+    )
+    self.assertIn(
+        'name = "lhs", ods_operand_index = 0 : i64,'
+        ' type = !clover.typeref<tensor>',
+        legacy_ir,
+    )
+    self.assertIn(
+        'name = "extra", ods_operand_index = 2 : i64,'
+        ' type = !clover.runtime_type',
+        legacy_ir,
+    )
+
+    migrated_ir = cloverc_lib.translate_verifier_module(
+        ast.parse(migrated_source, filename='migrated.clover'),
+        'migrated.clover',
+        schema_file.full_path,
+        dialect_prefix='t',
+        wrap_ssa_values=True,
+    )
+    self.assertIn('clover/lib/stdlib.clover', migrated_ir)
+    self.assertIn('clover/lib/broadcast.clover', migrated_ir)
+    self.assertIn('type = !clover.value<!clover.typeref<tensor>>', migrated_ir)
+    self.assertIn('type = !clover.value<!clover.runtime_type>', migrated_ir)
+
+    with self.assertRaisesRegex(
+        ValueError, r'constant_int|requires matching|Member shape'
+    ):
+      cloverc_lib.translate_verifier_module(
+          ast.parse(legacy_source, filename='legacy.clover'),
+          'legacy.clover',
+          schema_file.full_path,
+          dialect_prefix='t',
+          wrap_ssa_values=True,
+      )
 
   def test_non_final_return_rejected(self):
     """Non-final `return` statements raise ValueError; nested and final returns succeed."""
@@ -2710,7 +2930,7 @@ def foo(limit: si64):
     self._compile_code("""
 import clover
 
-def foo(t: tensor) -> optional[int]:
+def foo(t: value[tensor]) -> optional[int]:
   return clover.constant_int(t)
 """)
     self.assertTrue(self.mlir_module.operation.verify())
@@ -2808,7 +3028,7 @@ def foo(xs: list[int], y: int) -> list[int]:
     self._compile_code("""
 import clover
 
-def foo(t: tensor) -> int:
+def foo(t: value[tensor]) -> int:
   strides = clover.constant_ints(t)
   assert strides is not None, "strides must be constant"
   return len(strides) + strides[0]
@@ -2823,7 +3043,7 @@ def foo(t: tensor) -> int:
     self._compile_code("""
 import clover
 
-def foo(t: tensor) -> int:
+def foo(t: value[tensor]) -> int:
   c = clover.constant_int(t)
   assert c is not None, "c must be constant"
   return c + 1
@@ -2835,33 +3055,43 @@ def foo(t: tensor) -> int:
     self._compile_code("""
 import clover
 
-def verify(indices: tensor, depth: tensor, axis: int, output: tensor):
+def verify(indices: value[tensor], depth: value[tensor], axis: int, output: value[tensor]):
   depth_val = clover.constant_int(depth)
   if depth_val is not None:
     assert depth_val >= 0, f"depth must be non-negative, got: {depth_val}"
 
   if clover.is_ranked(indices) and clover.is_ranked(output):
     resolved_axis = (
-        len(indices.shape) if axis == -1 else axis
+        len(indices.type.shape) if axis == -1 else axis
     )
     if depth_val is not None:
       assert (
-          clover.is_dynamic_dim(output.shape[resolved_axis])
-          or output.shape[resolved_axis] == depth_val
+          clover.is_dynamic_dim(output.type.shape[resolved_axis])
+          or output.type.shape[resolved_axis] == depth_val
       ), f"output dimension at axis must equal depth ({depth_val})"
 """)
     self.assertTrue(self.mlir_module.operation.verify())
 
   def test_constant_int_rejected_argument_type(self):
-    """Verifies constant_int rejects non-tensor arguments."""
-    with self.assertRaisesRegex(
-        ValueError, r'constant_int requires matching operand types'
-    ):
-      self._compile_code("""
+    """Verifies constant_int and constant_ints reject non-value[tensor] args."""
+    for helper in ('constant_int', 'constant_ints'):
+      for param_type in (
+          'int',
+          'tensor',
+          'value[shaped]',
+          'value[int]',
+          'optional[value[tensor]]',
+      ):
+        with self.subTest(helper=helper, param_type=param_type):
+          with self.assertRaisesRegex(
+              ValueError,
+              rf'{helper} requires matching operand types',
+          ):
+            self._compile_code(f"""
 import clover
 
-def foo(x: int):
-  c = clover.constant_int(x)
+def foo(x: {param_type}):
+  c = clover.{helper}(x)
 """)
 
   def test_constant_int_rejected_argument_count(self):
@@ -2872,7 +3102,7 @@ def foo(x: int):
       self._compile_code("""
 import clover
 
-def foo(t: tensor):
+def foo(t: value[tensor]):
   c = clover.constant_int(t, t)
 """)
 
@@ -2951,12 +3181,11 @@ def check_shapes(a: list[int], b: list[int], perm: list[int]) -> bool:
   c3 = clover.is_permuted_shape(a, perm, b)
   c4 = clover.permuted_shapes_compatible(a, perm, b)
   d = clover.right_aligned_dim(a, 4, 0)
-  c5 = clover.dims_equal_if_static(a[0], b[0])
-  c6 = clover.is_static_dim(a[0])
-  c7 = clover.dim_at_least_if_static(a[0], 1)
-  c8 = clover.dim_at_most_if_static(a[0], 8)
+  c5 = clover.is_static_dim(a[0])
+  c6 = clover.dim_at_least_if_static(a[0], 1)
+  c7 = clover.dim_at_most_if_static(a[0], 8)
   n = clover.num_static_elements(a)
-  return c1 and c2 and c3 and c4 and c5 and c6 and c7 and c8 and d > 0 and n > 0
+  return c1 and c2 and c3 and c4 and c5 and c6 and c7 and d > 0 and n > 0
 """)
     self.assertTrue(self.mlir_module.operation.verify())
     module_str = str(self.mlir_module)
@@ -2965,7 +3194,6 @@ def check_shapes(a: list[int], b: list[int], perm: list[int]) -> bool:
     self.assertIn('@"clover::is_permuted_shape"', module_str)
     self.assertIn('@"clover::permuted_shapes_compatible"', module_str)
     self.assertIn('@"clover::right_aligned_dim"', module_str)
-    self.assertIn('@"clover::dims_equal_if_static"', module_str)
     self.assertIn('@"clover::is_static_dim"', module_str)
     self.assertIn('@"clover::dim_at_least_if_static"', module_str)
     self.assertIn('@"clover::dim_at_most_if_static"', module_str)
@@ -2988,7 +3216,7 @@ def check_shapes(a: list[int], b: list[int], perm: list[int]) -> bool:
     exec(code, env)
     dyn_dim: int = env['DYNAMIC_DIM']
     is_static_dim: Any = env['is_static_dim']
-    dims_equal_if_static: Any = env['dims_equal_if_static']
+    dims_compatible: Any = env['dims_compatible']
     dim_at_least_if_static: Any = env['dim_at_least_if_static']
     dim_at_most_if_static: Any = env['dim_at_most_if_static']
     num_static_elements: Any = env['num_static_elements']
@@ -3000,14 +3228,14 @@ def check_shapes(a: list[int], b: list[int], perm: list[int]) -> bool:
     self.assertTrue(is_static_dim(42))
     self.assertTrue(is_static_dim(-1))
 
-    # dims_equal_if_static
-    self.assertTrue(dims_equal_if_static(dyn_dim, dyn_dim))
-    self.assertTrue(dims_equal_if_static(dyn_dim, 5))
-    self.assertTrue(dims_equal_if_static(5, dyn_dim))
-    self.assertTrue(dims_equal_if_static(5, 5))
-    self.assertFalse(dims_equal_if_static(5, 6))
-    self.assertTrue(dims_equal_if_static(0, 0))
-    self.assertFalse(dims_equal_if_static(0, 1))
+    # dims_compatible
+    self.assertTrue(dims_compatible(dyn_dim, dyn_dim))
+    self.assertTrue(dims_compatible(dyn_dim, 5))
+    self.assertTrue(dims_compatible(5, dyn_dim))
+    self.assertTrue(dims_compatible(5, 5))
+    self.assertFalse(dims_compatible(5, 6))
+    self.assertTrue(dims_compatible(0, 0))
+    self.assertFalse(dims_compatible(0, 1))
 
     # dim_at_least_if_static
     self.assertTrue(dim_at_least_if_static(dyn_dim, 10))
@@ -4235,7 +4463,7 @@ class DummyOp(clover.Verifier, tfl.DummyOp):
 
   def test_getattr_in_unrolled_loop_with_fstring(self):
     """Verifies getattr(self, name) in an unrolled loop with f-string assertions."""
-    tensor_type = self.root_scope.get_type('tensor')
+    tensor_type = types_mod.ValueType(self.root_scope.get_type('tensor'))
     struct_type = types_mod.StructType(
         'test.OneHotOp',
         {
@@ -4255,8 +4483,8 @@ class DummyOp(clover.Verifier, tfl.DummyOp):
     self._compile_code("""
 import clover
 
-def is_scalar(t: tensor) -> bool:
-  return clover.is_ranked(t) and len(t.shape) == 0
+def is_scalar(t: value[tensor]) -> bool:
+  return clover.is_ranked(t) and len(t.type.shape) == 0
 
 class OneHotOp(clover.Verifier, test.OneHotOp):
   def verify(self):
@@ -4297,7 +4525,7 @@ class MockOp(clover.Verifier, test.MockOp):
 
   def test_getattr_optional_narrowing(self):
     """Verifies getattr(self, <str>) narrows optional members."""
-    tensor_type = self.root_scope.get_type('tensor')
+    tensor_type = types_mod.ValueType(self.root_scope.get_type('tensor'))
     opt_tensor_type = types_mod.OptionalType(tensor_type)
     struct_type = types_mod.StructType(
         'test.ConvOp',
@@ -4478,6 +4706,794 @@ def stale_narrow(t1: tensor, t2: tensor) -> int:
   return len(s.shape)
 """)
 
+  def test_diagnostic_locations_and_safety_checks(self):
+    """Checks source-located diagnostics for common user mistakes."""
+    # Undefined symbol includes source location and close-match hint.
+    with self.assertRaisesRegex(
+        ValueError, r"Symbol x_val not found.*did you mean 'x_value'.*@ loc"
+    ):
+      self._compile_code("""
+def f(x_value: int) -> int:
+  return x_val
+""")
+
+    # Calling a non-function raises a clean ValueError instead of AttributeError.
+    with self.assertRaisesRegex(
+        ValueError, r'Called object is not a function.*@ loc'
+    ):
+      self._compile_code("""
+def f(x: int) -> int:
+  return x(1)
+""")
+
+    # Non-boolean `if` and ternary conditions raise clean ValueErrors.
+    with self.assertRaisesRegex(
+        ValueError, r'If condition must be a boolean, got si64.*@ loc'
+    ):
+      self._compile_code("""
+def f(x: int) -> int:
+  if x:
+    return 1
+  return 0
+""")
+    with self.assertRaisesRegex(
+        ValueError,
+        r'Conditional expression test must be a boolean, got si64.*@ loc',
+    ):
+      self._compile_code("""
+def f(x: int) -> int:
+  return 1 if x else 0
+""")
+
+    # Keyword arguments and default parameter values are rejected cleanly.
+    with self.assertRaisesRegex(
+        ValueError, r'Keyword arguments \(x\) are not supported.*@ loc'
+    ):
+      self._compile_code("""
+def g(x: int) -> int:
+  return x
+
+def f() -> int:
+  return g(x=1)
+""")
+    with self.assertRaisesRegex(
+        ValueError, r'unsupported parameter syntax.*@ loc'
+    ):
+      self._compile_code("""
+def g(x: int = 0) -> int:
+  return x
+""")
+    with self.assertRaisesRegex(
+        ValueError,
+        r'unsupported parameter syntax.*positional-only arguments.*@ loc',
+    ):
+      self._compile_code("""
+def g(x: int, /) -> int:
+  return x
+""")
+
+    # Poisoned symbol does not suggest itself in a "did you mean" hint.
+    with self.assertRaises(ValueError) as poisoned_ctx:
+      self._compile_code("""
+def f(n: int) -> int:
+  for i in range(n):
+    x = i
+  return x
+""")
+    self.assertNotIn('did you mean', str(poisoned_ctx.exception))
+
+    # Invalid enum member is rejected at compile time with valid members listed.
+    enum_type = types_mod.EnumType('MyEnum', ['A', 'B'])
+    self.root_scope.add_symbol(
+        'MyEnum',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(enum_type)
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r"Enum MyEnum has no member 'TYPO'; valid members: A, B @ loc",
+    ):
+      self._compile_code("""
+def f() -> bool:
+  return MyEnum.TYPO == MyEnum.A
+""")
+
+    # AugAssign hint in generic_visit.
+    with self.assertRaisesRegex(
+        ValueError, r"Unsupported AST node: AugAssign; use 'x = x <op> y'"
+    ):
+      self._compile_code("""
+def f(x: int) -> int:
+  x += 1
+  return x
+""")
+
+  def _register_value_op(self) -> None:
+    val_bool = types_mod.ValueType(types_mod.BoolType())
+    val_i32 = types_mod.ValueType(types_mod.IntegerType(32, signed=None))
+    val_str = types_mod.ValueType(types_mod.StringType())
+    val_rt = types_mod.ValueType(types_mod.RuntimeType())
+    val_tensor = types_mod.ValueType(self.root_scope.get_type('tensor'))
+    struct_type = types_mod.StructType(
+        'test.ValueOp',
+        {
+            'cond': val_bool,
+            'i32_val': val_i32,
+            'lhs': val_rt,
+            'msg': val_str,
+            'opt_cond': types_mod.OptionalType(val_bool),
+            'opt_cond2': types_mod.OptionalType(val_bool),
+            'opt_msg': types_mod.OptionalType(val_str),
+            'opt_opt_cond': types_mod.OptionalType(
+                types_mod.OptionalType(val_bool)
+            ),
+            'rhs': val_rt,
+            't': val_tensor,
+        },
+    )
+    self.root_scope.add_type('test.ValueOp', struct_type)
+    self.root_scope.add_symbol(
+        'test.ValueOp',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.TypeMetaType(struct_type),
+        ),
+    )
+
+  def test_value_type_explicit_dot_type(self):
+    """Tests `ValueType` `.type` access, narrowing, and optional checks."""
+    self._register_value_op()
+    self._compile_code("""
+class ValueOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    assert isinstance(self.cond.type, bool), 'cond must be i1'
+    assert isinstance(getattr(self.cond, 'type'), bool), 'getattr type ok'
+    assert isinstance(self.msg.type, str), 'msg must be string'
+    assert isinstance(self.lhs.type, tensor), 'lhs must be tensor'
+    assert isinstance(self.rhs.type, none), 'forbidden inner stays runtime'
+    assert self.lhs.type == self.rhs.type, 'operand types match'
+    if isinstance(self.i32_val.type, si32):
+      assert self.i32_val.type == self.rhs.type, 'i32 stays signless'
+    assert len([self.cond]) == 1, 'builtin len accepts list of values'
+    if self.opt_cond is not None:
+      assert isinstance(self.opt_cond.type, bool), 'opt_cond must be i1'
+    if None is not self.opt_cond:
+      assert isinstance(self.opt_cond.type, bool), 'opt_cond must be i1'
+    if self.opt_cond == None:
+      assert True, 'eq none ok'
+    if None == self.opt_cond:
+      assert True, 'none eq ok'
+    if self.opt_cond != None:
+      assert isinstance(self.opt_cond.type, bool), 'ne none ok'
+    if None != self.opt_cond:
+      assert isinstance(self.opt_cond.type, bool), 'none ne ok'
+    if self.opt_cond is None:
+      assert True, 'is none ok'
+    else:
+      assert isinstance(self.opt_cond.type, bool), 'else narrowed ok'
+    if None is self.opt_cond == None is self.opt_cond:
+      assert True, 'chained optional none ok'
+    if self.opt_cond == None == self.opt_msg:
+      assert True, 'chained distinct optionals ok'
+    assert (
+        self.opt_cond is not None and isinstance(self.opt_cond.type, bool)
+    ), 'and ok'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    module_ir = str(self.mlir_module)
+    self.assertIn(
+        '(!clover.value<i1>) -> !clover.clover_type<TYPE_META>', module_ir
+    )
+    self.assertIn(
+        '(!clover.value<!clover.string>) -> !clover.clover_type<TYPE_META>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<!clover.runtime_type>) ->'
+        ' !clover.clover_type<TYPE_META>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<!clover.typeref<tensor>>) ->'
+        ' !clover.clover_type<TYPE_META>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<i32>) -> !clover.clover_type<TYPE_META>', module_ir
+    )
+    self.assertNotIn('!clover.value<si32>', module_ir)
+
+  def test_value_type_bool_helper_narrows_caller(self):
+    """Tests that a boolean helper on `.type` narrows the caller's ValueType."""
+    self._register_value_op()
+    self._compile_code("""
+def is_tensor_type(t: Any) -> bool:
+  return isinstance(t, tensor)
+
+class HelperNarrowOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    assert is_tensor_type(self.lhs.type), 'lhs must be tensor'
+    assert self.lhs.type == self.rhs.type, 'narrowed lhs matches rhs'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    self.assertIn(
+        '(!clover.value<!clover.typeref<tensor>>) ->'
+        ' !clover.clover_type<TYPE_META>',
+        str(self.mlir_module),
+    )
+
+  def test_value_type_rejections(self):
+    """Tests rejected comparisons, isinstance, Any erasure, and member access."""
+    self._register_value_op()
+    cmp_msg = r'Cannot compare SSA value types.*via `\.type`'
+    any_msg = r'cannot accept SSA value type.*bare `Any`.*`value\[Any\]`'
+    cases = [
+        ('cmp_bool', 'assert self.cond == True, "nope"', cmp_msg),
+        ('cmp_vals', 'assert self.lhs == self.rhs, "nope"', cmp_msg),
+        ('cmp_non_opt_eq_none', 'assert self.cond == None, "nope"', cmp_msg),
+        ('cmp_non_opt_is_none', 'assert self.cond is None, "nope"', cmp_msg),
+        ('cmp_none_eq_non_opt', 'assert None == self.cond, "nope"', cmp_msg),
+        (
+            'cmp_opt_vals',
+            'assert self.opt_cond == self.opt_cond2, "nope"',
+            cmp_msg,
+        ),
+        (
+            'cmp_opt_ne_vals',
+            'assert self.opt_cond != self.opt_cond2, "nope"',
+            cmp_msg,
+        ),
+        (
+            'cmp_opt_is_opt',
+            'assert self.opt_cond is self.opt_cond2, "nope"',
+            cmp_msg,
+        ),
+        (
+            'cmp_chained_none_then_opts',
+            'assert None == self.opt_cond == self.opt_cond2, "nope"',
+            cmp_msg,
+        ),
+        ('cmp_opt_lt_none', 'assert self.opt_cond < None, "nope"', cmp_msg),
+        ('cmp_none_lt_opt', 'assert None < self.opt_cond, "nope"', cmp_msg),
+        (
+            'direct_isinstance',
+            'assert isinstance(self.cond, bool), "nope"',
+            r'via `\.type`',
+        ),
+        (
+            'isinstance_dynamic_rhs',
+            'assert isinstance(self.cond, self.rhs.type), "nope"',
+            r'via `\.type`',
+        ),
+        (
+            'direct_opt_isinstance',
+            'assert isinstance(self.opt_cond, bool), "nope"',
+            r'optional SSA value.*via `\.type`',
+        ),
+        (
+            'nested_opt_isinstance',
+            'assert isinstance(self.opt_opt_cond, bool), "nope"',
+            r'optional SSA value.*via `\.type`',
+        ),
+        (
+            'unnarrowed_opt_isinstance',
+            'assert isinstance(self.opt_cond.type, bool), "nope"',
+            'Cannot access member type',
+        ),
+        (
+            'missing_member',
+            'assert self.cond.shape is not None, "nope"',
+            r'Member shape not found.*`\.type`.*`x\.type\.shape`',
+        ),
+        (
+            'unnarrowed_runtime_type_member',
+            'assert self.lhs.type.shape is not None, "nope"',
+            r'unspecialized runtime type.*isinstance\(x\.type, tensor\)',
+        ),
+        (
+            'truthy_assert',
+            'assert self.cond, "nope"',
+            'Assertion test must be a boolean',
+        ),
+        (
+            'truthy_not',
+            'assert not self.cond, "nope"',
+            'requires a bool operand',
+        ),
+        ('ann_assign_any', 'x: Any = self.cond', any_msg),
+        ('ann_assign_list_any', 'x: list[Any] = [self.cond]', any_msg),
+        ('ann_assign_opt_any', 'x: optional[Any] = self.opt_cond', any_msg),
+        ('assign_any', 'x: Any = 1\n    x = self.cond', any_msg),
+        (
+            'assign_opt_any',
+            'x: optional[Any] = None\n    x = self.cond',
+            any_msg,
+        ),
+        (
+            'assign_nested_opt_any',
+            'x: optional[optional[Any]] = None\n    x = self.opt_cond',
+            any_msg,
+        ),
+        (
+            'call_any_param',
+            (
+                'def same(a: Any, b: Any) -> bool:\n'
+                '      return a == b\n'
+                '    assert same(self.cond, self.cond), "nope"'
+            ),
+            any_msg,
+        ),
+        (
+            'call_list_any_param',
+            (
+                'def take_list(xs: list[Any]) -> bool:\n'
+                '      return len(xs) > 0\n'
+                '    assert take_list([self.cond]), "nope"'
+            ),
+            any_msg,
+        ),
+        (
+            'call_opt_any_param',
+            (
+                'def take_opt(x: optional[Any]) -> bool:\n'
+                '      return x is None\n'
+                '    assert take_opt(self.opt_cond), "nope"'
+            ),
+            any_msg,
+        ),
+        (
+            'return_any',
+            'def ret_any() -> Any:\n      return self.cond\n    _ = ret_any()',
+            any_msg,
+        ),
+        (
+            'static_tensor_shape',
+            'assert tensor.shape is not None, "nope"',
+            r'Cannot access member shape on type .*tensor.* @ loc',
+        ),
+        (
+            'static_shaped_element_type',
+            'assert shaped.element_type == f32, "nope"',
+            r'Cannot access member element_type on type .*shaped.* @ loc',
+        ),
+        (
+            'scalar_type_meta_shape',
+            'assert self.cond.type.shape is not None, "nope"',
+            r'Cannot access member shape on type bool @ loc',
+        ),
+        (
+            'struct_type_meta_bogus_member',
+            'assert self.t.type.bogus == 0, "nope"',
+            r'Cannot access member bogus on type .*tensor.* @ loc',
+        ),
+    ]
+    for name, stmt, pattern in cases:
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(ValueError, pattern):
+          self._compile_code(
+              f'class Bad_{name}(clover.Verifier, test.ValueOp):\n'
+              '  def verify(self):\n'
+              f'    {stmt}\n'
+          )
+
+  def test_value_type_dot_type_shape_and_element_type(self):
+    """Tests explicit `t.type.shape`, `t.type.element_type`, and narrowing."""
+    tensor_t = self.root_scope.get_type('tensor')
+    shaped_t = self.root_scope.get_type('shaped')
+    struct_type = types_mod.StructType(
+        'test.TypedShapedOp',
+        {
+            't': types_mod.ValueType(tensor_t),
+            's': types_mod.ValueType(shaped_t),
+            'rt': types_mod.ValueType(types_mod.RuntimeType()),
+        },
+    )
+    self.root_scope.add_type('test.TypedShapedOp', struct_type)
+    self.root_scope.add_symbol(
+        'test.TypedShapedOp',
+        scope_mod.ResolvedNode(
+            value=None,
+            type=types_mod.TypeMetaType(struct_type),
+        ),
+    )
+    self._compile_code("""
+class TypedShapedOp(clover.Verifier, test.TypedShapedOp):
+  def verify(self):
+    assert self.t.type.shape is not None, 't must be ranked'
+    assert len(self.t.type.shape) >= 1, 'rank >= 1'
+    assert isinstance(self.t.type.element_type, float), 'must be float'
+    assert isinstance(self.s.type, tensor), 's must be tensor'
+    assert isinstance(self.rt.type, shaped), 'rt must be shaped'
+    assert self.rt.type.shape is not None, 'rt must be ranked'
+    assert len(self.rt.type.shape) == len(self.t.type.shape), 'ranks match'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    module_ir = str(self.mlir_module)
+    self.assertIn(
+        '{member_name = "shape"} : (!clover.clover_type<TYPE_META>) ->'
+        ' !clover.optional<!clover.list<si64>>',
+        module_ir,
+    )
+    self.assertIn(
+        '{member_name = "element_type"} : (!clover.clover_type<TYPE_META>) ->'
+        ' !clover.clover_type<TYPE_META>',
+        module_ir,
+    )
+
+  def test_type_meta_reassignment_keeps_rhs_type(self):
+    """Reassigning a `TypeMetaType` variable keeps the RHS represented type."""
+    self._register_value_op()
+    self._compile_code("""
+class ReassignTypeMetaOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    dt = self.t.type
+    dt = self.cond.type
+    assert dt == self.cond.type, 'same type_meta'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+
+    # After rebinding to `type_meta<bool>`, `.shape` must be rejected.
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot access member shape on type'
+    ):
+      self._compile_code("""
+class BadReassignTypeMetaOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    dt = self.t.type
+    dt = self.cond.type
+    assert dt.shape is not None, 'cannot access shape after widening'
+""")
+
+    # Non-shaped structs inside `TypeMetaType` cannot expose struct members.
+    plain_box = types_mod.StructType(
+        'PlainBox', {'k': types_mod.DEFAULT_INT_TYPE}
+    )
+    self.root_scope.add_type('PlainBox', plain_box)
+    self.root_scope.add_symbol(
+        'PlainBox',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(plain_box)
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot access member k on type struct<PlainBox'
+    ):
+      self._compile_code("""
+class BadNonShapedStructTypeMetaOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    assert isinstance(self.lhs.type, PlainBox), 'must be PlainBox'
+    assert self.lhs.type.k == 0, 'cannot read non-shaped member on TYPE_META'
+""")
+
+    # Reassigning a `shaped` TypeMetaType variable to a `tensor` subtype
+    # preserves subtype metadata instead of widening to `TypeMetaType(None)`.
+    self._compile_code("""
+class ReassignSubtypeTypeMetaOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    assert isinstance(self.lhs.type, shaped), 'must be shaped'
+    dt = self.lhs.type
+    assert isinstance(self.rhs.type, tensor), 'rhs must be tensor'
+    dt = self.rhs.type
+    assert dt.shape is None or len(dt.shape) >= 0, 'shape accessible'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+
+    # Reassigning a `TypeMetaType` variable to a distinct concrete type keeps
+    # the exact RHS type instead of widening via `compute_lub`.
+    self._compile_code("""
+class ReassignDistinctTypeMetaOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    dt = self.lhs.type
+    assert isinstance(self.lhs.type, tensor), 'lhs tensor'
+    dt = self.cond.type
+    assert dt == bool, 'cond type stays bool'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+
+    # Bare shaped `StructType` `.type` exposes `TypeMetaType(shaped)` for shape.
+    bare_shaped_struct = types_mod.StructType(
+        'test.BareShapedOp',
+        {'s': self.root_scope.get_type('shaped')},
+    )
+    self.root_scope.add_type('test.BareShapedOp', bare_shaped_struct)
+    self.root_scope.add_symbol(
+        'test.BareShapedOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(bare_shaped_struct)
+        ),
+    )
+    self._compile_code("""
+class BareShapedDotTypeOp(clover.Verifier, test.BareShapedOp):
+  def verify(self):
+    assert self.s.type.shape is None or len(self.s.type.shape) >= 0, 'shape ok'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+
+  def test_shaped_subtype_extra_member_rejected_on_type_meta(self):
+    """Only `.shape` and `.element_type` are allowed on shaped `.type`."""
+    shaped_s = self.root_scope.get_type('shaped')
+    assert isinstance(shaped_s, types_mod.StructType)
+    custom_shaped = types_mod.StructType(
+        'CustomShaped',
+        {'layout': types_mod.DEFAULT_INT_TYPE},
+        parent=shaped_s,
+    )
+    self.root_scope.add_type('CustomShaped', custom_shaped)
+    self.root_scope.add_symbol(
+        'CustomShaped',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(custom_shaped)
+        ),
+    )
+    op_struct = types_mod.StructType(
+        'test.CustomShapedOp',
+        {'x': types_mod.ValueType(custom_shaped)},
+    )
+    self.root_scope.add_type('test.CustomShapedOp', op_struct)
+    self.root_scope.add_symbol(
+        'test.CustomShapedOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(op_struct)
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError, r'Cannot access member layout on type struct<CustomShaped'
+    ):
+      self._compile_code("""
+class BadCustomShapedOp(clover.Verifier, test.CustomShapedOp):
+  def verify(self):
+    assert self.x.type.layout == 0, 'only shape/element_type allowed'
+""")
+
+  def test_type_meta_isinstance_does_not_cross_int_signedness(self):
+    """`isinstance(dt, si32)` on `dt = v.type` leaves signless `i32` intact."""
+    self._register_value_op()
+    self._compile_code("""
+class CheckI32Op(clover.Verifier, test.ValueOp):
+  def verify(self):
+    dt = self.i32_val.type
+    assert isinstance(dt, si32), 'must not narrow i32 to si32'
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    self.assertEmpty(self.converter.node_narrowings)
+
+  def test_value_type_annotation_and_struct_coercion(self):
+    """Tests `value[T]` annotations and `value[tensor] -> value[shaped]`."""
+    self._compile_code("""
+def shaped_rank(s: value[shaped]) -> int:
+  assert s.type.shape is not None, 'must be ranked'
+  return len(s.type.shape)
+
+def tensor_rank(t: value[tensor]) -> int:
+  return shaped_rank(t)
+
+def accept_any(v: value[Any]) -> bool:
+  return isinstance(v.type, tensor)
+
+def pass_tensor_to_any(t: value[tensor]) -> bool:
+  return accept_any(t)
+
+def check_cond(c: value[bool]) -> bool:
+  return isinstance(c.type, bool)
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    module_ir = str(self.mlir_module)
+    self.assertIn(
+        '(!clover.value<!clover.typeref<tensor>>) ->'
+        ' !clover.value<!clover.typeref<shaped>>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<!clover.typeref<tensor>>) ->'
+        ' !clover.value<!clover.clover_type<ANY>>',
+        module_ir,
+    )
+    self.assertIn('(!clover.value<i1>) -> i1', module_ir)
+
+  def test_value_type_assign_and_ann_assign_coercion(self):
+    """Coerces scalar/struct `ValueType` and optional targets on assignment."""
+    self._register_value_op()
+    self._compile_code("""
+class CoerceScalarAssignOp(clover.Verifier, test.ValueOp):
+  def verify(self):
+    y = self.lhs
+    assert isinstance(y.type, bool), 'must be bool'
+    x: value[bool] = self.cond
+    x = y
+    items = [x, self.cond]
+    assert len(items) == 2, 'two bool values'
+
+def struct_assign_and_ann_assign(
+    s: value[shaped],
+    opt_s: optional[value[shaped]],
+    t: value[tensor],
+) -> int:
+  s = t
+  opt_s = t
+  as_shaped: value[shaped] = t
+  both = [as_shaped, s]
+  return len(both)
+
+def preserve_same_struct_narrowing(
+    s: value[shaped], t: value[shaped]
+) -> int:
+  assert t.type.shape is not None, 'ranked'
+  s = t
+  return len(s.type.shape)
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    module_ir = str(self.mlir_module)
+    self.assertIn(
+        '(!clover.value<!clover.runtime_type>) -> !clover.value<i1>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<!clover.typeref<tensor>>) ->'
+        ' !clover.value<!clover.typeref<shaped>>',
+        module_ir,
+    )
+
+    # Reassigning a narrowed `value[shaped]` to a fresh `value[tensor]` must
+    # widen stale shape narrowings rather than keeping them.
+    with self.assertRaisesRegex(
+        ValueError,
+        r'Function len requires matching operand types, but got optional<list<',
+    ):
+      self._compile_code("""
+def stale_narrowing(s: value[shaped], t: value[tensor]) -> int:
+  assert s.type.shape is not None, 'ranked'
+  s = t
+  return len(s.type.shape)
+""")
+
+  def test_value_type_wildcard_scalar_casting_and_conditional_assign(self):
+    self._compile_code("""
+def take_wild_int(x: value[int]) -> bool:
+  return isinstance(x.type, int)
+
+def take_wild_cplx(c: value[complex]) -> bool:
+  return isinstance(c.type, complex)
+
+def forward_i32(x: value[i32], v: value[int], flag: bool) -> bool:
+  if flag:
+    v = x
+  return take_wild_int(v)
+
+def forward_f16(x: value[f16], v: value[float], flag: bool) -> bool:
+  if flag:
+    v = x
+  return isinstance(v.type, float)
+
+def forward_cplx(
+    x: value[complex[f16]], v: value[complex], flag: bool
+) -> bool:
+  if flag:
+    v = x
+  return take_wild_cplx(v)
+
+def return_i32_as_wild_int(v: value[i32]) -> value[int]:
+  return v
+
+def return_i1_as_wild_int(v: value[i1]) -> value[int]:
+  return v
+
+def assign_and_opt_wild_int(
+    v: value[int], opt_v: optional[value[int]], x_i32: value[i32]
+) -> int:
+  v = x_i32
+  opt_v = x_i32
+  ann_v: value[int] = x_i32
+  both = [ann_v, opt_v]
+  return len(both)
+
+def narrow_wild_int(v: value[int]) -> value[i32]:
+  assert isinstance(v.type, i32), 'i32'
+  return v
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    module_ir = str(self.mlir_module)
+    self.assertIn(
+        '(!clover.value<i32>) -> !clover.value<!clover.clover_type<ANY>>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<f16>) -> !clover.value<!clover.clover_type<ANY>>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<complex<f16>>) ->'
+        ' !clover.value<!clover.clover_type<ANY>>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<i1>) -> !clover.value<!clover.clover_type<ANY>>',
+        module_ir,
+    )
+    self.assertIn(
+        '(!clover.value<!clover.clover_type<ANY>>) -> !clover.value<i32>',
+        module_ir,
+    )
+
+    with self.assertRaisesRegex(ValueError, r'single type argument'):
+      self._compile_code("""
+def bad_tuple(v: value[int, float]) -> None:
+  pass
+""")
+    with self.assertRaisesRegex(ValueError, r'single type argument'):
+      self._compile_code("""
+def bad_slice(v: value[1:2]) -> None:
+  pass
+""")
+
+  def test_bare_struct_reassignment_clears_stale_narrowing(self):
+    """Bare struct reassignment clears stale narrowing (`is_value_target`)."""
+    bare_s_op = types_mod.StructType(
+        'BareAssignOp',
+        {
+            's': self.root_scope.get_type('shaped'),
+            't': self.root_scope.get_type('tensor'),
+        },
+    )
+    self.root_scope.add_type('BareAssignOp', bare_s_op)
+    self.root_scope.add_symbol(
+        'BareAssignOp',
+        scope_mod.ResolvedNode(
+            value=None, type=types_mod.TypeMetaType(bare_s_op)
+        ),
+    )
+    with self.assertRaisesRegex(
+        ValueError,
+        r'Function len requires matching operand types, but got optional<list<',
+    ):
+      self._compile_code("""
+def bare_stale_narrowing(op: BareAssignOp) -> int:
+  s = op.s
+  assert s.shape is not None, 'ranked'
+  s = op.t
+  return len(s.shape)
+""")
+
+  def test_value_type_container_mismatches_rejected(self):
+    """Rejects wildcard/`Any` container mismatches in return, assign, call."""
+    with self.assertRaisesRegex(ValueError, r'expected return type'):
+      self._compile_code("""
+def bad_ret(x: optional[value[i32]]) -> optional[value[int]]:
+  return x
+""")
+    with self.assertRaisesRegex(ValueError, r'Type mismatch in assignment'):
+      self._compile_code("""
+def bad_assign(x: optional[value[tensor]]) -> bool:
+  o: optional[value[Any]] = x
+  return o is not None
+""")
+    with self.assertRaisesRegex(
+        ValueError, r'requires matching operand types'
+    ):
+      self._compile_code("""
+def take_any_list(xs: list[value[Any]]) -> int:
+  return len(xs)
+
+def bad_call(x: value[tensor], y: value[tensor]) -> int:
+  return take_any_list([x, y])
+""")
+
+  def test_value_type_nested_container_annotations_and_loop_carry(self):
+    """Parses nested `value[T]` with shadowed `value` and loop-carried ints."""
+    self._compile_code("""
+def nested_ann(
+    value: list[int],
+    xs: list[value[tensor]],
+    opt: optional[value[shaped]],
+) -> int:
+  return len(xs) + value[0] if opt is not None else len(xs)
+
+def loop_carry_wild_int(v: value[i1], acc: value[int], n: int) -> value[int]:
+  for _ in range(n):
+    acc = v
+  return acc
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
 
 if __name__ == '__main__':
   absltest.main()

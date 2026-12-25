@@ -21,6 +21,8 @@ filegroup(
     name = "stdlib",
     srcs = [
         "broadcast.clover",
+        "legacy/broadcast.clover",
+        "legacy/stdlib.clover",
         "stdlib.clover",
     ],
 )
@@ -28,6 +30,8 @@ filegroup(
 exports_files(
     [
         "broadcast.clover",
+        "legacy/broadcast.clover",
+        "legacy/stdlib.clover",
         "stdlib.clover",
     ],
     visibility = ["//clover:__subpackages__"],

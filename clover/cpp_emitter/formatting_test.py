@@ -226,19 +226,42 @@ class FormattingTest(absltest.TestCase):
 
   def test_format_op_mismatched_pieces_raises(self):
     """clover.format with len(fmt_pieces) != len(args) + 1 raises ValueError."""
-    mod = ir.Module.parse(
-        """
-        module attributes {clover.cpp_namespace = "mlir::test"} {
-          func.func @helper(%x: si64) -> !clover.string {
-            %msg = "clover.format"(%x) {fmt_pieces = ["only_one_piece"]} : (si64) -> !clover.string
-            return %msg : !clover.string
+    with self.assertRaises(ir.MLIRError):
+      ir.Module.parse(
+          """
+          module attributes {clover.cpp_namespace = "mlir::test"} {
+            func.func @helper(%x: si64) -> !clover.string {
+              %msg = "clover.format"(%x) {fmt_pieces = ["only_one_piece"]} : (si64) -> !clover.string
+              return %msg : !clover.string
+            }
           }
-        }
-        """,
-        self.ctx,
+          """,
+          self.ctx,
+      )
+
+    # Also verify `build_format_stream`'s defensive check on unverified IR.
+    mod = ir.Module.create()
+    mod.operation.attributes['clover.cpp_namespace'] = ir.StringAttr.get(
+        'mlir::test'
     )
-    func_op = mod.body.operations[0]
-    fmt_op = func_op.regions[0].blocks[0].operations[0].operation
+    si64_t = ir.IntegerType.get_signed(64)
+    str_t = ir.Type.parse('!clover.string')
+    with ir.InsertionPoint(mod.body):
+      helper = func.FuncOp('helper', ir.FunctionType.get([si64_t], [str_t]))
+      block = helper.add_entry_block()
+      with ir.InsertionPoint(block):
+        fmt_op = ir.Operation.create(
+            'clover.format',
+            results=[str_t],
+            operands=[block.arguments[0]],
+            attributes={
+                'fmt_pieces': ir.ArrayAttr.get(
+                    [ir.StringAttr.get('only_one_piece')]
+                )
+            },
+        )
+        func.ReturnOp([fmt_op.result])
+
     emitter = cpp_emitter_lib.CppEmitter(
         mod, dialect_to_namespace={}, default_namespace='mlir::test'
     )

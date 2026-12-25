@@ -16,46 +16,46 @@
 import clover
 
 
-def is_ranked_shaped(s: shaped) -> bool:
-  return s.shape is not None
+def is_ranked_shaped(s: value[shaped]) -> bool:
+  return s.type.shape is not None
 
 
-def as_shaped(t: tensor) -> shaped:
+def as_shaped(t: value[tensor]) -> value[shaped]:
   return t
 
 
-def verify_tensor_only_f32(t: tensor) -> None:
-  assert t.element_type == f32, 'plain tensor must have f32 element type'
+def verify_tensor_only_f32(t: value[tensor]) -> None:
+  assert t.type.element_type == f32, 'plain tensor must have f32 element type'
 
 
-def verify_shaped_pair(inp: shaped, out: shaped) -> None:
-  assert isinstance(inp, tensor) == isinstance(out, tensor), (
+def verify_shaped_pair(inp: value[shaped], out: value[shaped]) -> None:
+  assert isinstance(inp.type, tensor) == isinstance(out.type, tensor), (
       'input and output must both be plain tensors or both be non-tensor shaped'
   )
-  assert inp.element_type == out.element_type, (
+  assert inp.type.element_type == out.type.element_type, (
       'input and output element types must match'
   )
   if is_ranked_shaped(inp) and is_ranked_shaped(out):
-    assert len(inp.shape) == len(out.shape), (
-        f'output rank ({len(out.shape)}) must equal input rank'
-        f' ({len(inp.shape)})'
+    assert len(inp.type.shape) == len(out.type.shape), (
+        f'output rank ({len(out.type.shape)}) must equal input rank'
+        f' ({len(inp.type.shape)})'
     )
-    for d in range(len(inp.shape)):
-      assert clover.dims_compatible(inp.shape[d], out.shape[d]), (
-          f'dimension {d} mismatch: {out.shape[d]} vs {inp.shape[d]}'
+    for d in range(len(inp.type.shape)):
+      assert clover.dims_compatible(inp.type.shape[d], out.type.shape[d]), (
+          f'dimension {d} mismatch: {out.type.shape[d]} vs {inp.type.shape[d]}'
       )
-    if isinstance(inp, tensor):
+    if isinstance(inp.type, tensor):
       verify_tensor_only_f32(inp)
 
 
 class ShapedPairOp(clover.Verifier, test.ShapedPairOp):
 
   def verify(self):
-    assert isinstance(self.input, shaped), 'input must be a shaped type'
-    assert isinstance(self.output, shaped), 'output must be a shaped type'
+    assert isinstance(self.input.type, shaped), 'input must be a shaped type'
+    assert isinstance(self.output.type, shaped), 'output must be a shaped type'
     verify_shaped_pair(self.input, self.output)
-    if self.opt_extra is not None and isinstance(self.opt_extra, shaped):
-      assert self.opt_extra.element_type == self.input.element_type, (
+    if self.opt_extra is not None and isinstance(self.opt_extra.type, shaped):
+      assert self.opt_extra.type.element_type == self.input.type.element_type, (
           'opt_extra element type must match input'
       )
 
@@ -64,15 +64,15 @@ class ShapedVariadicOp(clover.Verifier, test.ShapedVariadicOp):
 
   def verify(self):
     assert len(self.inputs) >= 1, 'requires at least one input'
-    out_shaped: shaped = self.output
+    out_shaped: value[shaped] = self.output
     out_as_shaped = as_shaped(self.output)
     assert out_shaped.type == out_as_shaped.type, 'upcast preserves MLIR type'
     for v in self.inputs:
-      assert isinstance(v, shaped), 'variadic input must be shaped'
-      assert v.element_type == out_shaped.element_type, (
+      assert isinstance(v.type, shaped), 'variadic input must be shaped'
+      assert v.type.element_type == out_shaped.type.element_type, (
           'variadic input element type must match output'
       )
       if clover.is_ranked(v) and clover.is_ranked(self.output):
-        assert len(v.shape) == len(self.output.shape), (
+        assert len(v.type.shape) == len(self.output.type.shape), (
             'variadic input rank must match output rank'
         )

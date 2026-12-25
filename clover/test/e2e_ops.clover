@@ -77,60 +77,64 @@ class BroadcastOp(clover.Verifier, test.BroadcastOp):
     elif self.mode == 1:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert (
-          self.lhs.shape is not None and self.rhs.shape is not None
+          self.lhs.type.shape is not None and self.rhs.type.shape is not None
       ), 'operands must be ranked'
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert broadcast.shapes_compatible(
-          self.lhs.shape, self.rhs.shape
+          self.lhs.type.shape, self.rhs.type.shape
       ), 'shapes are not broadcast-compatible'
     elif self.mode == 2:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert (
-          self.lhs.shape is not None
-          and self.rhs.shape is not None
-          and self.output.shape is not None
+          self.lhs.type.shape is not None
+          and self.rhs.type.shape is not None
+          and self.output.type.shape is not None
       ), 'operands and output must be ranked'
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert broadcast.shapes_output_compatible(
-          self.lhs.shape, self.rhs.shape, self.output.shape
+          self.lhs.type.shape, self.rhs.type.shape, self.output.type.shape
       ), 'output shape is not broadcast-compatible'
     elif self.mode == 3:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert (
-          self.lhs.shape is not None and self.rhs.shape is not None
+          self.lhs.type.shape is not None and self.rhs.type.shape is not None
       ), 'operands must be ranked'
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert broadcast.shapes_statically_compatible(
-          self.lhs.shape, self.rhs.shape
+          self.lhs.type.shape, self.rhs.type.shape
       ), 'shapes are not statically broadcastable'
     elif self.mode == 4:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert (
-          self.lhs.shape is not None
-          and self.rhs.shape is not None
-          and self.output.shape is not None
+          self.lhs.type.shape is not None
+          and self.rhs.type.shape is not None
+          and self.output.type.shape is not None
       ), 'operands and output must be ranked'
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert broadcast.shapes_compatible(
-          self.lhs.shape, self.rhs.shape
+          self.lhs.type.shape, self.rhs.type.shape
       ), 'shapes are not broadcast-compatible'
       expected_rank = (
-          len(self.lhs.shape)
-          if len(self.lhs.shape) > len(self.rhs.shape)
-          else len(self.rhs.shape)
+          len(self.lhs.type.shape)
+          if len(self.lhs.type.shape) > len(self.rhs.type.shape)
+          else len(self.rhs.type.shape)
       )
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert (
-          len(self.output.shape) == expected_rank
+          len(self.output.type.shape) == expected_rank
       ), 'output rank mismatch'
-      for i in range(len(self.output.shape)):
+      for i in range(len(self.output.type.shape)):
         inferred_dim = broadcast.right_aligned_dim(
-            self.lhs.shape, self.rhs.shape, len(self.output.shape), i
+            self.lhs.type.shape,
+            self.rhs.type.shape,
+            len(self.output.type.shape),
+            i,
         )
         # clover: stricter-than-upstream(FINDINGS_TEST #1)
-        assert (
-            self.output.shape[i] == inferred_dim
-        ), f'broadcast dim {i} mismatch: got {self.output.shape[i]}, expected {inferred_dim}'
+        assert self.output.type.shape[i] == inferred_dim, (
+            f'broadcast dim {i} mismatch: got {self.output.type.shape[i]},'
+            f' expected {inferred_dim}'
+        )
 
 
 class ConstantOp(clover.Verifier, test.ConstantOp):
@@ -140,7 +144,7 @@ class ConstantOp(clover.Verifier, test.ConstantOp):
   def verify(self):
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert (
-        self.input.element_type in self.ALLOWED_INPUT_TYPES
+        self.input.type.element_type in self.ALLOWED_INPUT_TYPES
     ), 'unsupported input element type'
     strides = clover.constant_ints(self.strides)
     if strides is not None:
@@ -150,21 +154,35 @@ class ConstantOp(clover.Verifier, test.ConstantOp):
         # clover: stricter-than-upstream(FINDINGS_TEST #1)
         assert s != INT32_MIN, 'strides must not be INT32_MIN'
       num_strides = len(strides)
-      if self.input.shape is None or len(self.input.shape) <= 1:
+      if self.input.type.shape is None or len(self.input.type.shape) <= 1:
         # clover: stricter-than-upstream(FINDINGS_TEST #1)
         assert (
             num_strides == self.EXPECTED_STRIDES
         ), f'expected {self.EXPECTED_STRIDES} strides, got {num_strides}'
-      elif clover.is_ranked(self.input) and len(self.input.shape) > 1:
+      elif clover.is_ranked(self.input) and len(self.input.type.shape) > 1:
         # clover: stricter-than-upstream(FINDINGS_TEST #1)
         assert (
-            num_strides == len(self.input.shape)
-        ), f'expected {len(self.input.shape)} strides, got {num_strides}'
+            num_strides == len(self.input.type.shape)
+        ), f'expected {len(self.input.type.shape)} strides, got {num_strides}'
         for i in range(num_strides):
           # clover: stricter-than-upstream(FINDINGS_TEST #1)
-          assert (
-              strides[i] == self.input.shape[i]
-          ), f'stride {i} mismatch: got {strides[i]}, expected {self.input.shape[i]}'
+          assert strides[i] == self.input.type.shape[i], (
+              f'stride {i} mismatch: got {strides[i]}, expected'
+              f' {self.input.type.shape[i]}'
+          )
+
+
+class ConstantIntOp(clover.Verifier, test.ConstantIntOp):
+
+  def verify(self):
+    val = clover.constant_int(self.value)
+    if val is not None:
+      # clover: stricter-than-upstream(FINDINGS_TEST #1)
+      assert val != 0, 'constant value must be non-zero'
+      # clover: stricter-than-upstream(FINDINGS_TEST #1)
+      assert val > 0, f'constant value must be positive, got {val}'
+      # clover: stricter-than-upstream(FINDINGS_TEST #1)
+      assert val < 100, f'constant value must be < 100, got {val}'
 
 
 class ElementsOp(clover.Verifier, test.ElementsOp):
@@ -218,11 +236,12 @@ class OptionalOp(clover.Verifier, test.OptionalOp):
     if self.mask is not None:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert (
-          self.mask.element_type == self.input.element_type
+          self.mask.type.element_type == self.input.type.element_type
       ), 'mask element type must match input'
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert (
-        self.aux is None or self.aux.element_type == self.output.element_type
+        self.aux is None
+        or self.aux.type.element_type == self.output.type.element_type
     ), 'aux element type must match output'
 
 
@@ -231,21 +250,21 @@ class PadOp(clover.Verifier, test.PadOp):
   def verify(self):
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert (
-        self.input.shape is not None
-        and self.paddings.shape is not None
-        and self.output.shape is not None
+        self.input.type.shape is not None
+        and self.paddings.type.shape is not None
+        and self.output.type.shape is not None
     ), 'operands must be ranked'
-    rank = len(self.input.shape)
+    rank = len(self.input.type.shape)
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
-    assert len(self.paddings.shape) == 2, 'paddings must be 2D'
-    # clover: stricter-than-upstream(FINDINGS_TEST #1)
-    assert (
-        self.paddings.shape[0] == rank and self.paddings.shape[1] == 2
-    ), f'paddings shape must be [{rank}, 2], got {self.paddings.shape}'
+    assert len(self.paddings.type.shape) == 2, 'paddings must be 2D'
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert (
-        len(self.output.shape) == rank
-    ), f'output rank {len(self.output.shape)} must match input rank {rank}'
+        self.paddings.type.shape[0] == rank and self.paddings.type.shape[1] == 2
+    ), f'paddings shape must be [{rank}, 2], got {self.paddings.type.shape}'
+    # clover: stricter-than-upstream(FINDINGS_TEST #1)
+    assert (
+        len(self.output.type.shape) == rank
+    ), f'output rank {len(self.output.type.shape)} must match input rank {rank}'
     pads = clover.constant_ints(self.paddings)
     if pads is not None:
       for i in range(rank):
@@ -255,12 +274,12 @@ class PadOp(clover.Verifier, test.PadOp):
         assert (
             before >= 0 and after >= 0
         ), f'padding values must be non-negative, got [{before}, {after}] at dim {i}'
-        if not clover.is_dynamic_dim(self.input.shape[i]):
-          expected = self.input.shape[i] + before + after
+        if not clover.is_dynamic_dim(self.input.type.shape[i]):
+          expected = self.input.type.shape[i] + before + after
           # clover: stricter-than-upstream(FINDINGS_TEST #1)
-          assert self.output.shape[i] == expected, (
-              f'output dim {i} mismatch: got {self.output.shape[i]}, expected'
-              f' {expected}'
+          assert self.output.type.shape[i] == expected, (
+              f'output dim {i} mismatch: got {self.output.type.shape[i]},'
+              f' expected {expected}'
           )
 
 
@@ -278,10 +297,10 @@ class SelectOp(clover.Verifier, test.SelectOp):
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert n == 0, f'mode must be non-positive, got n={n}'
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
-    assert self.input.shape is not None, 'input must be ranked'
+    assert self.input.type.shape is not None, 'input must be ranked'
     last_big = -1
-    for i in range(len(self.input.shape)):
-      if self.input.shape[i] > 4:
+    for i in range(len(self.input.type.shape)):
+      if self.input.type.shape[i] > 4:
         last_big = i
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert last_big == -1, f'dim {last_big} exceeds 4'
@@ -292,12 +311,12 @@ class ShapeOp(clover.Verifier, test.ShapeOp):
   def verify(self):
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert (
-        self.input.shape is not None and self.output.shape is not None
+        self.input.type.shape is not None and self.output.type.shape is not None
     ), 'operands must be ranked'
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert e2e_helpers.shapes_match(self.input, self.output), (
         f'result type {self.output.type} mismatches from the inferred shape'
-        f' {self.input.shape}'
+        f' {self.input.type.shape}'
     )
 
 
@@ -306,16 +325,18 @@ class SliceShapeOp(clover.Verifier, test.SliceShapeOp):
   def verify(self):
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert (
-        self.input.shape is not None and self.output.shape is not None
+        self.input.type.shape is not None and self.output.type.shape is not None
     ), 'operands must be ranked'
     axis = self.axis
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
-    assert axis < len(self.input.shape), 'axis out of range'
+    assert axis < len(self.input.type.shape), 'axis out of range'
     inferred = (
-        self.input.shape[:axis] + [self.size] + self.input.shape[axis + 1 :]
+        self.input.type.shape[:axis]
+        + [self.size]
+        + self.input.type.shape[axis + 1 :]
     )
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
-    assert self.output.shape == inferred, (
+    assert self.output.type.shape == inferred, (
         f'result type {self.output.type} mismatches from the inferred shape'
         f' {inferred}'
     )
@@ -345,16 +366,16 @@ class TypedGettersOp(clover.Verifier, test.TypedGettersOp):
   def verify(self):
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert self.axis >= 0, 'axis must be non-negative'
-    assert self.ranked.shape is not None, 'ranked must be ranked'
+    assert self.ranked.type.shape is not None, 'ranked must be ranked'
     assert e2e_helpers.is_ranked_1d(self.ranked), 'ranked must be 1D'
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
-    assert self.tensor.shape is not None, 'tensor must be ranked'
+    assert self.tensor.type.shape is not None, 'tensor must be ranked'
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert e2e_helpers.has_min_rank(
         self.tensor, 1
     ), 'tensor must have rank >= 1'
     if self.opt_ranked is not None:
-      assert self.opt_ranked.shape is not None, 'opt_ranked must be ranked'
+      assert self.opt_ranked.type.shape is not None, 'opt_ranked must be ranked'
       assert e2e_helpers.is_ranked_1d(self.opt_ranked), 'opt_ranked must be 1D'
     for v in self.variadic_tensors:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
@@ -363,7 +384,7 @@ class TypedGettersOp(clover.Verifier, test.TypedGettersOp):
       assert e2e_helpers.has_min_rank(
           v, 1
       ), 'variadic tensor must have rank >= 1'
-    assert self.output.shape is not None, 'output must be ranked'
+    assert self.output.type.shape is not None, 'output must be ranked'
     assert e2e_helpers.is_ranked_1d(self.output), 'output must be 1D'
 
 
@@ -380,7 +401,7 @@ class VariadicOp(clover.Verifier, test.VariadicOp):
     assert len(self.values) >= 1, 'requires at least one value'
     for v in self.values:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
-      assert v.shape is not None, 'values must be ranked'
+      assert v.type.shape is not None, 'values must be ranked'
     num_values = len(self.values)
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert (
@@ -389,7 +410,8 @@ class VariadicOp(clover.Verifier, test.VariadicOp):
     if self.axis < num_values:
       # clover: stricter-than-upstream(FINDINGS_TEST #1)
       assert (
-          self.values[self.axis].element_type == self.output.element_type
+          self.values[self.axis].type.element_type
+          == self.output.type.element_type
       ), 'element type mismatch'
     # clover: stricter-than-upstream(FINDINGS_TEST #1)
     assert len(self.extras) <= num_values, 'too many extras'

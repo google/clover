@@ -21,10 +21,12 @@ import ast
 from collections.abc import Callable, Mapping, Sequence
 import json
 import os
+import re
 from typing import Any, cast, override
 
 from absl import logging
 from clover import clover_attrs
+from clover import clover_dialect
 from clover import clover_ops
 from clover import symbols
 from clover import types as types_mod
@@ -85,6 +87,25 @@ _UNSUPPORTED_BITWISE_OPS: dict[type[ast.operator], str] = {
     ast.LShift: '<<',
     ast.RShift: '>>',
 }
+
+# Bitwise binary operators accepted by the frontend. They apply to integer and
+# `bool` operands only. `bool` operands accept nothing else, because Clover
+# lowers `bool` to `i1`, where Python's `True + True == 2` cannot be
+# represented.
+_BITWISE_BINOPS: frozenset[clover_attrs.BinOpKind] = frozenset({
+    clover_attrs.BinOpKind.BITAND,
+    clover_attrs.BinOpKind.BITOR,
+    clover_attrs.BinOpKind.BITXOR,
+})
+
+# Operand types `clover.binop` accepts (`Clover_BinOpType` plus `i1`).
+_BINOP_OPERAND_TYPES: tuple[type[types_mod.Type], ...] = (
+    types_mod.BoolType,
+    types_mod.FloatType,
+    types_mod.IntegerType,
+    types_mod.ListType,
+    types_mod.StringType,
+)
 
 
 class CloverConverter(ast.NodeVisitor):
@@ -457,6 +478,13 @@ class CloverConverter(ast.NodeVisitor):
           )
         if expected_type is not None:
           type_matches = expected_type.describes(value_type)
+          unwrapped_optional_target = False
+          if (
+              not type_matches
+              and isinstance(expected_type, types_mod.TypeMetaType)
+              and isinstance(value_type, types_mod.TypeMetaType)
+          ):
+            type_matches = True
           if (
               not type_matches
               and isinstance(expected_type, types_mod.OptionalType)
@@ -465,11 +493,24 @@ class CloverConverter(ast.NodeVisitor):
             type_matches = expected_type.inner_type.concretize().describes(
                 value_type
             )
+            unwrapped_optional_target = type_matches
           if not type_matches:
             raise ValueError(
                 f'Type mismatch in assignment: expected {expected_type}, but'
                 f' got {value_type} @ {self._get_location(node)}'
             )
+          if unwrapped_optional_target and isinstance(
+              expected_type, types_mod.OptionalType
+          ):
+            assign_target = expected_type.inner_type
+          else:
+            assign_target = expected_type
+          functions.reject_value_to_bare_any(
+              assign_target,
+              value_type,
+              f'Assignment to `{target.id}`',
+              self._get_location(node),
+          )
       if value is None:
         raise ValueError(
             f'Cannot assign {type(node.value).__name__} without an SSA'
@@ -477,38 +518,55 @@ class CloverConverter(ast.NodeVisitor):
             f' {self._get_location(node.value)}'
         )
       if expected_type is not None:
-        assigning_struct_to_optional = (
+        if (
             isinstance(expected_type, types_mod.OptionalType)
             and not isinstance(value_type, types_mod.OptionalType)
             and not rhs_is_none
-            and isinstance(expected_type.inner_type, types_mod.StructType)
+        ):
+          eff_expected = expected_type.inner_type
+        else:
+          eff_expected = expected_type
+        is_value_target = isinstance(eff_expected, types_mod.ValueType)
+        inner_expected = (
+            eff_expected.inner_type if is_value_target else eff_expected
         )
-        target_struct: types_mod.StructType | None = None
-        if isinstance(expected_type, types_mod.StructType):
-          target_struct = expected_type
-        elif assigning_struct_to_optional:
-          target_struct = cast(
-              types_mod.StructType,
-              cast(types_mod.OptionalType, expected_type).inner_type,
-          )
-        if target_struct is not None:
-          value = value_resolver.coerce_struct_value(
+        target_struct = (
+            inner_expected
+            if isinstance(inner_expected, types_mod.StructType)
+            else None
+        )
+        if target_struct is not None or is_value_target:
+          coerced_value = value_resolver.coerce_struct_value(
               value,
-              target_struct,
+              eff_expected,
               self.scope,
               self._get_location(node),
               narrowed_type=value_type,
           )
+          if target_struct is None:
+            value_type = eff_expected
+          value = coerced_value
+        if target_struct is not None:
+          inner_value_type = (
+              value_type.inner_type
+              if isinstance(value_type, types_mod.ValueType)
+              else value_type
+          )
           if (
-              not isinstance(value_type, types_mod.StructType)
-              or value_type.mnemonic() != target_struct.mnemonic()
+              not isinstance(inner_value_type, types_mod.StructType)
+              or inner_value_type.mnemonic() != target_struct.mnemonic()
           ):
             # Widen to the un-narrowed target struct so stale member narrowings
             # from the previous binding of `target.id` never leak onto the RHS.
-            value_type = (
+            widened_struct = (
                 self.scope.get_type(target_struct.mnemonic())
                 if self.scope.has_type(target_struct.mnemonic())
                 else target_struct
+            )
+            value_type = (
+                types_mod.ValueType(widened_struct)
+                if is_value_target
+                else widened_struct
             )
       self._bind_symbol(
           target.id,
@@ -561,6 +619,12 @@ class CloverConverter(ast.NodeVisitor):
             f'Type mismatch in assignment: expected {expected_type}, but got'
             f' {value_type} @ {self._get_location(node)}'
         )
+      functions.reject_value_to_bare_any(
+          expected_type,
+          value_type,
+          f'Assignment to `{node.target.id}`',
+          self._get_location(node),
+      )
 
     assert value is not None, (
         f'Expected SSA value for node: {ast.dump(node.value)} @'
@@ -570,7 +634,7 @@ class CloverConverter(ast.NodeVisitor):
       value, expected_type = value_resolver.widen_integer_to_default(
           cast(ir.Value, value), expected_type, self._get_location(node)
       )
-    elif isinstance(expected_type, types_mod.StructType):
+    elif isinstance(expected_type, (types_mod.StructType, types_mod.ValueType)):
       value = value_resolver.coerce_struct_value(
           cast(ir.Value, value),
           expected_type,
@@ -600,11 +664,9 @@ class CloverConverter(ast.NodeVisitor):
     # rather than some downstream type mismatch.
     if (bitwise_op := _UNSUPPORTED_BITWISE_OPS.get(type(node.op))) is not None:
       raise ValueError(
-          f'Bitwise operator {bitwise_op} is not supported: the Z3 backend has'
-          ' no bitwise lowering, so accepting it here would silently produce a'
-          ' verifier that compiles to C++ but not to Z3. See'
-          ' docs/LIMITATIONS.md @'
-          f' {self._get_location(node)}'
+          f'Bitwise operator {bitwise_op} is not supported due to divergent'
+          ' cross-backend overflow/UB semantics between Python, C++, and Z3.'
+          f' See docs/LIMITATIONS.md @ {self._get_location(node)}'
       )
 
     # `**` is unrolled into `MUL` chains; see `unroll.emit_pow`.
@@ -637,12 +699,20 @@ class CloverConverter(ast.NodeVisitor):
 
     op = _BINOP_MAP.get(type(node.op))
     if op is None:
-      raise ValueError(f'Unsupported binary operator: {type(node.op)}')
+      raise ValueError(
+          f'Unsupported binary operator: {type(node.op).__name__} @'
+          f' {self._get_location(node)}'
+      )
 
     if lhs_type != rhs_type:
       raise ValueError(
           f'Binary operator {op.name} requires matching operand types, '
           f'but got {lhs_type} and {rhs_type} @ {self._get_location(node)}'
+      )
+    if not isinstance(lhs_type, _BINOP_OPERAND_TYPES):
+      raise ValueError(
+          f'Binary operator {op.name} is not supported on {lhs_type} operands'
+          f' @ {self._get_location(node)}'
       )
     if (
         isinstance(lhs_type, types_mod.ListType)
@@ -651,6 +721,27 @@ class CloverConverter(ast.NodeVisitor):
       raise ValueError(
           f'Binary operator {op.name} is not supported on lists; only `+`'
           f' (concatenation) is @ {self._get_location(node)}'
+      )
+    if (
+        isinstance(lhs_type, types_mod.StringType)
+        and op != clover_attrs.BinOpKind.ADD
+    ):
+      raise ValueError(
+          f'Binary operator {op.name} is not supported on strings; only `+`'
+          f' (concatenation) is @ {self._get_location(node)}'
+      )
+    if (
+        isinstance(lhs_type, types_mod.BoolType)
+        and op not in _BITWISE_BINOPS
+    ):
+      raise ValueError(
+          f'Binary operator {op.name} is not supported on bool operands; only'
+          f' `&`, `|`, and `^` are @ {self._get_location(node)}'
+      )
+    if isinstance(lhs_type, types_mod.FloatType) and op in _BITWISE_BINOPS:
+      raise ValueError(
+          f'Bitwise operator {op.name} is not supported on float operands @'
+          f' {self._get_location(node)}'
       )
 
     assert lhs is not None and rhs is not None
@@ -715,14 +806,14 @@ class CloverConverter(ast.NodeVisitor):
     current_lhs_val = cast(ir.Value, resolved_lhs.value)
     current_lhs_type = resolved_lhs.type
     for i, (op, comparator) in enumerate(zip(node.ops, node.comparators)):
+      prev_expr = node.left if i == 0 else node.comparators[i - 1]
       if isinstance(op, (ast.In, ast.NotIn)):
         is_not_in = isinstance(op, ast.NotIn)
-        lhs_expr = node.left if i == 0 else node.comparators[i - 1]
         results.append(
             sequences.handle_in_comparator(
                 self,
                 rhs_expr=comparator,
-                lhs_expr=lhs_expr,
+                lhs_expr=prev_expr,
                 lhs_val=current_lhs_val,
                 lhs_type=current_lhs_type,
                 is_not_in=is_not_in,
@@ -736,7 +827,10 @@ class CloverConverter(ast.NodeVisitor):
 
       pred = _COMPARE_PRED_MAP.get(type(op))
       if pred is None:
-        raise ValueError(f'Unsupported comparison operator: {type(op)}')
+        raise ValueError(
+            f'Unsupported comparison operator: {type(op).__name__} @'
+            f' {self._get_location(node)}'
+        )
 
       # Contextual literal coercion:
       # If LHS is concrete integer/type, attempt coercing comparator first.
@@ -748,7 +842,6 @@ class CloverConverter(ast.NodeVisitor):
         rhs_val = cast(ir.Value, resolved_comp.value)
         rhs_type = resolved_comp.type
         if current_lhs_type != rhs_type:
-          prev_expr = node.left if i == 0 else node.comparators[i - 1]
           coerced_lhs = self._coerce_constant(prev_expr, rhs_type)
           if coerced_lhs is not None:
             current_lhs_val, current_lhs_type = coerced_lhs
@@ -771,7 +864,40 @@ class CloverConverter(ast.NodeVisitor):
             f' add a type annotation @ {self._get_location(node)}'
         )
 
-      if not current_lhs_type.can_compare_with(rhs_type):
+      # Presence checks (`is None` / `is not None` / `== None` / `!= None`) on
+      # optionals never compare the inner payload, so allow them even when the
+      # inner type disallows direct comparison (e.g. `ValueType`).
+      comparing_optional_to_none = (
+          isinstance(current_lhs_type, types_mod.OptionalType)
+          and isinstance(rhs_type, types_mod.OptionalType)
+          and current_lhs_type == rhs_type
+          and pred in (clover_attrs.ComparePred.EQ, clover_attrs.ComparePred.NE)
+          and (
+              (
+                  isinstance(comparator, ast.Constant)
+                  and comparator.value is None
+              )
+              or (
+                  isinstance(prev_expr, ast.Constant)
+                  and prev_expr.value is None
+              )
+          )
+      )
+      if (
+          not comparing_optional_to_none
+          and not current_lhs_type.can_compare_with(rhs_type)
+      ):
+        lhs_unwrapped, _ = functions.unwrap_optionals(current_lhs_type)
+        rhs_unwrapped, _ = functions.unwrap_optionals(rhs_type)
+        if isinstance(lhs_unwrapped, types_mod.ValueType) or isinstance(
+            rhs_unwrapped, types_mod.ValueType
+        ):
+          raise ValueError(
+              f'Cannot compare SSA value types {current_lhs_type} and'
+              f' {rhs_type} directly with {pred}; compare their MLIR types via'
+              ' `.type` (or use `is None` / `is not None` for optional values)'
+              f' @ {self._get_location(node)}'
+          )
         raise ValueError(
             f'Comparison operator {pred} requires matching operand types, '
             f'but got {current_lhs_type} and {rhs_type} @'
@@ -879,10 +1005,9 @@ class CloverConverter(ast.NodeVisitor):
     )
 
     if module_path not in global_ctx.modules:
-      if import_chain in builtins.BUILTIN_MODULES:
-        file_path = utils.get_resource_filename(
-            builtins.BUILTIN_MODULES[import_chain]
-        )
+      builtin_mods = builtins.builtin_modules(self.ctx.wrap_ssa_values)
+      if import_chain in builtin_mods:
+        file_path = utils.get_resource_filename(builtin_mods[import_chain])
       else:
         candidates = self.ctx.module_map.get(import_chain, ())
         if candidates:
@@ -947,7 +1072,12 @@ class CloverConverter(ast.NodeVisitor):
       try:
         with open(file_path, 'r', encoding='utf-8') as f:
           imported_source_text = f.read()
-          module_ast = ast.parse(imported_source_text)
+          module_ast = ast.parse(imported_source_text, filename=file_path)
+        if self.ctx.source_files is not None:
+          self.ctx.source_files[file_path] = imported_source_text
+          self.ctx.source_files[
+              context_mod.normalize_source_path(file_path)
+          ] = imported_source_text
 
         new_scope = scope_mod.Scope(parent=self.ctx.root_scope)
         module_prefix = functions.module_symbol_prefix(module_path)
@@ -964,6 +1094,8 @@ class CloverConverter(ast.NodeVisitor):
             search_paths=self.ctx.search_paths,
             src_path=file_path,
             source_text=imported_source_text,
+            source_files=self.ctx.source_files,
+            wrap_ssa_values=self.ctx.wrap_ssa_values,
         )
         converter = CloverConverter(ctx=import_ctx)
         for idx, stmt in enumerate(module_ast.body):
@@ -1067,16 +1199,19 @@ class CloverConverter(ast.NodeVisitor):
       if isinstance(item, ast.Constant) and isinstance(item.value, str):
         pieces[-1] += item.value
       elif isinstance(item, ast.FormattedValue):
+        name_sym = None
+        if isinstance(item.value, ast.Name):
+          try:
+            name_sym = self.scope.get_symbol(item.value.id)
+          except ValueError:
+            name_sym = None
         if (
             isinstance(item.value, ast.Name)
-            and isinstance(
-                self.scope.get_symbol(item.value.id).type,
-                types_mod.TypeMetaType,
-            )
+            and name_sym is not None
+            and isinstance(name_sym.type, types_mod.TypeMetaType)
             and self.scope.is_module_scope(item.value.id)
         ):
-          sym = self.scope.get_symbol(item.value.id)
-          self._resolve_node(item.value, None, sym.type)
+          self._resolve_node(item.value, None, name_sym.type)
           resolved = self._get_resolved_node(item.value)
         elif (
             const_node := value_resolver.lookup_class_constant(
@@ -1142,7 +1277,15 @@ class CloverConverter(ast.NodeVisitor):
   def visit_Name(self, node: ast.Name):
     logging.vlog(2, f'visit_Name: {ast.dump(node)}')
 
-    resolved_node = self.scope.get_symbol(node.id)
+    try:
+      resolved_node = self.scope.get_symbol(node.id)
+    except ValueError as e:
+      suggestion = (
+          ''
+          if self._is_poisoned_symbol(node.id)
+          else self._suggest_symbol(node.id)
+      )
+      raise ValueError(f'{e}{suggestion} @ {self._get_location(node)}') from e
     value = resolved_node.value
 
     in_nested_scope = (
@@ -1279,6 +1422,29 @@ class CloverConverter(ast.NodeVisitor):
     resolved_operand = self._visit_node(node.operand)
     operand = cast(ir.Value, resolved_operand.value)
     operand_type = resolved_operand.type
+    if isinstance(node.op, ast.Not) and not isinstance(
+        operand_type, types_mod.BoolType
+    ):
+      raise ValueError(
+          f'Operator `not` requires a bool operand, but got {operand_type} @'
+          f' {self._get_location(node)}'
+      )
+    if isinstance(node.op, ast.USub):
+      if not isinstance(
+          operand_type, (types_mod.IntegerType, types_mod.FloatType)
+      ):
+        raise ValueError(
+            'Unary operator `-` requires an integer or float operand, but got'
+            f' {operand_type} @ {self._get_location(node)}'
+        )
+      if (
+          isinstance(operand_type, types_mod.IntegerType)
+          and operand_type.is_unsigned
+      ):
+        raise ValueError(
+            'Unary operator `-` is not supported on unsigned operand type'
+            f' {operand_type} @ {self._get_location(node)}'
+        )
     if isinstance(node.op, ast.Not):
       w_true, w_false = narrowing.get_narrowings(
           self.node_narrowings, node.operand
@@ -1302,10 +1468,40 @@ class CloverConverter(ast.NodeVisitor):
         operand_type,
     )
 
+  def _is_poisoned_symbol(self, name: str) -> bool:
+    """Returns True if `name` is bound in an enclosing scope with `poison_error`."""
+    curr: scope_mod.Scope | None = self.scope
+    while curr is not None:
+      if name in curr.symbol_table:
+        return curr.symbol_table[name].poison_error is not None
+      curr = curr.parent
+    return False
+
+  def _suggest_symbol(self, name: str) -> str:
+    """Returns a close-match hint string for an undefined symbol `name`."""
+    candidates: set[str] = set()
+    curr: scope_mod.Scope | None = self.scope
+    while curr is not None:
+      for sym_name, sym_node in curr.symbol_table.items():
+        if sym_node.poison_error is None:
+          candidates.add(sym_name)
+      curr = curr.parent
+    return ast_utils.format_close_matches(name, candidates)
+
   @override
   def generic_visit(self, node: ast.AST):
+    node_name = type(node).__name__
+    hints = {
+        'AugAssign': "use 'x = x <op> y' instead of augmented assignment",
+        'ListComp': (
+            "use a 'for' loop, or a generator expression inside all()/any()"
+        ),
+        'While': "use a bounded 'for ... in range(...)' loop instead",
+    }
+    hint = hints.get(node_name)
+    hint_suffix = f'; {hint}' if hint else ''
     raise ValueError(
-        f'Unsupported AST node: {type(node).__name__} @'
+        f'Unsupported AST node: {node_name}{hint_suffix} @'
         f' {self._get_location(node)}'
     )
 
@@ -1350,6 +1546,66 @@ def attach_source_snippets(
   mlir_module.operation.walk(attach)
 
 
+# Matches the innermost `"<file>":<line>:<col>` file location in a printed MLIR
+# location, such as `loc("<snippet>"("foo.clover":5:4))`.
+_FILE_LOC_RE = re.compile(r'"(?P<file>[^"]+)":(?P<line>\d+):(?P<col>\d+)')
+
+
+def _diagnostic_location_suffix(error: ir.MLIRError) -> str:
+  """Returns ` @ <file>:<line>:<col>` for the first located diagnostic.
+
+  `ast_utils.format_compile_error` reads a trailing location from a
+  `ValueError` message to print the offending source line and caret.
+  Verification diagnostics carry their location separately (and end with an
+  operation dump), so it must be appended explicitly. Columns are the 0-based
+  `col_offset`s that `ast_utils.get_ir_location` records.
+
+  Args:
+    error: The MLIR error raised while parsing or verifying a module.
+
+  Returns:
+    The location suffix, or an empty string if no diagnostic has a file
+    location.
+  """
+  for diag in error.error_diagnostics:
+    match = _FILE_LOC_RE.search(str(diag.location))
+    if match:
+      return f' @ {match["file"]}:{match["line"]}:{match["col"]}'
+  return ''
+
+
+def _verify_module_asm(asm: str) -> None:
+  """Verifies generated Clover IR, including Clover op and type verifiers.
+
+  `translate_verifier_module` builds IR in a context where the Clover, `scf`,
+  and `func` dialects are not registered, so their ops are created as
+  unregistered ops and their verifiers never run there. Re-parsing the emitted
+  assembly in a context that registers the Clover dialect and the upstream
+  dialects Clover IR uses (matching `clover-opt`) runs every verifier without
+  changing the emitted text. That context does not allow unregistered
+  dialects, so an op from any other dialect is also rejected.
+
+  Args:
+    asm: The generated module, printed in generic form with debug locations.
+
+  Raises:
+    ValueError: If the module fails to parse or verify. Emitting IR that does
+      not verify would only defer the error to `clover-opt` or a backend, far
+      from the offending Clover source.
+  """
+  verify_ctx = ir.Context()
+  clover_dialect.register_upstream_dialects(verify_ctx)
+  clover_dialect.register_dialect(verify_ctx)
+  try:
+    ir.Module.parse(asm, verify_ctx)
+  except ir.MLIRError as e:
+    raise ValueError(
+        f'Generated MLIR failed verification: {e}'
+        f'{_diagnostic_location_suffix(e)}'
+    ) from e
+  logging.info('MLIR verification passed!')
+
+
 def translate_verifier_module(
     verifier_module: ast.Module,
     verifier_module_path: str,
@@ -1360,6 +1616,8 @@ def translate_verifier_module(
     no_implicit_search: bool = False,
     search_paths: Sequence[str] | None = None,
     source_text: str | None = None,
+    source_files: dict[str, str] | None = None,
+    wrap_ssa_values: bool = False,
 ) -> str:
   # ) -> ir.Module:
   """Entry point for parsing a Clover DSL module into MLIR.
@@ -1382,9 +1640,18 @@ def translate_verifier_module(
       clover:` divergence pragmas (the `clover_divergence` attribute on
         `clover.assert_`) are attached only when it is given: omitting it
         silently drops divergences, so callers that need them must pass it.
+    source_files: Optional mutable mapping populated with paths and contents of
+      actually loaded/imported source files for error snippet formatting.
+    wrap_ssa_values: Temporary migration flag. If True, wrap all SSA operand and
+      result types (including `tensor`/`shaped` and `RuntimeType`) in
+      `ValueType` and import the migrated built-in modules.
 
   Returns:
     The MLIR module generated by translating the Clover DSL.
+
+  Raises:
+    ValueError: If the Clover source is invalid, including when the generated
+      MLIR module fails op verification.
   """
   ctx = ir.Context()
   ctx.load_all_available_dialects()
@@ -1407,17 +1674,23 @@ def translate_verifier_module(
         effective_search_paths.extend(p for p in env_val.split(os.pathsep) if p)
 
   norm_module_path = context_mod.normalize_source_path(verifier_module_path)
+  if source_files is not None and source_text is not None:
+    source_files[verifier_module_path] = source_text
+    source_files[norm_module_path] = source_text
 
   asm = ''
   with ctx, ir.Location.name(norm_module_path):
     mlir_module = ir.Module.create()
     with ir.InsertionPoint(mlir_module.body):
       root_scope = scope_mod.get_root_scope()
-      builtins.init_builtins(root_scope)
+      builtins.init_builtins(root_scope, wrap_ssa_values=wrap_ssa_values)
       module_scope = root_scope.push_scope()
 
       extractor = json_extractor.load_types_from_json(
-          json_schema, module_scope, dialect_prefix=dialect_prefix
+          json_schema,
+          module_scope,
+          dialect_prefix=dialect_prefix,
+          wrap_ssa_values=wrap_ssa_values,
       )
       if extractor.cpp_namespace:
         mlir_module.operation.attributes['clover.cpp_namespace'] = (
@@ -1435,6 +1708,8 @@ def translate_verifier_module(
           search_paths=effective_search_paths,
           src_path=verifier_module_path,
           source_text=source_text,
+          source_files=source_files,
+          wrap_ssa_values=wrap_ssa_values,
       )
       converter = CloverConverter(ctx=compilation_ctx)
       for stmt in verifier_module.body:
@@ -1453,14 +1728,10 @@ def translate_verifier_module(
             verifier_module,
         )
 
-      try:
-        mlir_module.operation.verify()
-        logging.info('MLIR verification passed!')
-      except ir.MLIRError as e:
-        logging.exception('MLIR verification failed: %s', e)
       asm = str(
           mlir_module.operation.get_asm(
               enable_debug_info=True, print_generic_op_form=True
           )
       )
+    _verify_module_asm(asm)
     return asm

@@ -523,6 +523,143 @@ class Z3HarnessTest(absltest.TestCase):
     ]
     self.assertEqual(harness_rlimits, [1])
 
+  def test_verify_op_z3_enforces_loop_execution_order(self):
+    """`verify_op_z3` uses `violate_first_expr` for tracked loop assertions."""
+    loop_ir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.HarnessLoopOrderOp",
+        members = [
+          {name = "xs", is_attr = true, type = !clover.list<si64>}
+        ]
+      } : () -> ()
+      func.func @verify_test.HarnessLoopOrderOp(%arg0: !clover.typeref<test.HarnessLoopOrderOp>) attributes {clover_base_op = "test.HarnessLoopOrderOp"} {
+        %xs = "clover.get_instance_member"(%arg0) {member_name = "xs"} : (!clover.typeref<test.HarnessLoopOrderOp>) -> !clover.list<si64>
+        %len = "clover.call"(%xs) {callee = @len} : (!clover.list<si64>) -> si64
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %c1 = "clover.literal"() {value = 1 : si64} : () -> si64
+        %c2 = "clover.literal"() {value = 2 : si64} : () -> si64
+        %len_ok = "clover.compare"(%len, %c2) {pred = 0 : i32} : (si64, si64) -> i1
+        %m0 = "clover.literal"() {value = "len must be 2"} : () -> !clover.string
+        "clover.assert_"(%len_ok, %m0) : (i1, !clover.string) -> ()
+        %x0 = "clover.get_element"(%xs, %c0) : (!clover.list<si64>, si64) -> si64
+        %x1 = "clover.get_element"(%xs, %c1) : (!clover.list<si64>, si64) -> si64
+        %x0_ge1 = "clover.compare"(%x0, %c1) {pred = 5 : i32} : (si64, si64) -> i1
+        %x1_ge1 = "clover.compare"(%x1, %c1) {pred = 5 : i32} : (si64, si64) -> i1
+        %x0_eq1 = "clover.compare"(%x0, %c1) {pred = 0 : i32} : (si64, si64) -> i1
+        %impl = "clover.binop"(%x1_ge1, %x0_eq1) {kind = 12 : i32} : (i1, i1) -> i1
+        %m1_ok = "clover.binop"(%x0_ge1, %impl) {kind = 11 : i32} : (i1, i1) -> i1
+        %m1 = "clover.literal"() {value = "xs[0] >= 1 and (xs[1] >= 1 or xs[0] == 1)"} : () -> !clover.string
+        "clover.assert_"(%m1_ok, %m1) : (i1, !clover.string) -> ()
+        %lb = "clover.cast"(%c0) : (si64) -> i64
+        %ub = "clover.cast"(%c2) : (si64) -> i64
+        %step = "clover.cast"(%c1) : (si64) -> i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          %idx = "clover.cast"(%iv) : (i64) -> si64
+          %el = "clover.get_element"(%xs, %idx) : (!clover.list<si64>, si64) -> si64
+          %ge1 = "clover.compare"(%el, %c1) {pred = 5 : i32} : (si64, si64) -> i1
+          %m2 = "clover.literal"() {value = "elem must be >= 1"} : () -> !clover.string
+          "clover.assert_"(%ge1, %m2) : (i1, !clover.string) -> ()
+          %ge2 = "clover.compare"(%el, %c2) {pred = 5 : i32} : (si64, si64) -> i1
+          %m3 = "clover.literal"() {value = "elem must be >= 2"} : () -> !clover.string
+          "clover.assert_"(%ge2, %m3) : (i1, !clover.string) -> ()
+        }
+        func.return
+      }
+    }
+    """
+    mod = ir.Module.parse(loop_ir, self.ctx)
+    with self.assertRaisesRegex(
+        AssertionError, r'not violable under prefix validity'
+    ):
+      z3_harness_main.verify_op_z3(
+          mod,
+          'test.HarnessLoopOrderOp',
+          num_samples=0,
+          bounds_overrides={'max_seq_len': 4},
+      )
+
+    # Tracked prefix site executed again after a later site succeeds when
+    # whole-site prefix switches are omitted on tracked sites.
+    tracked_prefix_ir = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.TrackedPrefixOp",
+        members = [
+          {name = "a", is_attr = true, type = si64},
+          {name = "b", is_attr = true, type = si64}
+        ]
+      } : () -> ()
+      func.func private @pos(%v: si64) -> i1 {
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %ok = "clover.compare"(%v, %c0) {pred = 4 : i32} : (si64, si64) -> i1
+        %m = "clover.literal"() {value = "must be > 0"} : () -> !clover.string
+        "clover.assert_"(%ok, %m) : (i1, !clover.string) -> ()
+        func.return %ok : i1
+      }
+      func.func @verify_test.TrackedPrefixOp(%arg0: !clover.typeref<test.TrackedPrefixOp>) attributes {clover_base_op = "test.TrackedPrefixOp"} {
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.TrackedPrefixOp>) -> si64
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.TrackedPrefixOp>) -> si64
+        %pa = "clover.call"(%a) {callee = @pos} : (si64) -> i1
+        %sum = "clover.binop"(%a, %b) {kind = 0 : i32} : (si64, si64) -> si64
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %sum_ok = "clover.compare"(%sum, %c0) {pred = 4 : i32} : (si64, si64) -> i1
+        %m2 = "clover.literal"() {value = "a + b must be > 0"} : () -> !clover.string
+        "clover.assert_"(%sum_ok, %m2) : (i1, !clover.string) -> ()
+        %pb = "clover.call"(%b) {callee = @pos} : (si64) -> i1
+        func.return
+      }
+    }
+    """
+    mod_prefix = ir.Module.parse(tracked_prefix_ir, self.ctx)
+    num_sites = z3_harness_main.verify_op_z3(
+        mod_prefix, 'test.TrackedPrefixOp', num_samples=1
+    )
+    self.assertEqual(num_sites, 2)
+
+  def test_verify_op_z3_branch_rejection_before_reused_helper(self):
+    """Guarded branch-rejection assert before reused helper is not vacuous."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.BranchBeforeReuseOp",
+        members = [
+          {name = "a", is_attr = true, type = si64},
+          {name = "b", is_attr = true, type = si64}
+        ]
+      } : () -> ()
+      func.func private @pos(%v: si64) -> i1 {
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %ok = "clover.compare"(%v, %c0) {pred = 4 : i32} : (si64, si64) -> i1
+        %m = "clover.literal"() {value = "must be > 0"} : () -> !clover.string
+        "clover.assert_"(%ok, %m) : (i1, !clover.string) -> ()
+        func.return %ok : i1
+      }
+      func.func @verify(%arg0: !clover.typeref<test.BranchBeforeReuseOp>) attributes {clover_base_op = "test.BranchBeforeReuseOp"} {
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.BranchBeforeReuseOp>) -> si64
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.BranchBeforeReuseOp>) -> si64
+        %pa = "clover.call"(%a) {callee = @pos} : (si64) -> i1
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %bad = "clover.compare"(%b, %c0) {pred = 3 : i32} : (si64, si64) -> i1
+        "scf.if"(%bad) ({
+          %f = "clover.literal"() {value = false} : () -> i1
+          %mb = "clover.literal"() {value = "b rejected"} : () -> !clover.string
+          "clover.assert_"(%f, %mb) : (i1, !clover.string) -> ()
+          "scf.yield"() : () -> ()
+        }, {
+          "scf.yield"() : () -> ()
+        }) : (i1) -> ()
+        %pb = "clover.call"(%b) {callee = @pos} : (si64) -> i1
+        func.return
+      }
+    }
+    """
+    mod = ir.Module.parse(ir_text, self.ctx)
+    num_sites = z3_harness_main.verify_op_z3(
+        mod, 'test.BranchBeforeReuseOp', num_samples=1
+    )
+    self.assertEqual(num_sites, 2)
+
 
 if __name__ == '__main__':
   absltest.main()

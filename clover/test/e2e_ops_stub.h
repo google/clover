@@ -176,6 +176,26 @@ struct ConstantOp : E2eOpBase {
   }
 };
 
+// `test.constant_int`: `value` may be produced by a constant splat op.
+struct ConstantIntOp : E2eOpBase {
+  mlir::Value value;
+  unsigned extra_operands = 0;
+  unsigned extra_results = 0;
+
+  unsigned getNumOperands() const override {
+    return (value ? 1 : 0) + extra_operands;
+  }
+  unsigned getNumResults() const override { return extra_results; }
+
+  mlir::MLIRContext* getContext() const { return value.getContext(); }
+  mlir::Value getValue() const { return value; }
+
+  llvm::ArrayRef<mlir::Value> getODSOperands(unsigned index) const {
+    if (index == 0) return value;
+    return {};
+  }
+};
+
 // `test.elements`: getters return attributes like ODS's would.
 struct ElementsOp : E2eOpBase {
   std::optional<mlir::ElementsAttr> opt_sizes;

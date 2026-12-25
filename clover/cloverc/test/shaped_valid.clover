@@ -13,38 +13,38 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-# RUN: cloverc --input=%s --split_input_file --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
+# RUN: cloverc --input=%s --split_input_file --wrap_ssa_values --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
 
 # Built-in `shaped` supertype and `tensor` (`parent = "shaped"`) hierarchy,
 # including upcasts (`tensor` -> `shaped`), narrowed downcasts (`shaped` ->
 # `tensor`), `runtime_type` -> `shaped` narrowing, and `.shape`/`.element_type`
 # /`.type` member access.
 
-def helper_shaped_rank(s: shaped) -> int:
-  assert s.shape is not None, "must be ranked"
-  return len(s.shape)
+def helper_shaped_rank(s: value[shaped]) -> int:
+  assert s.type.shape is not None, "must be ranked"
+  return len(s.type.shape)
 
 
-def helper_tensor_only(t: tensor) -> type_meta:
+def helper_tensor_only(t: value[tensor]) -> type_meta:
   return t.type
 
 
-def helper_upcast_return(t: tensor) -> shaped:
+def helper_upcast_return(t: value[tensor]) -> value[shaped]:
   return t
 
 
 class ShapedHierarchy(clover.Verifier, clover.BinOp):
 
   def verify(self):
-    if isinstance(self.lhs, shaped) and isinstance(self.rhs, shaped):
-      assert isinstance(self.lhs, tensor) == isinstance(self.rhs, tensor), (
+    if isinstance(self.lhs.type, shaped) and isinstance(self.rhs.type, shaped):
+      assert isinstance(self.lhs.type, tensor) == isinstance(self.rhs.type, tensor), (
           "lhs and rhs must match tensor-ness"
       )
-      assert self.lhs.element_type == self.rhs.element_type, "dtype mismatch"
+      assert self.lhs.type.element_type == self.rhs.type.element_type, "dtype mismatch"
       lhs_rank = helper_shaped_rank(self.lhs)
       assert lhs_rank >= 0, "rank non-negative"
-      if isinstance(self.lhs, tensor):
-        as_shaped: shaped = self.lhs
+      if isinstance(self.lhs.type, tensor):
+        as_shaped: value[shaped] = self.lhs
         r1 = helper_shaped_rank(as_shaped)
         r2 = helper_shaped_rank(self.lhs)
         up = helper_upcast_return(self.lhs)
@@ -55,52 +55,53 @@ class ShapedHierarchy(clover.Verifier, clover.BinOp):
 # CHECK: "clover.declare_struct"() {members = [{{.*}}], sym_name = "shaped"}
 # CHECK: "clover.declare_struct"() {members = [{{.*}}], parent = "shaped", sym_name = "tensor"}
 # CHECK: "func.func"() ({
-# CHECK: ^bb0(%{{.*}}: !clover.typeref<shaped>
-# CHECK:   "clover.get_instance_member"(%{{.*}}) {member_name = "shape"} : (!clover.typeref<shaped>) -> !clover.optional<!clover.list<si64>>
-# CHECK: }) {function_type = (!clover.typeref<shaped>) -> si64, sym_name = "helper_shaped_rank", sym_visibility = "private"}
+# CHECK: ^bb0(%{{.*}}: !clover.value<!clover.typeref<shaped>>
+# CHECK:   "clover.get_instance_member"(%{{.*}}) {member_name = "type"} : (!clover.value<!clover.typeref<shaped>>) -> !clover.clover_type<TYPE_META>
+# CHECK:   "clover.get_instance_member"(%{{.*}}) {member_name = "shape"} : (!clover.clover_type<TYPE_META>) -> !clover.optional<!clover.list<si64>>
+# CHECK: }) {function_type = (!clover.value<!clover.typeref<shaped>>) -> si64, sym_name = "helper_shaped_rank", sym_visibility = "private"}
 # CHECK: "func.func"() ({
-# CHECK: ^bb0(%{{.*}}: !clover.typeref<tensor>
-# CHECK:   "clover.get_instance_member"(%{{.*}}) {member_name = "type"} : (!clover.typeref<tensor>) -> !clover.clover_type<TYPE_META>
-# CHECK: }) {function_type = (!clover.typeref<tensor>) -> !clover.clover_type<TYPE_META>, sym_name = "helper_tensor_only", sym_visibility = "private"}
+# CHECK: ^bb0(%{{.*}}: !clover.value<!clover.typeref<tensor>>
+# CHECK:   "clover.get_instance_member"(%{{.*}}) {member_name = "type"} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
+# CHECK: }) {function_type = (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>, sym_name = "helper_tensor_only", sym_visibility = "private"}
 # CHECK: "func.func"() ({
-# CHECK: ^bb0(%{{.*}}: !clover.typeref<tensor>
-# CHECK:   %[[UPCAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.typeref<tensor>) -> !clover.typeref<shaped>
-# CHECK:   "func.return"(%[[UPCAST]]) : (!clover.typeref<shaped>) -> ()
-# CHECK: }) {function_type = (!clover.typeref<tensor>) -> !clover.typeref<shaped>, sym_name = "helper_upcast_return", sym_visibility = "private"}
+# CHECK: ^bb0(%{{.*}}: !clover.value<!clover.typeref<tensor>>
+# CHECK:   %[[UPCAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.value<!clover.typeref<tensor>>) -> !clover.value<!clover.typeref<shaped>>
+# CHECK:   "func.return"(%[[UPCAST]]) : (!clover.value<!clover.typeref<shaped>>) -> ()
+# CHECK: }) {function_type = (!clover.value<!clover.typeref<tensor>>) -> !clover.value<!clover.typeref<shaped>>, sym_name = "helper_upcast_return", sym_visibility = "private"}
 # CHECK: "func.func"() ({
 # CHECK: ^bb0(%{{.*}}: !clover.typeref<clover.BinOp>
 # CHECK:   %[[SHAPED_SYM:.*]] = "clover.get_global_symbol"() {name = @shaped}
 # CHECK:   "clover.call"(%{{.*}}, %[[SHAPED_SYM]]) {callee = @isinstance}
 # CHECK:   %[[TENSOR_SYM:.*]] = "clover.get_global_symbol"() {name = @tensor}
 # CHECK:   "clover.call"(%{{.*}}, %[[TENSOR_SYM]]) {callee = @isinstance}
-# CHECK:   "clover.get_instance_member"(%{{.*}}) {member_name = "element_type"} : (!clover.typeref<shaped>) -> !clover.clover_type<TYPE_META>
-# CHECK:   "clover.call"(%{{.*}}) {callee = @helper_shaped_rank} : (!clover.typeref<shaped>) -> si64
-# CHECK:   %[[ANN_CAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.typeref<tensor>) -> !clover.typeref<shaped>
-# CHECK:   "clover.call"(%[[ANN_CAST]]) {callee = @helper_shaped_rank} : (!clover.typeref<shaped>) -> si64
-# CHECK:   %[[ARG_CAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.typeref<tensor>) -> !clover.typeref<shaped>
-# CHECK:   "clover.call"(%[[ARG_CAST]]) {callee = @helper_shaped_rank} : (!clover.typeref<shaped>) -> si64
-# CHECK:   "clover.call"(%{{.*}}) {callee = @helper_upcast_return} : (!clover.typeref<tensor>) -> !clover.typeref<shaped>
-# CHECK:   "clover.call"(%{{.*}}) {callee = @helper_tensor_only} : (!clover.typeref<tensor>) -> !clover.clover_type<TYPE_META>
+# CHECK:   "clover.get_instance_member"(%{{.*}}) {member_name = "element_type"} : (!clover.clover_type<TYPE_META>) -> !clover.clover_type<TYPE_META>
+# CHECK:   "clover.call"(%{{.*}}) {callee = @helper_shaped_rank} : (!clover.value<!clover.typeref<shaped>>) -> si64
+# CHECK:   %[[ANN_CAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.value<!clover.typeref<tensor>>) -> !clover.value<!clover.typeref<shaped>>
+# CHECK:   "clover.call"(%[[ANN_CAST]]) {callee = @helper_shaped_rank} : (!clover.value<!clover.typeref<shaped>>) -> si64
+# CHECK:   %[[ARG_CAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.value<!clover.typeref<tensor>>) -> !clover.value<!clover.typeref<shaped>>
+# CHECK:   "clover.call"(%[[ARG_CAST]]) {callee = @helper_shaped_rank} : (!clover.value<!clover.typeref<shaped>>) -> si64
+# CHECK:   "clover.call"(%{{.*}}) {callee = @helper_upcast_return} : (!clover.value<!clover.typeref<tensor>>) -> !clover.value<!clover.typeref<shaped>>
+# CHECK:   "clover.call"(%{{.*}}) {callee = @helper_tensor_only} : (!clover.value<!clover.typeref<tensor>>) -> !clover.clover_type<TYPE_META>
 # CHECK: }) {clover_base_op = "clover.BinOp", function_type = (!clover.typeref<clover.BinOp>) -> (), sym_name = "verify_clover.BinOp"}
 
 # -----
 
 # Narrowed downcast from `shaped` parameter to `tensor` inside a helper.
 
-def take_tensor(t: tensor) -> bool:
-  return t.shape is not None
+def take_tensor(t: value[tensor]) -> bool:
+  return t.type.shape is not None
 
 
-def check_shaped_downcast(s: shaped) -> bool:
-  if isinstance(s, tensor):
+def check_shaped_downcast(s: value[shaped]) -> bool:
+  if isinstance(s.type, tensor):
     assert take_tensor(s), "tensor must be ranked"
-  return s.shape is not None
+  return s.type.shape is not None
 
 # CHECK: "func.func"() ({
-# CHECK: ^bb0(%{{.*}}: !clover.typeref<shaped>
+# CHECK: ^bb0(%{{.*}}: !clover.value<!clover.typeref<shaped>>
 # CHECK:   %[[TENSOR_SYM:.*]] = "clover.get_global_symbol"() {name = @tensor}
 # CHECK:   %[[IS_T:.*]] = "clover.call"(%{{.*}}, %[[TENSOR_SYM]]) {callee = @isinstance}
 # CHECK:   "scf.if"(%[[IS_T]])
-# CHECK:     %[[DOWNCAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.typeref<shaped>) -> !clover.typeref<tensor>
-# CHECK:     "clover.call"(%[[DOWNCAST]]) {callee = @take_tensor} : (!clover.typeref<tensor>) -> i1
-# CHECK: }) {function_type = (!clover.typeref<shaped>) -> i1, sym_name = "check_shaped_downcast", sym_visibility = "private"}
+# CHECK:     %[[DOWNCAST:.*]] = "clover.cast"(%{{.*}}) : (!clover.value<!clover.typeref<shaped>>) -> !clover.value<!clover.typeref<tensor>>
+# CHECK:     "clover.call"(%[[DOWNCAST]]) {callee = @take_tensor} : (!clover.value<!clover.typeref<tensor>>) -> i1
+# CHECK: }) {function_type = (!clover.value<!clover.typeref<shaped>>) -> i1, sym_name = "check_shaped_downcast", sym_visibility = "private"}

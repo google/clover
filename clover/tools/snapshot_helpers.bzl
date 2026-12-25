@@ -63,7 +63,7 @@ def snapshot_header_guard(label):
             chars.append(c)
         else:
             chars.append("_")
-    return "".join(chars) + "_"
+    return "".join(chars).strip("_") + "_"
 
 def snapshot_banner_note(clover_src, update_target, test_target):
     """Generates the banner note for a snapshot verifier library.

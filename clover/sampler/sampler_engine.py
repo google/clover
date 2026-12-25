@@ -115,6 +115,11 @@ class SamplerConfig:
   # `IntegerType`, `ComplexType`, `QuantizedType`) overriding the default
   # element-type domain discovered from `gen`.
   allowed_elem_types: tuple[ElementType, ...] | None = None
+  # Whether `!clover.value<!clover.runtime_type>` inputs may also sample
+  # untagged scalar types (`<name>.is_scalar` / `<name>.type`) alongside
+  # registered runtime structs. Defaults to `False` so tensor/shaped op
+  # samplers and optional `none` operands do not emit bare scalar types.
+  allow_runtime_scalars: bool = False
   guard_check_rlimit: int = DEFAULT_GUARD_CHECK_RLIMIT
   guard_check_timeout_ms: int = DEFAULT_GUARD_CHECK_TIMEOUT_MS
   max_attempts_multiplier: int = DEFAULT_MAX_ATTEMPTS_MULTIPLIER
@@ -343,6 +348,7 @@ class SamplingEngine:
     self.schema = schema_lib.build_schema(
         gen,
         allowed_elem_types=config.allowed_elem_types,
+        allow_runtime_scalars=config.allow_runtime_scalars,
         max_rank=config.max_rank,
         max_seq_len=config.max_seq_len,
     )

@@ -1,7 +1,8 @@
 # Clover differential test harness: design
 
 The harness checks generated Clover verifiers against upstream `mlir::verify`
-(plus, for TFL, the dialect's runtime constraints). Assert-level divergence
+(plus an optional dialect-provided `RuntimeConstraintVerifier` specialization
+for dialects that also enforce runtime constraints). Assert-level divergence
 pragmas (`# clover: <kind>(<DOC> #<N>)`, see
 [docs/LANGUAGE.md](../../docs/LANGUAGE.md#directives-and-divergence-annotations))
 say which disagreements are expected.
@@ -19,7 +20,7 @@ say which disagreements are expected.
         with the asserts before it held (later asserts are relaxed through unsat
         cores when they conflict);
     -   *dual-fault* records: two violated sites, to check assert ordering;
-    -   checked-in *seed* records (e.g. `dialects/tfl/tfl_reshape_pad_seeds.jsonl`).
+    -   optional checked-in *seed* records (`seed_corpus` JSONL files).
 
     `testing/mlir_bridge.py` renders each sample as MLIR text. Every record
     carries `mode`, `divergence_kind`, the expected Clover and upstream
@@ -62,7 +63,6 @@ every fault record Clover must reject, with the assert's message as a substring.
 "Upstream" below means `mlir::verify`; for `runtime-constraint` it also includes
 the dialect runtime constraints.
 
-<!-- mdformat off(reason: preserve standard GFM table rendering) -->
 | Kind | Upstream must | Upstream substring checked | Corpus / runner |
 | :--- | :--- | :--- | :--- |
 | *(none)* | reject | yes | upstream-enforced |
@@ -73,7 +73,6 @@ the dialect runtime constraints.
 | `upstream-quirk` | anything | no | upstream-enforced in spec mutation |
 | `upstream-crash` | skipped (not invoked) | no | Clover-only |
 | `sampler-unviolable` | n/a: no fault record | n/a | must be unviolable |
-<!-- mdformat on -->
 
 A `stricter-than-upstream` single-fault record that upstream rejects fails as
 `contradictory_stricter_than_upstream_marker`: the marker is wrong. A
@@ -89,7 +88,7 @@ upstream's diagnostic contains:
 ```python
 # clover: truncated-diagnostic(FINDINGS_TFL #20)
 assert tfl_helpers.same_or_quantized_element_types(
-    self.output.element_type, self.input.element_type
+    self.output.type.element_type, self.input.type.element_type
 ), (f"requires 'output' type {self.output.type} to be cast compatible"
     ' with expected type')
 ```
@@ -100,7 +99,7 @@ rejection from either upstream verify or `VerifyTflRuntimeConstraints`:
 
 ```python
 # clover: runtime-constraint(FINDINGS_TFL #2)
-assert self.shape.element_type == i32, (
+assert self.shape.type.element_type == i32, (
     'operand #1 must be tensor of 32-bit signless integer values')
 ```
 
@@ -130,7 +129,7 @@ hand-written C++ tests cover it:
 
 ```python
 # clover: sampler-unviolable(FINDINGS_TFL #21)
-assert len(pad_vals) == 2 * len(self.input.shape), (
+assert len(pad_vals) == 2 * len(self.input.type.shape), (
     'paddings element count must equal 2 * input rank (from TFLite'
     ' kernel Prepare)')
 ```
@@ -175,30 +174,30 @@ from BUILD:
     `gentbl_json_library`); a generic ODS-introspection extractor is out of
     scope.
 2.  Add a `clover_differential_test` with `dialect_class` (the C++ dialect class
-    the harness loads, e.g. `::mlir::TFL::TensorFlowLiteDialect`),
-    `dialect_deps`, `op_header`, and optionally `findings_doc`, `seed_corpus`
-    and `diff_config` (plus a `clover_mutable_differential_binary` sibling for
-    mutation runs). Add a `clover_z3_test` for the Z3-side checks.
+    the harness loads, e.g. `::mlir::tensor::TensorDialect`), `dialect_deps`,
+    `op_header`, and optionally `findings_doc`, `seed_corpus`, `diff_config`,
+    and `runtime_constraints_header` (a header specializing
+    `clover::testing::RuntimeConstraintVerifier` if the dialect checks extra
+    runtime constraints alongside `mlir::verify`), plus a
+    `clover_mutable_differential_binary` sibling for mutation runs. Add a
+    `clover_z3_test` for the Z3-side checks.
 3.  Put op-specific tuning in a `*_diff_config.json` next to the spec (see
     `diff_config.py`): `bounds` sets the rank, size and int-attribute domain of
     the Z3 checks and MLIR rendering (corpus sampling only raises its own limits
     to match), and `upstream_diagnostics` maps a Clover assert message to the
     different diagnostic upstream reports for the same violation.
 4.  To include a dialect in mutation runs, define a `clover_mutation_runner`
-    target in the dialect package (for example `dialects/tfl:mutation_runner`
-    or `dialects/tfl:combined_mutation_runner` where available;
-    `testing/differential:mutation_runner` covers the core `test/` ops) with
-    `ir_to_cpp`, `corpus_files`, `op_generic_binaries`, and optional
-    `op_handwritten_binaries` / `diff_configs` / `seed_corpora`. No edits to
-    `mutation_runner.py` or `mutation_targets.py` are needed.
+    target in the dialect package (`testing/differential:mutation_runner` covers
+    the core `test/` ops) with `ir_to_cpp`, `corpus_files`,
+    `op_generic_binaries`, and optional `op_handwritten_binaries` /
+    `diff_configs` / `seed_corpora`. No edits to `mutation_runner.py` or
+    `mutation_targets.py` are needed.
 
 In-tree examples: `examples/mlir_tensor/BUILD` (`::mlir::tensor::TensorDialect`,
 `tensor_ops_diff_test`, and `tensor_ops_z3_test`), `test/BUILD`
 (`::mlir::test::TestDialect`), `testing/differential/BUILD` (core e2e
-`clover_mutation_runner`), and—in internal builds configured with TensorFlow—
-`dialects/tfl/BUILD` (`::mlir::TFL::TensorFlowLiteDialect` C++ differential and
-mutation targets; the standalone `examples/tfl` package ships the `.clover`
-specs, schema snapshot, and Python/Z3 tests without TensorFlow C++
+`clover_mutation_runner`), and `examples/tfl/` (standalone `.clover` specs,
+schema snapshot, `FINDINGS_TFL.md`, and Python/Z3 tests without TensorFlow C++
 dependencies).
 
 ## Running the tests
@@ -211,13 +210,14 @@ the `<0.1 s` corpus and provenance tests and `timeout = "moderate"` on
 and their corpus genrules:
 
 ```shell
-bazel test --test_size_filters=small,medium --build_tests_only \
-  -- //clover/...
+bazel test --test_size_filters=small,medium --test_tag_filters=-requires-network --build_tests_only \
+  -- //...
 ```
 
-Run the full suite (`bazel test -- //clover/...`, plus
-`//examples/...` or `//...` in the standalone open-source
-layout) once at the tip of a change.
+Run the full suite (`bazel test -- //clover/...`) once at the tip
+of a change (in the standalone open-source layout, pass
+`--test_tag_filters=-requires-network //...` so the `examples` packages are
+included too).
 
 ### Running the mutation tables (on demand)
 
@@ -225,8 +225,7 @@ Mutation table runs (C++ and spec mutation) are an on-demand measurement rather
 than a CI gate: `//clover/testing/differential:mutation_runner`
 is a `testonly = True` binary defined with `clover_mutation_runner` covering the
 core `test/` ops, so default test runs never invoke it (dialect-specific
-targets such as `dialects/tfl:mutation_runner` and
-`dialects/tfl:combined_mutation_runner` live in dialect `BUILD` files). The
+mutation runners live in their respective dialect `BUILD` files). The
 macro stages the `.clover.mlir` specs, `_mutable.cc` files, corpora, configs,
 seeds, and the mutable C++ binaries
 (`op_generic_binaries` from `clover_mutable_differential_binary` and

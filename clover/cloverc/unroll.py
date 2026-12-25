@@ -100,6 +100,13 @@ def emit_pow(converter: Any, node: ast.BinOp) -> None:
   base_type = resolved_base.type
   if base_type.is_unresolved():
     raise ValueError(f'Cannot infer the type of the base of `**` @ {loc}')
+  # `**` lowers to `clover.binop{MUL}`, which accepts only non-bool integers
+  # and floats.
+  if not isinstance(base_type, (types_mod.IntegerType, types_mod.FloatType)):
+    raise ValueError(
+        'Exponentiation requires an integer or float base, but got'
+        f' {base_type} @ {loc}'
+    )
 
   if exponent == 0:
     converter._resolve_constant(node, 1, base_type)

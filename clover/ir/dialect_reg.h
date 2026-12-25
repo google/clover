@@ -24,6 +24,10 @@ extern "C" {
 
 MLIR_DECLARE_CAPI_DIALECT_REGISTRATION(Clover, clover);
 
+// Registers and loads the upstream dialects that Clover IR uses alongside the
+// Clover dialect (`arith`, `func`, and `scf`), matching `clover-opt`.
+MLIR_CAPI_EXPORTED void mlirCloverRegisterUpstreamDialects(MlirContext context);
+
 #ifdef __cplusplus
 }
 #endif

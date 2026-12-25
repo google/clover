@@ -22,6 +22,7 @@
 #include "mlir/IR/BuiltinAttributes.h"  // IWYU pragma: keep
 #include "mlir/IR/Diagnostics.h"  // IWYU pragma: keep
 #include "mlir/IR/MLIRContext.h"  // IWYU pragma: keep
+#include "mlir/IR/OpImplementation.h"  // IWYU pragma: keep
 #include "mlir/IR/TypeSupport.h"  // IWYU pragma: keep
 #include "mlir/IR/Types.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"  // IWYU pragma: keep

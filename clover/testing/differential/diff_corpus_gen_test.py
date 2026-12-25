@@ -18,6 +18,7 @@
 import gc
 import json
 import os
+import re
 from unittest import mock
 
 from absl import app
@@ -230,6 +231,349 @@ class DiffCorpusGenTest(absltest.TestCase):
     ]
     self.assertNotEmpty(sf_records)
     self.assertEqual(sf_records[0]['expected_substr'], 'tensor must be ranked')
+
+  def test_single_fault_fresh_solver_preserves_non_conflicting_suffix(self):
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "tensor",
+        members = [
+          {name = "element_type", type = !clover.clover_type<TYPE_META>},
+          {name = "shape", type = !clover.list<si64>}
+        ]
+      } : () -> ()
+      "clover.declare_struct"() {
+        sym_name = "test.CoupledWithOutOp",
+        cpp_namespace = "mlir::test",
+        members = [
+          {name = "x", ods_operand_index = 0 : i64, type = !clover.typeref<tensor>},
+          {name = "out", ods_result_index = 0 : i64, type = !clover.typeref<tensor>}
+        ]
+      } : () -> ()
+      func.func @verify_test.CoupledWithOutOp(%arg0: !clover.typeref<test.CoupledWithOutOp>) attributes {clover_base_op = "test.CoupledWithOutOp"} {
+        %x = "clover.get_instance_member"(%arg0) {member_name = "x"} : (!clover.typeref<test.CoupledWithOutOp>) -> !clover.typeref<tensor>
+        %x_shape = "clover.get_instance_member"(%x) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+        %x_rank = "clover.call"(%x_shape) {callee = @len} : (!clover.list<si64>) -> si64
+        %c1 = "clover.literal"() {value = 1 : si64} : () -> si64
+        %cond0 = "clover.compare"(%x_rank, %c1) {pred = 5 : i32} : (si64, si64) -> i1
+        %msg0 = "clover.literal"() {value = "x must have rank >= 1"} : () -> !clover.string
+        "clover.assert_"(%cond0, %msg0) : (i1, !clover.string) -> ()
+        %cond1 = "clover.compare"(%x_rank, %c1) {pred = 0 : i32} : (si64, si64) -> i1
+        %msg1 = "clover.literal"() {value = "x must be 1D"} : () -> !clover.string
+        "clover.assert_"(%cond1, %msg1) : (i1, !clover.string) -> ()
+        %out = "clover.get_instance_member"(%arg0) {member_name = "out"} : (!clover.typeref<test.CoupledWithOutOp>) -> !clover.typeref<tensor>
+        %out_shape = "clover.get_instance_member"(%out) {member_name = "shape"} : (!clover.typeref<tensor>) -> !clover.list<si64>
+        %out_rank = "clover.call"(%out_shape) {callee = @len} : (!clover.list<si64>) -> si64
+        %c2 = "clover.literal"() {value = 2 : si64} : () -> si64
+        %cond2 = "clover.compare"(%out_rank, %c2) {pred = 0 : i32} : (si64, si64) -> i1
+        %msg2 = "clover.literal"() {value = "out must be 2D"} : () -> !clover.string
+        "clover.assert_"(%cond2, %msg2) : (i1, !clover.string) -> ()
+        func.return
+      }
+    }
+    """
+    mod = ir.Module.parse(ir_text, self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        mod, 'test.CoupledWithOutOp', default_bound=6, track_assertions=True
+    )
+    self.assertLen(gen.assertion_sites, 3)
+    gen.solver.push()
+    gen.solver.add(gen.assertion_sites[0].violate_expr())
+    fresh = diff_corpus_gen_main._check_on_fresh_solver(
+        gen,
+        seed=42,
+        active_suffix=[
+            gen.assertion_sites[1].switch,
+            gen.assertion_sites[2].switch,
+        ],
+    )
+    gen.solver.pop()
+    self.assertEqual(fresh.status, z3.sat)
+    self.assertIsNotNone(fresh.model)
+    self.assertTrue(
+        z3.is_true(
+            fresh.model.eval(
+                gen.assertion_sites[2].hold_expr(), model_completion=True
+            )
+        )
+    )
+
+  @staticmethod
+  def _loop_order_op_ir(
+      x0_pred: int = 5, x0_msg: str = 'xs[0] must be >= 1'
+  ) -> str:
+    return f"""
+    module {{
+      "clover.declare_struct"() {{
+        sym_name = "test.LoopOrderOp",
+        cpp_namespace = "mlir::test",
+        members = [
+          {{name = "xs", is_attr = true, type = !clover.list<si64>}}
+        ]
+      }} : () -> ()
+      func.func @verify_test.LoopOrderOp(%arg0: !clover.typeref<test.LoopOrderOp>) attributes {{clover_base_op = "test.LoopOrderOp"}} {{
+        %xs = "clover.get_instance_member"(%arg0) {{member_name = "xs"}} : (!clover.typeref<test.LoopOrderOp>) -> !clover.list<si64>
+        %len = "clover.call"(%xs) {{callee = @len}} : (!clover.list<si64>) -> si64
+        %c0 = "clover.literal"() {{value = 0 : si64}} : () -> si64
+        %c1 = "clover.literal"() {{value = 1 : si64}} : () -> si64
+        %c2 = "clover.literal"() {{value = 2 : si64}} : () -> si64
+        %len_ok = "clover.compare"(%len, %c2) {{pred = 0 : i32}} : (si64, si64) -> i1
+        %m0 = "clover.literal"() {{value = "len must be 2"}} : () -> !clover.string
+        "clover.assert_"(%len_ok, %m0) : (i1, !clover.string) -> ()
+        %x0 = "clover.get_element"(%xs, %c0) : (!clover.list<si64>, si64) -> si64
+        %x0_ok = "clover.compare"(%x0, %c1) {{pred = {x0_pred} : i32}} : (si64, si64) -> i1
+        %m1 = "clover.literal"() {{value = "{x0_msg}"}} : () -> !clover.string
+        "clover.assert_"(%x0_ok, %m1) : (i1, !clover.string) -> ()
+
+        %lb = "clover.cast"(%c0) : (si64) -> i64
+        %ub = "clover.cast"(%c2) : (si64) -> i64
+        %step = "clover.cast"(%c1) : (si64) -> i64
+        scf.for %iv = %lb to %ub step %step : i64 {{
+          %idx = "clover.cast"(%iv) : (i64) -> si64
+          %el = "clover.get_element"(%xs, %idx) : (!clover.list<si64>, si64) -> si64
+          %ge1 = "clover.compare"(%el, %c1) {{pred = 5 : i32}} : (si64, si64) -> i1
+          %m2 = "clover.literal"() {{value = "elem must be >= 1"}} : () -> !clover.string
+          "clover.assert_"(%ge1, %m2) : (i1, !clover.string) -> ()
+          %ge2 = "clover.compare"(%el, %c2) {{pred = 5 : i32}} : (si64, si64) -> i1
+          %m3 = "clover.literal"() {{value = "elem must be >= 2"}} : () -> !clover.string
+          "clover.assert_"(%ge2, %m3) : (i1, !clover.string) -> ()
+        }}
+        func.return
+      }}
+    }}
+    """
+
+  def test_single_fault_loop_holds_earlier_iteration_suffix_assert(self):
+    # Violating loop assert A at k=1 must hold prefix and B at k=0 on its own.
+    mod = ir.Module.parse(self._loop_order_op_ir(), self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        mod, 'test.LoopOrderOp', default_bound=4, track_assertions=True
+    )
+    self.assertLen(gen.assertion_sites, 4)
+    viol = diff_corpus_gen_main._satisfiable_violation(gen, 2)
+    gen.solver.push()
+    gen.solver.add(viol)
+    gen.solver.add(z3.Not(gen.assertion_sites[3].instances[0].condition))
+    self.assertEqual(gen.solver.check(), z3.unsat)
+    gen.solver.pop()
+
+    # And a valid single-fault assignment (xs[0] >= 2, xs[1] < 1) must be sat.
+    gen.solver.push()
+    gen.solver.add(viol)
+    self.assertEqual(gen.solver.check(), z3.sat)
+    gen.solver.pop()
+
+  def test_dual_fault_loop_holds_earlier_iteration_suffix_assert(self):
+    # Dual-fault on loop sites 2 and 3 violating site 2 at k=1 must hold site 3
+    # at k=0 (`xs[0] >= 2`).
+    mod = ir.Module.parse(self._loop_order_op_ir(), self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        mod, 'test.LoopOrderOp', default_bound=4, track_assertions=True
+    )
+    schema = schema_lib.build_schema(gen, max_rank=2, max_seq_len=4)
+    record = diff_corpus_gen_main._dual_fault_record(
+        mod,
+        'test.LoopOrderOp',
+        gen,
+        schema,
+        diff_config.OpDiffConfig(),
+        2,
+        3,
+        '',
+    )
+    self.assertIsNotNone(record)
+    self.assertEqual(record['mode'], 'dual_fault')
+    m = re.search(r'xs\s*=\s*(?:dense<)?\[([^\]\n]+)\]', record['mlir_module'])
+    self.assertIsNotNone(m, record['mlir_module'])
+    xs_vals = [
+        int(part.split(':')[0].strip()) for part in m.group(1).split(',')
+    ]
+    self.assertLen(xs_vals, 2)
+    self.assertGreaterEqual(xs_vals[0], 2)
+    self.assertLess(xs_vals[1], 1)
+
+    gen.solver.push()
+    gen.solver.add(z3.Not(gen.assertion_sites[3].instances[0].condition))
+    self.assertIsNone(
+        diff_corpus_gen_main._dual_fault_record(
+            mod,
+            'test.LoopOrderOp',
+            gen,
+            schema,
+            diff_config.OpDiffConfig(),
+            2,
+            3,
+            '',
+        )
+    )
+    gen.solver.pop()
+
+  def test_check_sampler_unviolable_respects_earlier_loop_suffix_assert(self):
+    # When xs[0] == 1, loop site 2 (el >= 1) can only fail at k=1, which
+    # requires site 3 at k=0 (xs[0] >= 2) to hold — impossible.
+    ir_text = self._loop_order_op_ir(x0_pred=0, x0_msg='xs[0] must be == 1')
+    mod = ir.Module.parse(ir_text, self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        mod, 'test.LoopOrderOp', default_bound=4, track_assertions=True
+    )
+    diff_corpus_gen_main._check_sampler_unviolable(
+        'test.LoopOrderOp', gen, 2, gen.assertion_sites[2]
+    )
+
+  def test_dynamic_bounds_scf_if_and_triangular_loop_order(self):
+    """Handles dynamic `scf.for`, nested `scf.if`, and reused prefix helper."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.TriangularOp",
+        cpp_namespace = "mlir::test",
+        members = [
+          {name = "flag", is_attr = true, type = i1},
+          {name = "a", is_attr = true, type = si64},
+          {name = "b", is_attr = true, type = si64},
+          {name = "xs", is_attr = true, type = !clover.list<si64>}
+        ]
+      } : () -> ()
+      func.func private @pos(%v: si64) -> i1 {
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %ok = "clover.compare"(%v, %c0) {pred = 4 : i32} : (si64, si64) -> i1
+        %m = "clover.literal"() {value = "pos > 0"} : () -> !clover.string
+        "clover.assert_"(%ok, %m) : (i1, !clover.string) -> ()
+        func.return %ok : i1
+      }
+      func.func @verify_test.TriangularOp(%arg0: !clover.typeref<test.TriangularOp>) attributes {clover_base_op = "test.TriangularOp"} {
+        %flag = "clover.get_instance_member"(%arg0) {member_name = "flag"} : (!clover.typeref<test.TriangularOp>) -> i1
+        %a = "clover.get_instance_member"(%arg0) {member_name = "a"} : (!clover.typeref<test.TriangularOp>) -> si64
+        %b = "clover.get_instance_member"(%arg0) {member_name = "b"} : (!clover.typeref<test.TriangularOp>) -> si64
+        %xs = "clover.get_instance_member"(%arg0) {member_name = "xs"} : (!clover.typeref<test.TriangularOp>) -> !clover.list<si64>
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %c1 = "clover.literal"() {value = 1 : si64} : () -> si64
+        %c2 = "clover.literal"() {value = 2 : si64} : () -> si64
+        %len = "clover.call"(%xs) {callee = @len} : (!clover.list<si64>) -> si64
+        %len_ge1 = "clover.compare"(%len, %c1) {pred = 5 : i32} : (si64, si64) -> i1
+        %ml = "clover.literal"() {value = "len >= 1"} : () -> !clover.string
+        "clover.assert_"(%len_ge1, %ml) : (i1, !clover.string) -> ()
+        %pa = "clover.call"(%a) {callee = @pos} : (si64) -> i1
+
+        %lb = "clover.cast"(%c0) : (si64) -> i64
+        %ub = "clover.cast"(%len) : (si64) -> i64
+        %step = "clover.cast"(%c1) : (si64) -> i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          %idx = "clover.cast"(%iv) : (i64) -> si64
+          %el = "clover.get_element"(%xs, %idx) : (!clover.list<si64>, si64) -> si64
+          "scf.if"(%flag) ({
+            %ge1 = "clover.compare"(%el, %c1) {pred = 5 : i32} : (si64, si64) -> i1
+            %m2 = "clover.literal"() {value = "el >= 1"} : () -> !clover.string
+            "clover.assert_"(%ge1, %m2) : (i1, !clover.string) -> ()
+            "scf.yield"() : () -> ()
+          }, {
+            "scf.yield"() : () -> ()
+          }) : (i1) -> ()
+          %ge2 = "clover.compare"(%el, %c2) {pred = 5 : i32} : (si64, si64) -> i1
+          %m3 = "clover.literal"() {value = "el >= 2"} : () -> !clover.string
+          "clover.assert_"(%ge2, %m3) : (i1, !clover.string) -> ()
+        }
+        // Prefix helper site 1 reused after the loop (when `b` violates).
+        %pb = "clover.call"(%b) {callee = @pos} : (si64) -> i1
+        func.return
+      }
+    }
+    """
+    mod = ir.Module.parse(ir_text, self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        mod,
+        'test.TriangularOp',
+        bounds={'len(xs)': 2},
+        default_bound=4,
+        track_assertions=True,
+    )
+    schema = schema_lib.build_schema(gen, max_rank=2, max_seq_len=2)
+    # Force `b <= 0` so post-loop `@pos(b)` conflicts with a hard prefix switch,
+    # and require `xs[0] >= 1` so site 2 fails at `k = 1` (after site 3 at
+    # `k = 0`).
+    gen.solver.add(gen.inputs[0].expr.members.b <= 0)
+    gen.solver.add(gen.inputs[0].expr.members.xs[0] >= 1)
+    batch = diff_corpus_gen_main._single_fault_records_for_site(
+        module=mod,
+        op_name='test.TriangularOp',
+        gen=gen,
+        schema=schema,
+        i=2,
+        site=gen.assertion_sites[2],
+        div_kind='',
+        upstream_expected='el >= 1',
+        seed=0,
+    )
+    self.assertGreaterEqual(batch.num_primary, 1)
+    mlir_mod = batch.records[0]['mlir_module']
+    self.assertRegex(mlir_mod, r'flag\s*=\s*true\b')
+    m = re.search(r'xs\s*=\s*(?:dense<)?\[([^\]\n]+)\]', mlir_mod)
+    self.assertIsNotNone(m, mlir_mod)
+    assert m is not None
+    xs_vals = [
+        int(part.split(':')[0].strip()) for part in m.group(1).split(',')
+    ]
+    self.assertLen(xs_vals, 2)
+    self.assertGreaterEqual(xs_vals[0], 2)
+    self.assertLess(xs_vals[1], 1)
+
+  def test_satisfiable_violation_selects_first_sat_and_falls_back_to_or(self):
+    """Covers single-instance selection and multi-instance Or fallback."""
+    ir_text = """
+    module {
+      "clover.declare_struct"() {
+        sym_name = "test.TwoIterOp",
+        members = [
+          {name = "xs", is_attr = true, type = !clover.list<si64>}
+        ]
+      } : () -> ()
+      func.func @verify_test.TwoIterOp(%arg0: !clover.typeref<test.TwoIterOp>) attributes {clover_base_op = "test.TwoIterOp"} {
+        %xs = "clover.get_instance_member"(%arg0) {member_name = "xs"} : (!clover.typeref<test.TwoIterOp>) -> !clover.list<si64>
+        %len = "clover.call"(%xs) {callee = @len} : (!clover.list<si64>) -> si64
+        %c0 = "clover.literal"() {value = 0 : si64} : () -> si64
+        %c1 = "clover.literal"() {value = 1 : si64} : () -> si64
+        %c2 = "clover.literal"() {value = 2 : si64} : () -> si64
+        %len_ok = "clover.compare"(%len, %c2) {pred = 0 : i32} : (si64, si64) -> i1
+        %m0 = "clover.literal"() {value = "len == 2"} : () -> !clover.string
+        "clover.assert_"(%len_ok, %m0) : (i1, !clover.string) -> ()
+        %lb = "clover.cast"(%c0) : (si64) -> i64
+        %ub = "clover.cast"(%c2) : (si64) -> i64
+        %step = "clover.cast"(%c1) : (si64) -> i64
+        scf.for %iv = %lb to %ub step %step : i64 {
+          %idx = "clover.cast"(%iv) : (i64) -> si64
+          %el = "clover.get_element"(%xs, %idx) : (!clover.list<si64>, si64) -> si64
+          %pos = "clover.compare"(%el, %c0) {pred = 4 : i32} : (si64, si64) -> i1
+          %m1 = "clover.literal"() {value = "el > 0"} : () -> !clover.string
+          "clover.assert_"(%pos, %m1) : (i1, !clover.string) -> ()
+        }
+        func.return
+      }
+    }
+    """
+    mod = ir.Module.parse(ir_text, self.ctx)
+    gen = z3_emitter_lib.Z3InputGenerator(
+        mod, 'test.TwoIterOp', default_bound=4, track_assertions=True
+    )
+    c0 = gen.assertion_sites[1].instances[0].condition
+    c1 = gen.assertion_sites[1].instances[1].condition
+
+    # When instance 0 is blocked, `_satisfiable_violation` picks instance 1
+    # specifically (which forces `c0` to hold).
+    gen.solver.push()
+    gen.solver.add(c0)
+    picked = diff_corpus_gen_main._satisfiable_violation(gen, 1)
+    gen.solver.pop()
+    self.assertEqual(gen.solver.check(picked, z3.Not(c0)), z3.unsat)
+    self.assertEqual(gen.solver.check(picked, c0, z3.Not(c1)), z3.sat)
+
+    # When both instances are blocked, `_satisfiable_violation` falls back to
+    # the disjunction covering both candidates (neither is excluded).
+    gen.solver.push()
+    gen.solver.add(c0, c1)
+    fallback = diff_corpus_gen_main._satisfiable_violation(gen, 1)
+    gen.solver.pop()
+    self.assertEqual(gen.solver.check(fallback, z3.Not(c0), c1), z3.sat)
+    self.assertEqual(gen.solver.check(fallback, c0, z3.Not(c1)), z3.sat)
 
   def test_gc_state_at_op_start_independent_of_prior_allocations(self):
     # Forked workers inherit the parent's GC counters, so a collection can

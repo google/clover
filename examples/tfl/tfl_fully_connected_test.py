@@ -53,9 +53,10 @@ class TflOpsTest(tfl_ops_test_lib.TflOpsTestBase):
 
     tensor_type = generator.name_to_clover_type["tensor"]
     tensor_sort = generator.clover_to_z3_sort[tensor_type]
+    bias_raw = z3_utils.unwrap_value_expr(members.bias)
     bias_is_tensor = (
-        tensor_sort.is_fn(members.bias)
-        if members.bias.sort() == generator.opaque_runtime_sort
+        tensor_sort.is_fn(bias_raw)
+        if bias_raw.sort() == generator.opaque_runtime_sort
         else z3.BoolVal(True)
     )
     bias_elem = self._tensor_element_type(generator, members.bias)

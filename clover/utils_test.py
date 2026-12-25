@@ -16,7 +16,10 @@
 """Tests for utils."""
 
 import os
+import sys
+from unittest import mock
 
+from absl import flags
 from absl.testing import absltest
 from absl.testing import parameterized
 from clover import utils
@@ -111,6 +114,64 @@ class GetResourceFilenameTest(absltest.TestCase):
       utils.get_resource_filename("clover/nonexistent_file.txt")
 
 
+class CliHelpersTest(absltest.TestCase):
+  """Tests for CLI path resolution and key-flag registration helpers."""
+
+  def test_resolve_cli_path_checks_build_working_directory(self):
+    tmpdir = self.create_tempdir().full_path
+    other_dir = self.create_tempdir().full_path
+    rel = "sub/input.clover"
+    full = os.path.join(tmpdir, rel)
+    os.makedirs(os.path.dirname(full), exist_ok=True)
+    with open(full, "w", encoding="utf-8") as f:
+      f.write("# user copy\n")
+    shadow = os.path.join(other_dir, rel)
+    os.makedirs(os.path.dirname(shadow), exist_ok=True)
+    with open(shadow, "w", encoding="utf-8") as f:
+      f.write("# runfiles copy\n")
+    prev_cwd = os.getcwd()
+    try:
+      os.chdir(other_dir)
+      with mock.patch.dict(
+          os.environ, {"BUILD_WORKING_DIRECTORY": tmpdir}, clear=False
+      ):
+        # BUILD_WORKING_DIRECTORY takes precedence over a same-named cwd file.
+        self.assertEqual(utils.resolve_cli_path(rel), full)
+        self.assertEqual(utils.resolve_cli_path(full), full)
+        self.assertEqual(
+            utils.resolve_cli_path("does_not_exist.clover"),
+            "does_not_exist.clover",
+        )
+    finally:
+      os.chdir(prev_cwd)
+
+  def test_resolve_cli_output_path_joins_build_working_directory(self):
+    with mock.patch.dict(
+        os.environ, {"BUILD_WORKING_DIRECTORY": "/tmp/user_cwd"}, clear=False
+    ):
+      self.assertEqual(
+          utils.resolve_cli_output_path("out/foo.cc"),
+          "/tmp/user_cwd/out/foo.cc",
+      )
+      self.assertEqual(
+          utils.resolve_cli_output_path("/abs/foo.cc"), "/abs/foo.cc"
+      )
+    with mock.patch.dict(os.environ, {}, clear=True):
+      self.assertEqual(
+          utils.resolve_cli_output_path("out/foo.cc"), "out/foo.cc"
+      )
+
+  def test_register_main_key_flags_exposes_flags_in_main_module_help(self):
+    fv = flags.FlagValues()
+    flags.DEFINE_string(
+        "sample_flag", "x", "help text", module_name="some_lib", flag_values=fv
+    )
+    with mock.patch.object(sys, "argv", ["my_entrypoint.py"]):
+      self.assertNotIn("--sample_flag", fv.main_module_help())
+      utils.register_main_key_flags(["sample_flag"], fv)
+      self.assertIn("--sample_flag", fv.main_module_help())
+
+
 class NormalizeCppNamespaceTest(parameterized.TestCase):
   """Tests for `utils` constants and `normalize_cpp_namespace`."""
 
@@ -137,6 +198,30 @@ class NormalizeCppNamespaceTest(parameterized.TestCase):
   def test_rejects_malformed(self, cpp_namespace):
     with self.assertRaisesRegex(ValueError, "Malformed C\\+\\+ namespace"):
       utils.normalize_cpp_namespace(cpp_namespace)
+
+
+class ValidateIncludeHeaderTest(absltest.TestCase):
+  """Tests for `utils.validate_include_header`."""
+
+  def test_validate_include_header(self):
+    utils.validate_include_header("pkg/ops.h", "--op_header")
+    utils.validate_include_header(
+        "clover/testing/differential/diff_harness.h",
+        "--harness_header",
+    )
+    for bad in (
+        "",
+        "/abs/path.h",
+        "../escape.h",
+        "a/../b.h",
+        'foo.h"\n#include "evil.h',
+        "foo\\bar.h",
+        "foo<bar>.h",
+        "foo\x00bar.h",
+    ):
+      with self.subTest(bad=bad):
+        with self.assertRaises(ValueError):
+          utils.validate_include_header(bad, "--test_header")
 
 
 if __name__ == "__main__":

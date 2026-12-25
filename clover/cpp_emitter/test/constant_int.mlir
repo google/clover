@@ -25,7 +25,14 @@
 // CHECK:   {
 // CHECK:     DenseIntElementsAttr attr;
 // CHECK:     if (matchPattern([[VAL]], m_Constant(&attr)) && attr.isSplat()) {
-// CHECK:       [[OPT]] = attr.getSplatValue<llvm::APInt>().getSExtValue();
+// CHECK:       const std::optional<int64_t> num_elements = attr.getType().tryGetNumElements();
+// CHECK:       if (num_elements.has_value() && *num_elements > 0) {
+// CHECK:         const llvm::APInt splat = attr.getSplatValue<llvm::APInt>();
+// CHECK:         const bool is_unsigned = attr.getElementType().isUnsignedInteger();
+// CHECK:         if (splat.getBitWidth() > 0 && (is_unsigned ? splat.getActiveBits() <= 63 : (splat.getBitWidth() <= 64 || splat.getSignificantBits() <= 64))) {
+// CHECK:           [[OPT]] = is_unsigned ? static_cast<int64_t>(splat.getZExtValue()) : splat.getSExtValue();
+// CHECK:         }
+// CHECK:       }
 // CHECK:     }
 // CHECK:   }
 // CHECK:   bool [[HAS:v[0-9]+]] = {{v[0-9]+}} != std::nullopt;

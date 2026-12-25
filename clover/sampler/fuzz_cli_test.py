@@ -107,6 +107,13 @@ class RunFuzzCliTest(absltest.TestCase):
           dialect_label="e2e",
       )
 
+  def test_list_ops_prints_available_ops(self):
+    out = fuzz_cli.run_fuzz_cli(
+        ["fuzz", f"--clover_ir={_E2E_IR}", "--list_ops"],
+        default_clover_ir=None,
+    )
+    self.assertIn("test.ConfinedOp", out)
+
 
 if __name__ == "__main__":
   absltest.main()

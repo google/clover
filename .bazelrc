@@ -19,6 +19,8 @@ common --@rules_python//python/config_settings:bootstrap_impl=script
 
 build --copt=-Wno-deprecated --host_copt=-Wno-deprecated
 build --enable_platform_specific_config
+# Keep action cache keys consistent with CI remote-cache builds.
+build --incompatible_strict_action_env
 # Match upstream @llvm-project's utils/bazel/.bazelrc (-std=c++17 for both
 # generic_clang and generic_gcc) across external C++ dependencies as well as
 # Clover's own handwritten and generated C++ sources.

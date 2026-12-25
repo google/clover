@@ -236,6 +236,52 @@ not_contained = x not in runtime_list
     self.assertEqual(resolved2.type, types_mod.AnyType())
     self.assertEqual(resolved2.constant_value, scope_mod.NOT_CONSTANT)
 
+  def test_list_literal_rejects_non_materializable_type_meta_globals(self):
+    for name, c_type in (
+        ('f32', types_mod.TypeMetaType(types_mod.FloatType())),
+        ('i32', types_mod.TypeMetaType(types_mod.IntegerType(32))),
+        ('float', types_mod.TypeMetaType(types_mod.FloatType(None))),
+        ('tensor', types_mod.TypeMetaType(types_mod.StructType('tensor'))),
+        ('shaped', types_mod.TypeMetaType(types_mod.StructType('shaped'))),
+    ):
+      sym_val = clover_ops.get_global_symbol(
+          result=types_mod.TypeMetaType().to_mlir_type(),
+          name=ir.FlatSymbolRefAttr.get(name),
+          loc=self.loc,
+      )
+      self.module_scope.add_symbol(
+          name, scope_mod.ResolvedNode(value=sym_val, type=c_type)
+      )
+
+    # Concrete MLIR type globals materialize cleanly into a TypeMeta list.
+    self._compile_code('ok_list = [f32, i32]')
+    self.assertTrue(self.mlir_module.operation.verify())
+
+    for bad_expr in ('bad1 = [f32, float]', 'bad2 = [tensor, shaped]'):
+      with self.assertRaisesRegex(ValueError, r'Abstract type metadata'):
+        self._compile_code(bad_expr)
+
+  def test_value_subscript_indexes_variables_in_all_scopes(self):
+    # Variables named `value` in local, module-level, and outer-captured scopes
+    # must index normally while `value[T]` still works in type annotations.
+    self._compile_code("""
+value = [10, 20]
+
+def get_global() -> int:
+  return value[0]
+
+def get_local(value: list[int], t: value[tensor]) -> int:
+  y: value[shaped] = t
+  assert y.type.shape is not None, 'ranked'
+  return value[0]
+
+def get_captured(value: list[int]) -> int:
+  def inner() -> int:
+    return value[1]
+  return inner()
+""")
+    self.assertTrue(self.mlir_module.operation.verify())
+    self.assertIn('clover.get_element', str(self.mlir_module))
 
 if __name__ == '__main__':
   absltest.main()

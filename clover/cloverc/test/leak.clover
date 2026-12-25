@@ -13,7 +13,7 @@
 # limitations under the License.
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-# RUN: cloverc --input=%s --split_input_file --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
+# RUN: cloverc --input=%s --split_input_file --wrap_ssa_values --json_schema=%S/../../ir/clover_ops.td.json | FileCheck %s
 
 class LeakTest(clover.Verifier, clover.AssertOp):
   def verify(self):
@@ -96,15 +96,16 @@ class LeakTypeRefineTest(clover.Verifier, clover.CompareOp):
     x = self.lhs
     cond = True
     if cond:
-      assert isinstance(x, tensor), "x must be a tensor"
+      assert isinstance(x.type, tensor), "x must be a tensor"
 
 # CHECK:      "func.func"()
 # CHECK:      ^bb0(%[[ARG:[a-zA-Z0-9_]+]]: !clover.typeref<clover.CompareOp>{{.*}}):
-# CHECK:        %[[X:.+]] = "clover.get_instance_member"(%[[ARG]]) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.runtime_type
+# CHECK:        %[[X:.+]] = "clover.get_instance_member"(%[[ARG]]) {member_name = "lhs"} : (!clover.typeref<clover.CompareOp>) -> !clover.value<!clover.runtime_type>
 # CHECK:        %[[COND:.+]] = "clover.literal"() {value = true} : () -> i1
 # CHECK:        "scf.if"(%[[COND]]) ({
+# CHECK:          %[[X_TYPE:.+]] = "clover.get_instance_member"(%[[X]]) {member_name = "type"} : (!clover.value<!clover.runtime_type>) -> !clover.clover_type<TYPE_META>
 # CHECK:          %[[TENSOR:.+]] = "clover.get_global_symbol"() {name = @tensor} : () -> !clover.clover_type<TYPE_META>
-# CHECK:          %[[IS_TENSOR:.+]] = "clover.call"(%[[X]], %[[TENSOR]]) {callee = @isinstance} : (!clover.runtime_type, !clover.clover_type<TYPE_META>) -> i1
+# CHECK:          %[[IS_TENSOR:.+]] = "clover.call"(%[[X_TYPE]], %[[TENSOR]]) {callee = @isinstance} : (!clover.clover_type<TYPE_META>, !clover.clover_type<TYPE_META>) -> i1
 # CHECK:          "clover.assert_"(%[[IS_TENSOR]], %{{.*}})
 # CHECK:          "scf.yield"()
 # CHECK:        })

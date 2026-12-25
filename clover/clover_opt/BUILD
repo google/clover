@@ -22,6 +22,7 @@ package(
 cc_binary(
     name = "clover-opt",
     srcs = ["clover_opt.cc"],
+    visibility = ["//clover:users"],
     deps = [
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
@@ -30,11 +31,11 @@ cc_binary(
         "@llvm-project//mlir:MlirOptLib",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:Rewrite",
-        "@llvm-project//mlir:SCFDialect",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TransformUtils",
         "@llvm-project//mlir:Transforms",
         "//clover/ir",
+        "//clover/ir:upstream_dialects",
     ],
 )
 

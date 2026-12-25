@@ -91,7 +91,10 @@ cc_library(
     hdrs = ["dialect_reg.h"],
     deps = [
         ":ir",
+        ":upstream_dialects",
+        "@llvm-project//llvm:Support",
         "@llvm-project//mlir:CAPIIRHeaders",
+        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -115,7 +118,6 @@ cc_library(
         ":clover_ops_cc",
         ":clover_types_cc",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:BytecodeOpInterface",
         "@llvm-project//mlir:ControlFlowInterfaces",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:InferTypeOpInterface",
@@ -131,7 +133,23 @@ cc_test(
         ":ir",
         "@googletest//:gtest_main",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:AsmParser",
+        "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
         "@llvm-project//mlir:SideEffectInterfaces",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+cc_library(
+    name = "upstream_dialects",
+    srcs = ["upstream_dialects.cc"],
+    hdrs = ["upstream_dialects.h"],
+    deps = [
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:SCFDialect",
     ],
 )

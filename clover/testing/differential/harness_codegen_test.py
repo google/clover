@@ -134,6 +134,13 @@ class HarnessCodegenTest(absltest.TestCase):
           dialect_class='::mlir::test::TestDialect',
           harness_header='',
       )
+    with self.assertRaisesRegex(ValueError, '--harness_header'):
+      harness_codegen.generate_dispatch_inc(
+          mod,
+          [],
+          dialect_class='::mlir::test::TestDialect',
+          harness_header='foo.h"\n#include "evil.h',
+      )
 
   def test_generate_main_cc(self):
     default_cc = harness_codegen.generate_main_cc(
@@ -149,10 +156,20 @@ class HarnessCodegenTest(absltest.TestCase):
     custom_cc = harness_codegen.generate_main_cc(
         None,
         None,
-        None,
+        'out/dir/test_dispatch.inc',
         harness_header='custom/pkg/diff_harness.h',
+        runtime_constraints_header='custom/pkg/runtime_constraints.h',
     )
     self.assertIn('#include "custom/pkg/diff_harness.h"', custom_cc)
+    self.assertIn('#include "custom/pkg/runtime_constraints.h"', custom_cc)
+    self.assertLess(
+        custom_cc.index('#include "custom/pkg/diff_harness.h"'),
+        custom_cc.index('#include "custom/pkg/runtime_constraints.h"'),
+    )
+    self.assertLess(
+        custom_cc.index('#include "custom/pkg/runtime_constraints.h"'),
+        custom_cc.index('#include "test_dispatch.inc"'),
+    )
     self.assertNotIn('clover/testing/differential/diff_harness.h', custom_cc)
 
     with self.assertRaisesRegex(ValueError, '--harness_header'):
@@ -208,6 +225,19 @@ class HarnessCodegenTest(absltest.TestCase):
     )
     self.assertIn('MakeOpRunner<mlir::test::MockOp', override_inc)
     self.assertIn('custom::verifiers::verify_test_MockOp', override_inc)
+
+  def test_generate_main_cc_rejects_invalid_headers(self):
+    bad = 'foo.h"\n#include "evil.h'
+    with self.assertRaisesRegex(ValueError, '--op_header'):
+      harness_codegen.generate_main_cc(bad, None, None)
+    with self.assertRaisesRegex(ValueError, '--verifier_header'):
+      harness_codegen.generate_main_cc(None, bad, None)
+    with self.assertRaisesRegex(ValueError, '--harness_header'):
+      harness_codegen.generate_main_cc(None, None, None, harness_header=bad)
+    with self.assertRaisesRegex(ValueError, '--runtime_constraints_header'):
+      harness_codegen.generate_main_cc(
+          None, None, None, runtime_constraints_header=bad
+      )
 
 
 if __name__ == '__main__':

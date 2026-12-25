@@ -38,32 +38,29 @@ class UtilsTest(absltest.TestCase):
             'clover/lib/stdlib.clover',
         ),
         (
-            (
-                'cloverc.runfiles/_main/'
-                'clover/lib/stdlib.clover'
-            ),
+            'cloverc.runfiles/_main/clover/lib/stdlib.clover',
             'clover/lib/stdlib.clover',
         ),
         (
             (
                 'bazel-out/k8-fastbuild/bin/'
-                'clover/dialects/tfl/tfl_ops.clover'
+                'clover/cloverc/sample_ops.clover'
             ),
-            'clover/dialects/tfl/tfl_ops.clover',
+            'clover/cloverc/sample_ops.clover',
         ),
         (
             (
                 'build-out/k8-fastbuild/bin/'
-                'clover/dialects/tfl/tfl_ops.clover'
+                'clover/cloverc/sample_ops.clover'
             ),
-            'clover/dialects/tfl/tfl_ops.clover',
+            'clover/cloverc/sample_ops.clover',
         ),
         (
             (
                 'build-out/k8-fastbuild/genfiles/'
-                'clover/dialects/tfl/tfl_ops.clover'
+                'clover/cloverc/sample_ops.clover'
             ),
-            'clover/dialects/tfl/tfl_ops.clover',
+            'clover/cloverc/sample_ops.clover',
         ),
         ('__main__/foo/bar.clover', 'foo/bar.clover'),
         ('_main/foo/bar.clover', 'foo/bar.clover'),
